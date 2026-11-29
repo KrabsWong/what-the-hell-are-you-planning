@@ -1315,6 +1315,18 @@ fn screenshot_automation(
     });
     screenshot(&mut cx, handle, directory, name);
     cx.update_window(handle, |_, w, _| {
+        let expected_gap = matches!(
+            name,
+            "quick-partial.png"
+                | "quick-regenerating.png"
+                | "research-regenerating.png"
+                | "research-partial.png"
+        );
+        let gap_tag = w.try_find("automation-evidence-gap");
+        assert_eq!(gap_tag.is_some(), expected_gap, "evidence gap tag: {name}");
+        if expected_gap {
+            assert_eq!(gap_tag.unwrap().label(), Some("Evidence gaps"));
+        }
         let state_element = w.try_find("automation-result-state");
         let state = state_element
             .as_ref()
@@ -1390,6 +1402,14 @@ fn screenshot_ordinary(
         a.show_run_result = true;
     });
     screenshot(&mut cx, handle, directory, name);
+    cx.update_window(handle, |_, w, _| {
+        let gap_tag = w.try_find("run-evidence-gap");
+        assert_eq!(gap_tag.is_some(), name == "ordinary-partial.png");
+        if let Some(tag) = gap_tag {
+            assert_eq!(tag.label(), Some("Evidence gaps"));
+        }
+    })
+    .unwrap();
 }
 
 fn screenshot(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, directory: &Path, name: &str) {

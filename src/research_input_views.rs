@@ -7,7 +7,7 @@ use crate::app::TaskApp;
 use crate::appearance::palette;
 use crate::controls::{button, primary_button, quiet_button, row_button, tool_icon};
 use crate::research_input_app::{self, step_kind_label};
-use crate::views::{col, label, muted, observed, row, selectable};
+use crate::views::{col, evidence_gap_tag, label, muted, observed, row, selectable};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::Selectable;
@@ -331,6 +331,13 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
                     .aria_label(crate::i18n::tr(facts.join(" · ")))
                     .map(observed),
             );
+        }
+        if history.presentation.notice.is_some() {
+            body = body.child(evidence_gap_tag(
+                "previous-version-evidence-gap",
+                crate::i18n::tr_result_gap_summary(),
+                cx,
+            ));
         }
         body = body
             .child(div().child(selectable(history.context.clone())))

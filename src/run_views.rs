@@ -650,10 +650,8 @@ impl TaskApp {
                             crate::i18n::tr_string(result_presentation.kind.label())
                         }
                         .to_string();
-                        if result_presentation.notice.is_none() {
-                            if let Some(suffix) = result_presentation.status_suffix() {
-                                kind.push_str(&format!(" · {suffix}"));
-                            }
+                        if let Some(suffix) = result_presentation.status_suffix() {
+                            kind.push_str(&format!(" · {suffix}"));
                         }
                         let freshness = result_presentation.freshness.labels();
                         if !freshness.is_empty() {
@@ -666,6 +664,13 @@ impl TaskApp {
                                 .aria_label(crate::i18n::tr(kind))
                                 .map(observed),
                         )
+                    })
+                    .when(result_presentation.notice.is_some(), |d| {
+                        d.child(evidence_gap_tag(
+                            "run-evidence-gap",
+                            crate::i18n::tr_result_gap_summary(),
+                            cx,
+                        ))
                     })
                     .child(execution_metadata(
                         String::new(),

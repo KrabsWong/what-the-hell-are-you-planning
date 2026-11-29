@@ -2,7 +2,7 @@ use crate::appearance::palette;
 use crate::{
     app::TaskApp,
     domain::AgentRun,
-    research::{self, ResearchKind},
+    research::ResearchKind,
     views::*,
 };
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -936,14 +936,6 @@ impl TaskApp {
                         .p_4()
                         .bg(rgb(colors.panel))
                         .rounded(px(crate::appearance::SURFACE_RADIUS))
-                        .when(presentation.notice.is_some(), |d| {
-                            d.child(notice_panel(
-                                NoticeTone::Warning,
-                                "Evidence gaps",
-                                presentation.notice.unwrap_or(research::EVIDENCE_GAP_NOTICE),
-                                cx,
-                            ))
-                        })
                         .child(
                             gpui_kit::base::text::TextView::markdown(
                                 format!("result-{}", run.id),

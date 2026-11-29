@@ -80,6 +80,29 @@ pub(crate) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
 pub(crate) fn label(text: impl Into<SharedString>, cx: &App) -> Div {
     muted(text, cx).text_xs()
 }
+
+/// Compact warning status shown at the end of result metadata. The full
+/// reader-facing explanation lives in the hover tooltip and accessible name.
+pub(crate) fn evidence_gap_tag(id: impl Into<ElementId>, summary: String, cx: &App) -> AnyElement {
+    let colors = palette(cx);
+    let explanation = crate::i18n::tr_string(crate::research::EVIDENCE_GAP_NOTICE);
+    let tooltip = wrapped_tooltip(&explanation);
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(rgb(colors.accent_surface))
+        .text_xs()
+        .text_color(rgb(colors.warning))
+        .aria_label(crate::i18n::tr(explanation))
+        .tooltip(move |window, cx| {
+            component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+        })
+        .child(crate::i18n::tr(summary))
+        .into_any_element()
+}
+
 pub(crate) fn chip(text: impl Into<SharedString>, color: u32, cx: &App) -> Div {
     let colors = palette(cx);
     div()
@@ -2408,6 +2431,13 @@ impl TaskApp {
             .and_then(|target| self.store.task(target))
             .and_then(|task| task.research.as_ref())
             .is_some_and(|r| r.kind == crate::research::ResearchKind::Advise);
+        let result_evidence_gap = result_target
+            .and_then(|target| self.store.research_result(target))
+            .is_some_and(|run| {
+                crate::result_presentation::present_run(&self.store, run)
+                    .notice
+                    .is_some()
+            });
         let kind_label = t
             .research
             .as_ref()
@@ -2491,6 +2521,13 @@ impl TaskApp {
                         .child(div().whitespace_nowrap().child(selectable(status.label())))
                         .map(observed),
                 )
+            })
+            .when(result_evidence_gap, |d| {
+                d.child(evidence_gap_tag(
+                    "task-evidence-gap",
+                    crate::i18n::tr_result_gap_summary(),
+                    cx,
+                ))
             });
         let mut head = row()
             .min_h(px(44.))

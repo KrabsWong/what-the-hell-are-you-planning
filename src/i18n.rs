@@ -142,6 +142,16 @@ pub(crate) fn tr_string(text: impl AsRef<str>) -> String {
     tr(text.as_ref().to_owned()).to_string()
 }
 
+/// Short user-facing label for the evidence-gap status chip. The full
+/// explanation remains in the shared notice and the chip tooltip.
+pub(crate) fn tr_result_gap_summary() -> String {
+    if active() == InterfaceLanguage::SimplifiedChinese {
+        "存在证据缺口".to_string()
+    } else {
+        "Evidence gaps".to_string()
+    }
+}
+
 /// Match a catalog template against a rendered message and substitute its
 /// captures. This lets dynamic error text be localized at the shared render
 /// helpers without forcing every formatter call site to know the locale.
@@ -224,6 +234,17 @@ mod tests {
         set_active(InterfaceLanguage::English);
         assert_eq!(tr("Create research"), "Create research");
         assert_eq!(tr("User authored title"), "User authored title");
+        assert_eq!(tr_result_gap_summary(), "Evidence gaps");
+    }
+
+    #[test]
+    fn evidence_gap_summary_matches_the_interface_language() {
+        let _guard = lock_language();
+        set_active(InterfaceLanguage::English);
+        assert_eq!(tr_result_gap_summary(), "Evidence gaps");
+        set_active(InterfaceLanguage::SimplifiedChinese);
+        assert_eq!(tr_result_gap_summary(), "存在证据缺口");
+        set_active(InterfaceLanguage::English);
     }
 
     #[test]

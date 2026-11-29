@@ -3124,20 +3124,14 @@ impl TaskApp {
             let lifecycle_status = definition.status;
             let run_enabled =
                 definition.approval_current() && lifecycle_status != DefinitionStatus::Archived;
-            let (latest_label, latest_activity) = latest
+            let (latest_label, latest_gap, latest_activity) = latest
                 .map(|occurrence| {
                     let activity = occurrence_activity(occurrence);
                     let presentation =
                         crate::result_presentation::present_occurrence(&self.store, occurrence);
-                    let suffix = presentation
-                        .status_suffix()
-                        .map(|suffix| format!(" · {}", crate::i18n::tr_string(suffix)))
-                        .unwrap_or_default();
                     (
-                        format!(
-                            "{}{suffix}",
-                            crate::i18n::tr_string(occurrence.status.label())
-                        ),
+                        crate::i18n::tr_string(occurrence.status.label()),
+                        presentation.notice.is_some(),
                         format!(
                             "{} {}",
                             crate::i18n::tr_string(activity.kind.label()),
@@ -3145,7 +3139,7 @@ impl TaskApp {
                         ),
                     )
                 })
-                .unwrap_or_else(|| (crate::i18n::tr_string("Not run yet"), String::new()));
+                .unwrap_or_else(|| (crate::i18n::tr_string("Not run yet"), false, String::new()));
             let planning_state = self.effective_planning_state(id);
             let planning =
                 planning_state != crate::automation_planning_state::AutomationPlanningState::None;
@@ -3284,6 +3278,13 @@ impl TaskApp {
                                                 row().flex_wrap().gap_x_3().gap_y_1()
                                                     .child(div().font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgb(latest_color)).child(latest_label))
+                                                    .when(!planning && latest_gap, |d| {
+                                                        d.child(crate::views::evidence_gap_tag(
+                                                            format!("automation-latest-evidence-gap-{id}"),
+                                                            crate::i18n::tr_result_gap_summary(),
+                                                            cx,
+                                                        ))
+                                                    })
                                                     .when(!planning && !latest_activity.is_empty(), |d| {
                                                         d.child(muted(latest_activity.clone(), cx).text_sm())
                                                     }),
@@ -4367,23 +4368,17 @@ impl TaskApp {
             .run_index
             .borrow_mut()
             .ensure(epoch, &self.store);
-        let suffix = {
+        let evidence_gap = {
             let index = self.automation_ui.run_index.borrow();
             crate::result_presentation::present_occurrence_indexed(
                 &self.store,
                 occurrence,
                 index.index(),
             )
-            .status_suffix()
+            .notice
+            .is_some()
         };
-        let status = match suffix {
-            Some(suffix) => format!(
-                "{} · {}",
-                crate::i18n::tr_string(occurrence.status.label()),
-                crate::i18n::tr_string(suffix)
-            ),
-            None => crate::i18n::tr_string(occurrence.status.label()),
-        };
+        let status = crate::i18n::tr_string(occurrence.status.label());
         let color = occurrence_status_color(occurrence.status, &colors);
         // Latest activity is the shared presentation key: a retry request first,
         // then actual start, manual request, scheduled trigger or reference time.
@@ -4414,8 +4409,11 @@ impl TaskApp {
         let definition_name = definition
             .map(|definition| definition.name.clone())
             .unwrap_or_else(|| "Automation period".into());
-        let row_label =
+        let mut row_label =
             crate::i18n::tr_string(&format!("{activity_text} · {status} · {definition_name}"));
+        if evidence_gap {
+            row_label.push_str(&format!(" · {}", crate::i18n::tr_result_gap_summary()));
+        }
         let trigger_hint = if occurrence.skipped_count > 0 {
             format!(
                 "{trigger_name} · {} earlier periods were summarized",
@@ -4510,7 +4508,14 @@ impl TaskApp {
                         .text_color(rgb(color))
                         .child(selectable(status))
                         .map(observed),
-                ),
+                )
+                .when(evidence_gap, |d| {
+                    d.child(crate::views::evidence_gap_tag(
+                        format!("automation-occurrence-evidence-gap-{id}"),
+                        crate::i18n::tr_result_gap_summary(),
+                        cx,
+                    ))
+                }),
         );
         row()
             .id(format!("automation-occurrence-{id}"))
@@ -4905,15 +4910,15 @@ impl TaskApp {
                                 )
                                 .id("automation-step-result-kind"),
                             )
+                            .when(step.notice.is_some(), |d| {
+                                d.child(crate::views::evidence_gap_tag(
+                                    format!("automation-step-evidence-gap-{task_id}"),
+                                    crate::i18n::tr_result_gap_summary(),
+                                    cx,
+                                ))
+                            })
                             .child(label(title, cx).min_w_0().max_w_full()),
                     );
-                    if step.notice.is_some() {
-                        panel = panel.child(crate::views::notice(
-                            crate::views::NoticeTone::Warning,
-                            crate::research::EVIDENCE_GAP_NOTICE,
-                            cx,
-                        ));
-                    }
                     if step.has_reader_body() {
                         panel = panel.child(
                             div()
@@ -4984,10 +4989,8 @@ impl TaskApp {
                                 self.result_owner_title(&report.owner_label),
                                 crate::i18n::tr_string(result.kind.label())
                             );
-                            if result.notice.is_none() {
-                                if let Some(suffix) = result.status_suffix() {
-                                    heading.push_str(&format!(" · {suffix}"));
-                                }
+                            if let Some(suffix) = result.status_suffix() {
+                                heading.push_str(&format!(" · {suffix}"));
                             }
                             panel = panel.child(
                                 div()
@@ -5009,10 +5012,10 @@ impl TaskApp {
                         if !freshness.is_empty() {
                             panel = panel.child(muted(freshness.join(" · "), cx));
                         }
-                        if result.notice.is_some() {
-                            panel = panel.child(crate::views::notice(
-                                crate::views::NoticeTone::Warning,
-                                crate::research::EVIDENCE_GAP_NOTICE,
+                        if result.notice.is_some() && !single_final_report {
+                            panel = panel.child(crate::views::evidence_gap_tag(
+                                format!("automation-result-evidence-gap-{}-{}", id, result.run_id.unwrap_or(0)),
+                                crate::i18n::tr_result_gap_summary(),
                                 cx,
                             ));
                         }
@@ -5490,15 +5493,28 @@ impl TaskApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(selectable(title)),
                                     )
-                                    .child(muted(
-                                        format!(
-                                            "#{} · {} · {}",
-                                            occurrence.id,
-                                            crate::i18n::tr_string(occurrence.status.label()),
-                                            activity_text
-                                        ),
-                                        cx,
-                                    )),
+                                    .child(
+                                        row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(muted(
+                                                format!(
+                                                    "#{} · {} · {}",
+                                                    occurrence.id,
+                                                    crate::i18n::tr_string(occurrence.status.label()),
+                                                    activity_text
+                                                ),
+                                                cx,
+                                            ))
+                                            .when(presentation.notice.is_some(), |d| {
+                                                d.child(crate::views::evidence_gap_tag(
+                                                    "automation-evidence-gap",
+                                                    crate::i18n::tr_result_gap_summary(),
+                                                    cx,
+                                                ))
+                                            }),
+                                    ),
                             )
                             .child(
                                 row()
@@ -7098,7 +7114,7 @@ mod tests {
         let hydrated = cx
             .update(|window, _| window.try_find("occurrence-status-1"))
             .expect("hydrated intermediate row renders");
-        assert_eq!(hydrated.label(), Some("Succeeded · incomplete"));
+        assert_eq!(hydrated.label(), Some("Succeeded"));
     }
 
     #[gpui_kit::test]

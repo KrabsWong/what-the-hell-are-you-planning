@@ -6,8 +6,6 @@
 //! parking, exact-intent retry and durable receipts. Live `TaskApp` activation is
 //! deliberately absent from this slice.
 
-#![allow(dead_code)]
-
 use crate::dispatch_intent::AdmissionParts;
 use crate::persistence_journal::{
     Ack, AckOutcome, CommitCoordinator, CommitSink, DurableReceipt, EnqueueError, EnqueueRejection,
@@ -21,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerOptions {
@@ -65,6 +65,7 @@ pub(crate) enum WorkerEvent {
     },
     Durable {
         receipt: DurableReceipt,
+        #[allow(dead_code)] // Held as an RAII Drop guard to release budget on drop.
         reservation: Reservation,
     },
     Blocked {
@@ -73,15 +74,18 @@ pub(crate) enum WorkerEvent {
         error: String,
     },
     Holdings {
+        #[allow(dead_code)]
         generation: u64,
     },
     Rejected {
         reason: EnqueueError,
         group: StagedGroup,
+        #[allow(dead_code)] // Held as an RAII Drop guard to release budget on drop.
         reservation: Reservation,
     },
     Returned {
         group: StagedGroup,
+        #[allow(dead_code)] // Held as an RAII Drop guard to release budget on drop.
         reservation: Reservation,
     },
     IntentPersisted {
@@ -99,6 +103,7 @@ pub(crate) enum WorkerEvent {
         workspace: u64,
         durable_generation: u64,
         blocked: Option<u64>,
+        #[allow(dead_code)]
         returned: usize,
     },
 }
@@ -392,10 +397,6 @@ impl Reservation {
         })
     }
 
-    fn release(mut self) {
-        self.release_inner();
-    }
-
     /// Shrink the reservation after the entity payload has been committed and
     /// only the effect receipt remains retained.
     fn shrink_to(&mut self, bytes: usize) {
@@ -443,8 +444,6 @@ enum WorkerRequest {
     },
     RemoveIntent(String),
     Retry,
-    #[cfg(any(test, feature = "qa"))]
-    SetDelay(Duration),
     #[cfg(any(test, feature = "qa"))]
     SetFault(Fault),
 }
@@ -608,10 +607,6 @@ impl PersistenceWorker {
         })
     }
 
-    pub(crate) fn workspace(&self) -> u64 {
-        self.workspace
-    }
-
     pub(crate) fn is_started(&self) -> bool {
         self.started
     }
@@ -766,13 +761,6 @@ impl PersistenceWorker {
     }
 
     #[cfg(any(test, feature = "qa"))]
-    pub(crate) fn set_delay(&self, delay: Duration) -> Result<(), String> {
-        self.submissions
-            .try_send(WorkerRequest::SetDelay(delay))
-            .map_err(|error| format!("cannot set worker delay: {error}"))
-    }
-
-    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn set_fault(&self, fault: Fault) -> Result<(), String> {
         self.submissions
             .try_send(WorkerRequest::SetFault(fault))
@@ -799,7 +787,8 @@ fn worker_main(
     root: PathBuf,
     workspace: u64,
     options: WorkerOptions,
-    mut delay: Duration,
+    delay: Duration,
+    #[allow(unused_variables, unused_mut)]
     mut fault: Option<Fault>,
     intent_path: Option<PathBuf>,
     submissions: Receiver<WorkerRequest>,
@@ -912,8 +901,6 @@ fn worker_main(
                 let _ = coordinator.retry();
             }
             #[cfg(any(test, feature = "qa"))]
-            Ok(WorkerRequest::SetDelay(value)) => delay = value,
-            #[cfg(any(test, feature = "qa"))]
             Ok(WorkerRequest::SetFault(value)) => {
                 fault = if value == Fault::None {
                     None
@@ -968,7 +955,7 @@ fn worker_main(
             }
             WorkerRequest::Retry => {}
             #[cfg(any(test, feature = "qa"))]
-            WorkerRequest::SetDelay(_) | WorkerRequest::SetFault(_) => {}
+            WorkerRequest::SetFault(_) => {}
         }
     }
     for group in coordinator.take_uncommitted() {

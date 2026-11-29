@@ -6,7 +6,9 @@
 //! before touching anything, then applies a fixed write set.
 
 use crate::appearance::Appearance;
-use crate::domain::{AgentRun, Project, ResearchRequest, Store, Task, Topic};
+#[cfg(test)]
+use crate::domain::AgentRun;
+use crate::domain::{Project, ResearchRequest, Store, Task, Topic};
 use crate::model_profiles::ModelProfile;
 use crate::notification::NotificationConfig;
 use crate::report_publish::PublishingConfig;

@@ -17,6 +17,7 @@ pub const ENABLED: bool = cfg!(feature = "qa");
 
 const MAX_SAMPLES_PER_SPAN: usize = 8192;
 
+#[cfg(any(test, feature = "qa"))]
 #[derive(Clone, Debug, Default)]
 pub struct SpanStats {
     pub name: &'static str,
@@ -64,12 +65,14 @@ impl Drop for Span {
 }
 
 /// Time a closure with a named span.
+#[cfg(any(test, feature = "qa"))]
 pub fn measure<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
     let _span = Span::start(name);
     work()
 }
 
 /// Record an externally timed duration (for wall-clock interaction samples).
+#[cfg(any(test, feature = "qa"))]
 pub fn record_external(name: &'static str, elapsed: Duration) {
     if ENABLED {
         record(name, elapsed);
@@ -104,6 +107,7 @@ pub fn bump(name: &'static str, by: u64) {
     });
 }
 
+#[cfg(any(test, feature = "qa"))]
 pub fn snapshot() -> Vec<SpanStats> {
     RECORDER.with(|recorder| {
         let mut recorder = recorder.borrow_mut();
@@ -130,14 +134,17 @@ pub fn snapshot() -> Vec<SpanStats> {
     })
 }
 
+#[cfg(any(test, feature = "qa"))]
 pub fn counters() -> BTreeMap<&'static str, u64> {
     RECORDER.with(|recorder| recorder.borrow().counters.clone())
 }
 
+#[cfg(any(test, feature = "qa"))]
 pub fn counter(name: &'static str) -> u64 {
     RECORDER.with(|recorder| recorder.borrow().counters.get(name).copied().unwrap_or(0))
 }
 
+#[cfg(any(test, feature = "qa"))]
 pub fn reset() {
     if !ENABLED {
         return;
@@ -149,6 +156,7 @@ pub fn reset() {
     });
 }
 
+#[cfg(any(test, feature = "qa"))]
 fn percentile(sorted: &[u64], fraction: f64) -> u64 {
     if sorted.is_empty() {
         return 0;

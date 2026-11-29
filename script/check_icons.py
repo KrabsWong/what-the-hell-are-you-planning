@@ -11,7 +11,7 @@ if bundle is None:
     sys.exit("Cannot find AppIcons registry")
 embedded = set(re.findall(r"\b[A-Z]\w*\b", bundle[1]))
 missing = []
-for path in sorted((root / "src").glob("*.rs")):
+for path in sorted((root / "src").rglob("*.rs")):
     for number, line in enumerate(path.read_text().splitlines(), 1):
         for icon in re.findall(r"IconName::(\w+)", line):
             if icon not in embedded:

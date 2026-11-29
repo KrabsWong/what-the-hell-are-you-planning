@@ -10,8 +10,6 @@
 //! automation command, and dispatch staging that writes a run and its occurrence
 //! link into one staged store. The remaining commands are listed in the audit.
 
-#![allow(dead_code)] // Boundary types are consumed by S1/S2; S0 tests exercise the core.
-
 use crate::automation::{
     AutomationDefinition, AutomationMaterial, AutomationPolicy, AutomationShape,
     AutomationTemplate, DefinitionStatus, OccurrenceStatus,
@@ -233,12 +231,6 @@ pub(crate) enum EditCommand {
 }
 
 impl EditCommand {
-    fn target(&self) -> u64 {
-        match self {
-            Self::TaskDetails { id, .. } | Self::TaskStage { id, .. } => *id,
-        }
-    }
-
     fn id(&self) -> CommandId {
         match self {
             Self::TaskDetails { id, .. } => {

@@ -31,14 +31,6 @@ impl CommitSink for StorageSink<'_> {
     }
 }
 
-struct NoopSink;
-
-impl CommitSink for NoopSink {
-    fn save(&self, _store: &Store) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 /// Result of one user command.
 ///
 /// `Saving` is deliberately distinct from an error: the validated command is

@@ -20,8 +20,6 @@
 //! today. A future live writer must map every variant to the actual storage
 //! layout; this module does not claim SQL row coverage on its own.
 
-#![allow(dead_code)]
-
 use crate::appearance::Appearance;
 use crate::attachments::Attachment;
 use crate::automation::{
@@ -48,28 +46,6 @@ pub(crate) enum WorkTable {
     Policies,
     Automations,
     Occurrences,
-}
-
-impl WorkTable {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Tasks => "tasks",
-            Self::Projects => "projects",
-            Self::Topics => "topics",
-            Self::ResearchRequests => "research_requests",
-            Self::Runs => "runs",
-            Self::Policies => "policies",
-            Self::Automations => "automations",
-            Self::Occurrences => "automation_occurrences",
-        }
-    }
-
-    /// Topics and research requests are stored in the workspace metadata row as
-    /// JSON collections in the current schema. The incremental writer updates one
-    /// element per change even though the physical row holds the collection.
-    pub(crate) fn is_metadata_collection(self) -> bool {
-        matches!(self, Self::Topics | Self::ResearchRequests)
-    }
 }
 
 /// Stable identity of one changed entity. Policy rows have no numeric id, so the
@@ -133,10 +109,6 @@ impl EntityPayload {
             Self::Automation(definition) => EntityKey::Automation(definition.id),
             Self::Occurrence(occurrence) => EntityKey::Occurrence(occurrence.id),
         }
-    }
-
-    pub(crate) fn table(&self) -> WorkTable {
-        self.key().table()
     }
 
     /// Allocation-aware estimate of this payload's owned allocations (inline
@@ -357,14 +329,6 @@ impl ChangeJournal {
             workspace,
             next_generation: durable_generation.saturating_add(1).max(1),
         }
-    }
-
-    pub(crate) fn workspace(&self) -> u64 {
-        self.workspace
-    }
-
-    pub(crate) fn next_generation(&self) -> u64 {
-        self.next_generation
     }
 
     pub(crate) fn stage(
@@ -699,10 +663,6 @@ impl<S: CommitSink> CommitCoordinator<S> {
         }
     }
 
-    pub(crate) fn workspace(&self) -> u64 {
-        self.workspace
-    }
-
     pub(crate) fn durable_generation(&self) -> u64 {
         self.durable_generation
     }
@@ -711,10 +671,6 @@ impl<S: CommitSink> CommitCoordinator<S> {
     /// replaces caller state.
     pub(crate) fn pending_generation(&self) -> u64 {
         self.pending_generation
-    }
-
-    pub(crate) fn queued_len(&self) -> usize {
-        self.queue.len()
     }
 
     /// Total groups retained: queued + awaiting acknowledgement + blocked.

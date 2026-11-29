@@ -8,19 +8,19 @@
 //! Ownership: entity payloads and metadata deltas come from
 //! `persistence_journal`; this module only maps them to rows.
 
-#![allow(dead_code)]
-
-use crate::automation::{
-    AutomationDefinition, AutomationOccurrence, AutomationPlanBinding,
-};
+#[cfg(test)]
+use crate::automation::AutomationPlanBinding;
+use crate::automation::{AutomationDefinition, AutomationOccurrence};
 use crate::automation_activity::occurrence_activity;
-use crate::domain::{
-    AgentRun, PlanningOwner, Project, ProjectKind, Stage, StagePolicy, Store, Task,
-};
+#[cfg(test)]
+use crate::domain::{PlanningOwner, Stage};
+use crate::domain::{AgentRun, Project, ProjectKind, StagePolicy, Store, Task};
 use crate::persistence_journal::{
     CommitSink, EntityChange, EntityKey, EntityPayload, MetadataDelta, StagedGroup, WorkTable,
 };
+#[cfg(test)]
 use crate::request_planning::ResearchRequest;
+#[cfg(test)]
 use crate::research::ResearchKind;
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 use serde::{Serialize, de::DeserializeOwned};
@@ -130,7 +130,6 @@ CREATE INDEX idx_occ_unread ON automation_occurrences(unread) WHERE unread = 1;
 /// One isolated schema-v4 database. All writes are explicit API calls.
 pub(crate) struct SqliteV4 {
     connection: Connection,
-    path: PathBuf,
     root: PathBuf,
     incarnation: u64,
     body_reads: Cell<u64>,
@@ -289,7 +288,6 @@ impl SqliteV4 {
             .map_err(|error| format!("cannot checkpoint new database: {error}"))?;
         Ok(Self {
             connection,
-            path: path.to_path_buf(),
             root: root.to_path_buf(),
             incarnation,
             body_reads: Cell::new(0),
@@ -360,19 +358,10 @@ impl SqliteV4 {
         configure_connection(&connection)?;
         Ok(Self {
             connection,
-            path: path.to_path_buf(),
             root: root.to_path_buf(),
             incarnation,
             body_reads: Cell::new(0),
         })
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) fn incarnation(&self) -> u64 {
-        self.incarnation
     }
 
     pub(crate) fn durable_generation(&self) -> Result<u64, String> {
@@ -912,26 +901,6 @@ impl SqliteV4 {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn occurrence(&self, id: u64) -> Result<Option<AutomationOccurrence>, String> {
-        let row: Option<(String, String)> = self
-            .connection
-            .query_row(
-                "SELECT o.payload,s.payload FROM automation_occurrences o JOIN occurrence_snapshots s ON s.hash=o.snapshot_hash WHERE o.id=?1",
-                [sql_i64(id, "occurrence id")?],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let Some((payload, snapshot)) = row else {
-            return Ok(None);
-        };
-        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        value["snapshot"] = serde_json::from_str(&snapshot).map_err(|error| error.to_string())?;
-        serde_json::from_value(value)
-            .map(Some)
             .map_err(|error| error.to_string())
     }
 
@@ -1854,10 +1823,6 @@ fn sql_opt_i64(value: Option<u64>, label: &str) -> Result<Option<i64>, String> {
     value.map(|value| sql_i64(value, label)).transpose()
 }
 
-fn row_u64(value: i64, label: &str) -> Result<u64, String> {
-    u64::try_from(value).map_err(|_| format!("negative {label} {value} in database"))
-}
-
 fn count_on(
     connection: &Connection,
     automation: Option<u64>,
@@ -2182,21 +2147,6 @@ fn vacuum_backup(source: &Path, destination: &Path) -> Result<(), String> {
     fsync_file(destination)?;
     if let Some(parent) = destination.parent() {
         fsync_dir(parent)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn backup_v3_verified(
-    source: &Path,
-    destination: &Path,
-    root: &Path,
-    expected: &Store,
-) -> Result<(), String> {
-    vacuum_backup(source, destination)?;
-    let restored =
-        crate::sqlite_storage::load(destination, root)?.ok_or("v3 backup returned no store")?;
-    if restored != *expected {
-        return Err("v3 backup logical state differs from the original".into());
     }
     Ok(())
 }

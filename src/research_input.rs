@@ -11,8 +11,6 @@
 //! siblings are reported as retained with matching inputs even though execution
 //! waits for renewed approval.
 
-#![allow(dead_code)] // Phase 2 consumes these APIs from UI and command boundaries.
-
 use crate::attachments::Attachment;
 use crate::domain::{AgentRun, ProjectKind, Stage, Store, Task};
 use crate::research::ResearchKind;

@@ -62,7 +62,7 @@ pub fn link_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> B
 }
 /// Readable link-style text for long titles. Unlike `link_button`, it wraps
 /// instead of forcing a compact control surface around the label.
-pub fn link_text(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> Button {
+pub fn link_text(id: impl Into<ElementId>, text: impl Into<SharedString>, _cx: &App) -> Button {
     let text = crate::i18n::tr(text);
     let tooltip = crate::views::wrapped_tooltip(&text);
     button(id, text.clone())
@@ -204,42 +204,4 @@ pub fn labeled_menu_item(
                     .child(title.clone()),
             )
     })
-}
-
-/// Property choices align their text independently of optional status symbols.
-pub fn property_choice(
-    id: impl Into<ElementId>,
-    text: impl Into<String>,
-    icon: Option<assets::IconName>,
-    selected: bool,
-) -> Button {
-    let text = text.into();
-    row_button(id, "")
-        .w_full()
-        .accessibility_label(crate::i18n::tr(text.clone()))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .when_some(icon, |d, icon| {
-                    d.child(
-                        div()
-                            .w_4()
-                            .flex_shrink_0()
-                            .text_center()
-                            .child(gpui_kit::component::Icon::new(icon).size_4()),
-                    )
-                })
-                .child(single_line_text("choice-label", text))
-                .child(
-                    div()
-                        .w_4()
-                        .flex_shrink_0()
-                        .text_center()
-                        .when(selected, |d| d.child(gpui_kit::component::Icon::new(assets::IconName::Check).size_4())),
-                ),
-        )
 }

@@ -130,7 +130,7 @@ fn write(
             options.mode(0o600);
         }
         drop(options.open(path)?);
-        let mut db = Connection::open(path)?;
+        let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -493,7 +493,7 @@ mod tests {
         original.simulate_run(1).unwrap();
         let directory = original.project_at_mut(0).unwrap().directory.clone();
         {
-            let mut run = original.last_run_mut().unwrap();
+            let run = original.last_run_mut().unwrap();
             run.directory = directory;
             run.workspace_source = Some(root.to_string_lossy().into());
             run.prompt = format!("Historical path: {}", run.directory);
@@ -851,7 +851,7 @@ mod tests {
     fn v2_upgrades_to_v3_with_verified_backup_and_automation_tables() {
         let root = temp();
         let storage = Storage::new(root.join("workspace.sqlite3"));
-        let mut original = Store::mock();
+        let original = Store::mock();
         save(storage.path(), &root, &original).unwrap();
         let db = Connection::open(storage.path()).unwrap();
         db.execute_batch("DROP TABLE automations; DROP TABLE automation_occurrences;")

@@ -228,7 +228,7 @@ mod tests {
             .unwrap()
             .revision;
         {
-            let mut definition = store.automation_mut(automation).unwrap();
+            let definition = store.automation_mut(automation).unwrap();
             let template = definition.template.clone().unwrap();
             definition.approval = Some(AutomationApproval {
                 version: definition.version,

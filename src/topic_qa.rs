@@ -299,7 +299,7 @@ pub fn run() {
                 .archived
         );
         w.render_frame(cx);
-        app.update(cx, |a, cx| {
+        app.update(cx, |a, _cx| {
             let source = a
                 .store
                 .topics()

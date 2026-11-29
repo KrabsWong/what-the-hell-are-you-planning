@@ -263,10 +263,6 @@ impl OriginStack {
         self.entries.len()
     }
 
-    pub(crate) fn peek(&self) -> Option<&Origin> {
-        self.entries.last()
-    }
-
     pub(crate) fn record(&mut self, origin: Origin) {
         if self.entries.last() == Some(&origin) {
             return;
@@ -497,14 +493,6 @@ impl CreationMode {
             Self::NewTopic { project }
             | Self::ExistingTopic { project, .. }
             | Self::Replan { project, .. } => project,
-        }
-    }
-
-    pub(crate) fn topic(self) -> Option<u64> {
-        match self {
-            Self::NewTopic { .. } => None,
-            Self::ExistingTopic { topic, .. } => Some(topic),
-            Self::Replan { source_topic, .. } => Some(source_topic),
         }
     }
 

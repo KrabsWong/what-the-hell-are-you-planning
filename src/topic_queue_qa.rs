@@ -107,7 +107,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({'status':'complete','
                         .map(|run| run.id)
                         .collect();
                     for id in ids {
-                        if let Some(mut run) = state.store.run_mut(id) {
+                        if let Some(run) = state.store.run_mut(id) {
                             run.retry_not_before = Some(0);
                         }
                     }

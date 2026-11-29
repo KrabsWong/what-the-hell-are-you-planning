@@ -159,7 +159,6 @@ impl Store {
             prompt: match stage {
                 Backlog => "Clarify the task and identify missing requirements. Do not modify files.",
                 InProgress => "Read the task and repository instructions. Propose an implementation plan and verification steps.",
-                InProgress => "Implement the agreed task. Keep changes focused and run the relevant checks.",
                 Review => "Review the change for correctness, regressions and missing tests. Report findings before modifying code.",
                 Done => "Summarize the completed changes and verification evidence.",
                 Cancelled => "Do not start work on cancelled tasks.",

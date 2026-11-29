@@ -168,7 +168,7 @@ pub fn run() {
             })
             .unwrap();
             profile_menu(&mut cx, handle, "output-language-picker", 2);
-            cx.update_window(handle, |_, w, cx| {
+            cx.update_window(handle, |_, _w, cx| {
                 assert_eq!(
                     app.read(cx).store.output_language(),
                     crate::research::OutputLanguage::SimplifiedChinese

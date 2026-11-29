@@ -240,7 +240,6 @@ fn main() {
         return;
     }
     #[cfg(feature = "qa")]
-    #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-display-order") {
         workflow_qa::display_order();
         return;
@@ -658,7 +657,7 @@ fn main() {
         // request never blocks the UI thread. The app quits only after the
         // persistence owner reports success.
         let quit_task = cx.spawn(async move |cx| {
-            let mut receiver = quit_rx;
+            let receiver = quit_rx;
             loop {
                 match receiver.try_recv() {
                     Ok(true) => {

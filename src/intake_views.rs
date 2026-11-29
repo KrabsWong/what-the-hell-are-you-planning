@@ -451,7 +451,7 @@ impl TaskApp {
                         .child(label(format!("{} · {status}", crate::time_display::timestamp(&request.submitted_at)), cx))
                         .when_some(run.map(|r| r.id), |d, run| d.child(
                             quiet_button(format!("request-run-{id}"), "Planning details").h_6().text_xs()
-                                .on_click(cx.listener(move |a, _, w, cx| {
+                                .on_click(cx.listener(move |a, _, _w, cx| {
                                     if let Some(task) = a
                                         .store
                                         .runs()

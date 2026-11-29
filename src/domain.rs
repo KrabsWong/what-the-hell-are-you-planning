@@ -273,7 +273,7 @@ pub struct AgentRun {
 }
 #[path = "domain_tracked.rs"]
 pub mod tracked;
-pub use tracked::{TrackedList, TrackedMut, TrackedScalar, TrackedScalarMut, TrackedVec};
+pub use tracked::{TrackedList, TrackedScalar, TrackedVec};
 
 fn automation_tracked() -> TrackedVec<crate::automation::AutomationDefinition> {
     tracked::automation_new()
@@ -800,7 +800,7 @@ impl Store {
             .map(|task| task.id)
             .collect();
         for id in legacy_tasks {
-            if let Some(mut task) = self.task_mut(id) {
+            if let Some(task) = self.task_mut(id) {
                 task.approved_plan = None;
             }
         }
@@ -829,12 +829,12 @@ impl Store {
         if name.is_empty() {
             return Err("Enter a topic name.".into());
         }
-        let mut topic = self.topic_mut(id).ok_or("Topic not found.")?;
+        let topic = self.topic_mut(id).ok_or("Topic not found.")?;
         topic.name = name;
         Ok(())
     }
     pub fn set_topic_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
-        let mut topic = self.topic_mut(id).ok_or("Topic not found.")?;
+        let topic = self.topic_mut(id).ok_or("Topic not found.")?;
         topic.archived = archived;
         Ok(())
     }
@@ -1051,10 +1051,6 @@ impl Store {
         let id = self.projects.get(index)?.id;
         self.project_mut(id)
     }
-    pub fn topic_at_mut(&mut self, index: usize) -> Option<&mut Topic> {
-        let id = self.topics.get(index)?.id;
-        self.topic_mut(id)
-    }
     pub fn request_at_mut(
         &mut self,
         index: usize,
@@ -1062,17 +1058,11 @@ impl Store {
         let id = self.research_requests.get(index)?.id;
         self.request_mut(id)
     }
-    pub fn clear_tasks(&mut self) {
-        self.tasks.clear_tracked();
-    }
     pub fn clear_projects(&mut self) {
         self.projects.clear_tracked();
     }
     pub fn clear_topics(&mut self) {
         self.topics.clear_tracked();
-    }
-    pub fn clear_requests(&mut self) {
-        self.research_requests.clear_tracked();
     }
     pub fn retain_tasks(&mut self, keep: impl FnMut(&Task) -> bool) {
         self.tasks.retain_tracked(keep);
@@ -1152,15 +1142,8 @@ impl Store {
         self.topics
             .remove_tracked(crate::persistence_journal::EntityKey::Topic(id))
     }
-    pub fn retain_topics(&mut self, keep: impl FnMut(&Topic) -> bool) {
-        self.topics.retain_tracked(keep);
-    }
     pub fn replace_topics(&mut self, topics: Vec<Topic>) {
         self.topics.replace_tracked(topics);
-    }
-    pub(in crate::domain) fn load_topics(&mut self, topics: Vec<Topic>) -> Result<(), String> {
-        self.topics = tracked::topic_from(topics)?;
-        Ok(())
     }
 
     pub fn request_mut(
@@ -1197,20 +1180,9 @@ impl Store {
     pub fn replace_requests(&mut self, requests: Vec<crate::request_planning::ResearchRequest>) {
         self.research_requests.replace_tracked(requests);
     }
-    pub(in crate::domain) fn load_requests(
-        &mut self,
-        requests: Vec<crate::request_planning::ResearchRequest>,
-    ) -> Result<(), String> {
-        self.research_requests = tracked::request_from(requests)?;
-        Ok(())
-    }
 
     pub fn policy(&self, stage: Stage) -> Option<&StagePolicy> {
         self.policies.iter().find(|policy| policy.stage == stage)
-    }
-    pub fn remove_policy(&mut self, stage: Stage) -> Option<StagePolicy> {
-        self.policies
-            .remove_tracked(crate::persistence_journal::EntityKey::policy(stage))
     }
     pub fn replace_policy(&mut self, policy: StagePolicy) {
         if let Some(slot) = self.policy_mut(policy.stage) {
@@ -1225,9 +1197,6 @@ impl Store {
     }
     pub fn push_policy(&mut self, policy: StagePolicy) {
         self.policies.push_tracked(policy);
-    }
-    pub fn retain_policies(&mut self, keep: impl FnMut(&StagePolicy) -> bool) {
-        self.policies.retain_tracked(keep);
     }
     pub fn replace_policies(&mut self, policies: Vec<StagePolicy>) {
         self.policies.replace_tracked(policies);
@@ -1283,10 +1252,6 @@ impl Store {
 
     pub fn push_occurrence(&mut self, occurrence: crate::automation::AutomationOccurrence) {
         self.automation_occurrences.push_tracked(occurrence);
-    }
-
-    pub fn pop_automation(&mut self) -> Option<crate::automation::AutomationDefinition> {
-        self.automations.pop_tracked()
     }
 
     pub fn pop_occurrence(&mut self) -> Option<crate::automation::AutomationOccurrence> {
@@ -1349,16 +1314,6 @@ impl Store {
         self.run_at_mut(index)
     }
 
-    pub fn last_occurrence_mut(&mut self) -> Option<&mut crate::automation::AutomationOccurrence> {
-        let index = self.automation_occurrences.len().checked_sub(1)?;
-        self.occurrence_at_mut(index)
-    }
-
-    pub fn last_automation_mut(&mut self) -> Option<&mut crate::automation::AutomationDefinition> {
-        let index = self.automations.len().checked_sub(1)?;
-        self.automation_at_mut(index)
-    }
-
     pub fn run_mut(&mut self, id: u64) -> Option<&mut AgentRun> {
         self.runs
             .tracked_mut(crate::persistence_journal::EntityKey::Run(id))
@@ -1411,10 +1366,6 @@ impl Store {
 
     pub fn retain_runs(&mut self, keep: impl FnMut(&AgentRun) -> bool) {
         self.runs.retain_tracked(keep);
-    }
-
-    pub fn clear_automations(&mut self) {
-        self.automations.clear_tracked();
     }
 
     pub fn clear_occurrences(&mut self) {
@@ -1625,7 +1576,7 @@ impl Store {
                         })
                 });
                 if owner_valid
-                    && let Some(mut request) = self.request_mut(*request_id)
+                    && let Some(request) = self.request_mut(*request_id)
                     && request.revision == *revision
                     && request
                         .planning_run_id
@@ -1642,7 +1593,7 @@ impl Store {
                 {
                     None => self.push_request(request.clone()),
                     Some(existing) if existing.revision < request.revision => {
-                        if let Some(mut slot) = self.request_mut(request.id) {
+                        if let Some(slot) = self.request_mut(request.id) {
                             *slot = request.clone();
                         }
                     }
@@ -1708,13 +1659,6 @@ impl Store {
                 }
             },
         }
-    }
-
-    pub(crate) fn apply_metadata_delta(
-        &mut self,
-        delta: crate::persistence_journal::MetadataDelta,
-    ) {
-        self.apply_loaded_metadata(delta);
     }
 
     /// Merge one journal group into the live store while preserving mutation
@@ -1864,14 +1808,6 @@ impl Store {
         self.runs.set_clean(index, |run| run.output = body)
     }
 
-    pub(crate) fn drain_metadata_deltas(
-        &mut self,
-    ) -> Vec<crate::persistence_journal::MetadataDelta> {
-        let deltas = self.pending_metadata_deltas();
-        self.clear_metadata_dirty();
-        deltas
-    }
-
     pub(crate) fn has_metadata_changes(&self) -> bool {
         self.next_id.is_dirty()
             || self.run_id_floor.is_dirty()
@@ -1988,9 +1924,6 @@ impl Store {
     pub fn set_ego_lite_enabled(&mut self, enabled: bool) {
         self.research_config_mut().ego_lite_enabled = enabled;
     }
-    pub fn appearance_mut(&mut self) -> &mut crate::appearance::Appearance {
-        &mut self.appearance
-    }
     pub fn report_publishing_mut(&mut self) -> &mut crate::report_publish::PublishingConfig {
         &mut self.report_publishing
     }
@@ -2021,12 +1954,6 @@ impl Store {
     pub fn replace_publications(&mut self, publications: Vec<crate::report_publish::Publication>) {
         self.publications.replace_tracked(publications);
     }
-    pub(in crate::domain) fn load_publications(
-        &mut self,
-        publications: Vec<crate::report_publish::Publication>,
-    ) {
-        self.publications.load(publications);
-    }
 
     pub fn push_model_profile(&mut self, profile: crate::model_profiles::ModelProfile) {
         self.model_profiles.push_tracked(profile);
@@ -2049,12 +1976,6 @@ impl Store {
     }
     pub fn replace_model_profiles(&mut self, profiles: Vec<crate::model_profiles::ModelProfile>) {
         self.model_profiles.replace_tracked(profiles);
-    }
-    pub(in crate::domain) fn load_model_profiles(
-        &mut self,
-        profiles: Vec<crate::model_profiles::ModelProfile>,
-    ) {
-        self.model_profiles.load(profiles);
     }
 
     pub fn automations(&self) -> &[crate::automation::AutomationDefinition] {
@@ -2760,7 +2681,7 @@ impl Store {
 
         self.topic_mut(topic).unwrap().project_id = project;
         for id in ids.iter().copied() {
-            let mut task = self.task_mut(id).unwrap();
+            let task = self.task_mut(id).unwrap();
             task.project_id = project;
             task.activity
                 .push(activity_event("Topic moved to another project"));
@@ -2770,13 +2691,13 @@ impl Store {
                 approved_signatures.get(&goal).cloned().flatten();
         }
         for id in requests.iter().copied() {
-            let mut request = self.request_mut(id).unwrap();
+            let request = self.request_mut(id).unwrap();
             request.project_id = project;
             request.topic_id = Some(topic);
         }
         for run_id in &planning_runs {
             if let Some(index) = run_index.get(run_id)
-                && let Some(mut run) = self.run_at_index_mut(*index)
+                && let Some(run) = self.run_at_index_mut(*index)
             {
                 run.project_plan = Some(project);
             }
@@ -2784,7 +2705,7 @@ impl Store {
         // Refresh only results that were reusable before the move. Historical
         // directories, sessions, reports and attachment paths remain intact.
         for (_, (index, signature)) in signatures {
-            if let Some(mut run) = self.run_at_index_mut(index) {
+            if let Some(run) = self.run_at_index_mut(index) {
                 run.input_signature = signature;
             }
         }
@@ -2825,7 +2746,7 @@ impl Store {
         }
         let topic = self.create_topic(project, self.task(id).unwrap().title.clone())?;
         for task_id in ids.iter().copied() {
-            let mut task = self.task_mut(task_id).unwrap();
+            let task = self.task_mut(task_id).unwrap();
             task.project_id = project;
             task.topic_id = if task.id == id { Some(topic) } else { None };
             if task.id == id {
@@ -3034,7 +2955,7 @@ impl Store {
             ) {
                 let run_id = self.runs[i].id;
                 interrupted.push(run_id);
-                let mut run = self.run_mut(run_id).unwrap();
+                let run = self.run_mut(run_id).unwrap();
                 run.status = "Interrupted".into();
                 run.ended_at = Some(crate::opencode::timestamp());
                 run.logs.push("[interrupted] The application stopped before this run finished. Inspect the working folder before retrying.".into());
@@ -3086,17 +3007,6 @@ impl StoreLoader {
 
     pub(crate) fn projects(&mut self, projects: Vec<Project>) -> Result<(), String> {
         self.store.load_projects(projects)
-    }
-
-    pub(crate) fn topics(&mut self, topics: Vec<Topic>) -> Result<(), String> {
-        self.store.load_topics(topics)
-    }
-
-    pub(crate) fn requests(
-        &mut self,
-        requests: Vec<crate::request_planning::ResearchRequest>,
-    ) -> Result<(), String> {
-        self.store.load_requests(requests)
     }
 
     pub(crate) fn policies(&mut self, policies: Vec<StagePolicy>) -> Result<(), String> {
@@ -3174,7 +3084,7 @@ impl Store {
             };
             if let Some(resolved) = resolved
                 && current != Some(resolved)
-                && let Some(mut request) = self.request_mut(id)
+                && let Some(request) = self.request_mut(id)
                 && request.revision == revision
             {
                 request.planning_run_id = Some(resolved);

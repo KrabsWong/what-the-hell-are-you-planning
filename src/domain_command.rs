@@ -22,7 +22,6 @@ use crate::execution_eligibility::{
     ActiveAttempt, EligibilityDecision, EligibilityOwner, StepOutcome,
 };
 use crate::research::ResearchKind;
-use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandId {
@@ -1009,7 +1008,7 @@ impl Store {
                 }
             }
             Command::SetRead { occurrence, unread } => {
-                let mut value = staged
+                let value = staged
                     .occurrence_mut(*occurrence)
                     .ok_or_else(|| CommandError::Rejected("Automation period not found.".into()))?;
                 value.unread = *unread;
@@ -1141,7 +1140,7 @@ fn cancel_queued_runs(store: &mut Store, occurrences: &[u64]) -> Vec<u64> {
         .map(|run| run.id)
         .collect();
     for run_id in ids {
-        let mut run = store.run_mut(run_id).unwrap();
+        let run = store.run_mut(run_id).unwrap();
         run.status = "Cancelled".into();
         run.ended_at = Some(crate::opencode::timestamp());
         run.logs.push(
@@ -1531,7 +1530,7 @@ fn apply_dispatch_run(
     let run_id = run.id;
     staged.push_run(run);
     if let Some(id) = occurrence {
-        let mut link = staged.occurrence_mut(id).expect("validated occurrence");
+        let link = staged.occurrence_mut(id).expect("validated occurrence");
         if !link.run_ids.contains(&run_id) {
             link.run_ids.push(run_id);
         }
@@ -1718,7 +1717,7 @@ fn apply_dispatch_regeneration(
     let run_id = run.id;
     staged.push_run(run);
     if let Some(occurrence_id) = occurrence
-        && let Some(mut value) = staged.occurrence_mut(occurrence_id)
+        && let Some(value) = staged.occurrence_mut(occurrence_id)
         && !value.run_ids.contains(&run_id)
     {
         value.run_ids.push(run_id);
@@ -1829,7 +1828,7 @@ fn apply_requeue_run(
             ));
         }
     }
-    let mut run = staged.run_mut(run_id).expect("validated committed run");
+    let run = staged.run_mut(run_id).expect("validated committed run");
     run.status = "Queued".into();
     run.queued_at = crate::opencode::timestamp();
     run.ended_at = None;

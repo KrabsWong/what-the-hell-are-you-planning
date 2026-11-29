@@ -201,27 +201,6 @@ print(json.dumps({'type': 'text', 'part': {'text': text}}), flush=True)
     cx.update(|cx| cx.quit());
 }
 
-fn click_in(w: &mut Window, cx: &mut App, scroll: &str, id: &str) {
-    w.render_frame(cx);
-    for _ in 0..30 {
-        let bounds = w.find(id.to_string()).bounds();
-        let area = w.find(scroll.to_string()).bounds();
-        let top = area.top().max(px(110.));
-        let bottom = area.bottom().min(w.viewport_size().height - px(40.)) - px(8.);
-        if bounds.top() >= top && bounds.bottom() <= bottom {
-            break;
-        }
-        let delta = if bounds.top() < top { 120. } else { -120. };
-        w.scroll(
-            scroll.to_string(),
-            ScrollDelta::Pixels(point(px(0.), px(delta))),
-            cx,
-        );
-    }
-    assert!(w.find(id.to_string()).visible(), "Could not scroll to {id}");
-    w.click(id.to_string(), cx);
-}
-
 /// Verify actual element positions in all three views, including execution groups.
 pub fn display_order() {
     let mut store = Store::empty();
@@ -446,7 +425,7 @@ pub fn list_scroll() {
         .unwrap();
         elapsed.push(start.elapsed().as_secs_f64() * 1000.);
         if n == 14 {
-            cx.update_window(handle, |_, w, cx| {
+            cx.update_window(handle, |_, _w, cx| {
                 assert!(
                     view.as_ref()
                         .unwrap()

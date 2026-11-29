@@ -139,12 +139,12 @@ pub fn fit_response(mut response: ProviderResponse, max_bytes: usize) -> Provide
             response.warnings.push("response_truncated".to_owned());
         }
     }
-    if encoded_len(&response) > max_bytes {
-        if let Some(first) = response.sources.first_mut() {
-            first.content = truncate_chars(&first.content, 4_000);
-            if !response.warnings.iter().any(|w| w == "content_truncated") {
-                response.warnings.push("content_truncated".to_owned());
-            }
+    if encoded_len(&response) > max_bytes
+        && let Some(first) = response.sources.first_mut()
+    {
+        first.content = truncate_chars(&first.content, 4_000);
+        if !response.warnings.iter().any(|w| w == "content_truncated") {
+            response.warnings.push("content_truncated".to_owned());
         }
     }
     response

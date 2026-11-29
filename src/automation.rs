@@ -974,7 +974,7 @@ mod tests {
         store.push_automation(fourth);
         store.remove_automation(4);
         {
-            let mut occurrence = store.occurrence_mut(1).unwrap();
+            let occurrence = store.occurrence_mut(1).unwrap();
             occurrence.id += 10;
         }
         let error = store
@@ -1271,7 +1271,7 @@ mod tests {
     fn loaded_occurrences_reject_duplicate_trigger_keys_and_missing_definitions() {
         let mut store = Store::empty();
         store.push_automation(definition());
-        let mut occurrence = queued_occurrence();
+        let occurrence = queued_occurrence();
         assert!(store.validate_automation_integrity().is_ok());
         store.push_occurrence(occurrence.clone());
         let mut duplicate = occurrence.clone();

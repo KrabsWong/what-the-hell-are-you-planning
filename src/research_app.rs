@@ -787,7 +787,7 @@ impl TaskApp {
                 .iter()
                 .any(|line| line == research::BROWSER_HANDOFF_LOG)
         {
-            let mut stored = self.store.run_at_mut(index).unwrap();
+            let stored = self.store.run_at_mut(index).unwrap();
             let materials = stored
                 .attachments
                 .iter()
@@ -818,7 +818,7 @@ impl TaskApp {
             && self.store.research_signature(run.task_id).as_ref() != Some(&run.input_signature)
         {
             {
-                let mut stored = self.store.run_at_mut(index).unwrap();
+                let stored = self.store.run_at_mut(index).unwrap();
                 stored.status = "Stale".into();
                 stored.logs.push("[research] Task materials, context or dependencies changed during execution. Run again with the latest inputs.".into());
             }
@@ -851,7 +851,7 @@ impl TaskApp {
                 })
                 .map(|report| {
                     {
-                        let mut stored = self.store.run_at_mut(index).unwrap();
+                        let stored = self.store.run_at_mut(index).unwrap();
                         if report.blocker == Some(research::Blocker::BrowserHandoff) {
                             stored.logs.push(research::BROWSER_HANDOFF_LOG.into());
                         }
@@ -879,7 +879,7 @@ impl TaskApp {
         };
         if let Err(e) = result {
             {
-                let mut run = self.store.run_at_mut(index).unwrap();
+                let run = self.store.run_at_mut(index).unwrap();
                 run.status = "Failed".into();
                 run.logs.push(format!("[error] [validation] {e}"));
             }
@@ -949,7 +949,7 @@ impl TaskApp {
                     occurrence,
                     "Waiting for the approved step retry; the period, inputs and time window are unchanged.",
                 );
-                if let Some(mut value) = self.store.occurrence_mut(occurrence)
+                if let Some(value) = self.store.occurrence_mut(occurrence)
                     && !value.run_ids.contains(&retry_id)
                 {
                     value.run_ids.push(retry_id);

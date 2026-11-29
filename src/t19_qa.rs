@@ -466,7 +466,7 @@ fn automation_result_fixture(directory: &Path) -> (Store, u64, u64) {
     store.push_run(run);
     let occurrence_id = occurrence.id;
     {
-        let mut stored = store.occurrence_mut(occurrence_id).unwrap();
+        let stored = store.occurrence_mut(occurrence_id).unwrap();
         stored.status = crate::automation::OccurrenceStatus::Succeeded;
         stored.run_ids = vec![run_id];
         stored.final_run_id = Some(run_id);
@@ -1473,7 +1473,7 @@ fn keyboard_surface(
     let store = fixture(&directory);
     let path = directory.join("workspace.sqlite3");
     Storage::new(path.clone()).save(&store).unwrap();
-    let (mut cx, handle, app) = with_app(store, &path, 1000., 680., |app, w, cx| {
+    let (mut cx, handle, app) = with_app(store, &path, 1000., 680., |app, _w, cx| {
         app.set_scope_identity(Scope::All);
         app.fixture_select_task(Some(1));
         cx.notify();
@@ -1650,7 +1650,7 @@ fn global_search_keyboard(root: &Path) {
     let store = search_fixture(&directory);
     let path = directory.join("workspace.sqlite3");
     Storage::new(path.clone()).save(&store).unwrap();
-    let (mut cx, handle, app) = with_app(store, &path, 1000., 680., |app, w, cx| {
+    let (mut cx, handle, app) = with_app(store, &path, 1000., 680., |app, _w, cx| {
         app.set_scope_identity(Scope::All);
         cx.notify();
     });
@@ -2084,7 +2084,7 @@ pub fn automation_dialog_first_scroll() {
     let run_ids = store.occurrence(occurrence).unwrap().run_ids.clone();
     if repeat > 1 {
         for id in &run_ids {
-            let Some(mut run) = store.run_mut(*id) else {
+            let Some(run) = store.run_mut(*id) else {
                 continue;
             };
             if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&run.output)

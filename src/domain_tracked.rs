@@ -481,17 +481,6 @@ impl<T> TrackedScalar<T> {
         self.epoch = self.epoch.saturating_add(1);
     }
 
-    pub(in crate::domain) fn mutate(&mut self, apply: impl FnOnce(&mut T))
-    where
-        T: Clone + PartialEq,
-    {
-        let before = self.value.clone();
-        apply(&mut self.value);
-        if self.value != before {
-            self.mark();
-        }
-    }
-
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -504,33 +493,6 @@ impl<T> TrackedScalar<T> {
 
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    pub(crate) fn tracked_mut(&mut self) -> TrackedScalarMut<'_, T> {
-        TrackedScalarMut { scalar: self }
-    }
-}
-
-pub struct TrackedScalarMut<'a, T> {
-    scalar: &'a mut TrackedScalar<T>,
-}
-
-impl<T> Deref for TrackedScalarMut<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        &self.scalar.value
-    }
-}
-
-impl<T> DerefMut for TrackedScalarMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.scalar.value
-    }
-}
-
-impl<T> Drop for TrackedScalarMut<'_, T> {
-    fn drop(&mut self) {
-        self.scalar.mark();
     }
 }
 
@@ -727,23 +689,6 @@ impl<T> TrackedList<T> {
     }
 }
 
-pub struct TrackedListMut<'a, T> {
-    item: &'a mut T,
-}
-
-impl<T> Deref for TrackedListMut<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        self.item
-    }
-}
-
-impl<T> DerefMut for TrackedListMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.item
-    }
-}
-
 impl<T> Deref for TrackedList<T> {
     type Target = [T];
     fn deref(&self) -> &Self::Target {
@@ -804,39 +749,6 @@ impl<T: std::fmt::Debug> std::fmt::Debug for TrackedList<T> {
 impl<T: serde::Serialize> serde::Serialize for TrackedList<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.items.iter())
-    }
-}
-
-pub struct TrackedMut<'a, T> {
-    value: &'a mut T,
-    key: EntityKey,
-    dirty: &'a mut DirtySet,
-    identity: fn(&T) -> EntityKey,
-}
-
-impl<T> Deref for TrackedMut<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        self.value
-    }
-}
-
-impl<T> DerefMut for TrackedMut<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value
-    }
-}
-
-impl<T> Drop for TrackedMut<'_, T> {
-    fn drop(&mut self) {
-        if (self.identity)(self.value) != self.key {
-            self.dirty.violation = Some(format!(
-                "entity identity changed while tracked: expected {:?}",
-                self.key
-            ));
-            return;
-        }
-        self.dirty.mark_upsert(self.key);
     }
 }
 
@@ -1195,9 +1107,8 @@ mod tests {
         )
         .unwrap();
         assert!(vec.pending_changes().unwrap().is_empty());
-        let mut visible = vec.tracked_mut(EntityKey::Task(1)).unwrap();
+        let visible = vec.tracked_mut(EntityKey::Task(1)).unwrap();
         visible.title = "changed".into();
-        drop(visible);
         let cloned = vec.clone();
         assert_eq!(cloned.pending_changes().unwrap().len(), 1);
         assert_eq!(vec.pending_changes().unwrap().len(), 1);
@@ -1212,7 +1123,7 @@ mod tests {
         )
         .unwrap();
         {
-            let mut guard = vec.tracked_mut(EntityKey::Task(1)).unwrap();
+            let guard = vec.tracked_mut(EntityKey::Task(1)).unwrap();
             guard.id = 2;
         }
         assert!(vec.pending_changes().is_err());

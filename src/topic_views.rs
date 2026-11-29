@@ -148,28 +148,6 @@ fn topic_inline_title(
         .into_any_element()
 }
 
-pub(crate) fn topic_context_title(
-    id: impl Into<ElementId>,
-    title: String,
-    copied: bool,
-) -> AnyElement {
-    let mut text = String::new();
-    if copied {
-        text.push_str("[Copy](topic-tag:copy) ");
-    }
-    for ch in title.chars() {
-        if ch.is_ascii_punctuation() {
-            text.push('\\');
-        }
-        text.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
-    }
-    gpui_kit::base::text::TextView::markdown(id, text)
-        .plugin(TopicTitleTags(None))
-        .text_sm()
-        .line_height(relative(1.35))
-        .into_any_element()
-}
-
 #[derive(Clone)]
 pub(crate) struct ProjectChoice {
     pub id: u64,

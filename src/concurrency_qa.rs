@@ -585,7 +585,7 @@ fn wait(
                         .map(|run| run.id)
                         .collect();
                     for id in ids {
-                        if let Some(mut run) = a.store.run_mut(id) {
+                        if let Some(run) = a.store.run_mut(id) {
                             run.retry_not_before = Some(0);
                         }
                     }

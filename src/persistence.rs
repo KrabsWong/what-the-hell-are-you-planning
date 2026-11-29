@@ -445,7 +445,7 @@ fn normalize_removed_task_fields(mut value: serde_json::Value) -> serde_json::Va
         .and_then(serde_json::Value::as_array_mut)
     {
         for task in tasks {
-            if let Some(object) = task.as_object_mut() {
+            if let Some(_object) = task.as_object_mut() {
                 crate::domain::normalize_legacy_stage_value(task);
             }
         }

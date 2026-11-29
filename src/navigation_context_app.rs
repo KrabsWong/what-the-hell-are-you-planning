@@ -126,15 +126,6 @@ fn settings_index(tab: SettingsTab) -> usize {
     }
 }
 
-fn settings_tab(index: usize) -> SettingsTab {
-    match index {
-        1 => SettingsTab::Models,
-        2 => SettingsTab::Publishing,
-        3 => SettingsTab::About,
-        _ => SettingsTab::General,
-    }
-}
-
 fn pixels_y(handle: &ScrollHandle) -> f32 {
     handle.offset().y.as_f32()
 }
@@ -148,21 +139,6 @@ impl TaskApp {
     pub(crate) fn record_origin(&mut self) {
         let frame = self.capture_return_frame();
         self.record_return_frame(frame);
-    }
-
-    /// A card's Open steps is a user drill-down. Back restores the page that
-    /// actually showed the card, including All/Project/Topic/Archive, filter
-    /// and scroll; breadcrumbs remain structural.
-    pub(crate) fn record_goal_origin(&mut self, _task: u64) {
-        // A card's Open steps is a drill-down from the page that actually shows
-        // the card. Capture that initiating context (All/Project/Topic/Archive,
-        // including filter and scroll) rather than rewriting it to the
-        // goal's Topic. Breadcrumbs remain structural parents.
-        self.record_origin();
-    }
-
-    pub(crate) fn remember_recent_surface(&mut self, task: u64, surface: RecentSurface) {
-        self.navigation.recent_surfaces.insert(task, surface);
     }
 
     /// Snapshot the current page for a later Back. Only user drill-down handlers
@@ -293,126 +269,6 @@ impl TaskApp {
         }
     }
 
-    /// Apply one validated origin. This never records another origin.
-    pub(crate) fn apply_origin(&mut self, origin: Origin, w: &mut Window, cx: &mut Context<Self>) {
-        match origin {
-            Origin::ResearchList {
-                scope,
-                query,
-                all_status,
-                scroll,
-            } => {
-                self.navigate(scope, w, cx);
-                self.all_status = all_status;
-                self.set_query(query.clone());
-                self.search.update(cx, |s, cx| s.set_value(query, w, cx));
-                self.navigation
-                    .task_list_scroll
-                    .0
-                    .borrow()
-                    .base_handle
-                    .set_offset(point(px(0.), px(scroll.y)));
-            }
-            Origin::ResearchTopic { topic, scroll } => {
-                self.navigate(Scope::Topic(topic), w, cx);
-                self.navigation
-                    .topic_scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::ResearchTask { task, scroll } => {
-                self.open_task(task, w, cx);
-                self.detail_scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::ResearchResult { task, run, scroll } => {
-                if self.store.task(task).is_some()
-                    && self.store.runs().iter().any(|candidate| candidate.id == run)
-                {
-                    self.open_task(task, w, cx);
-                    self.set_result_selection(Some(task), Some(run));
-                    self.show_run_result = true;
-                    self.show_run_details = false;
-                } else {
-                    self.navigate(Scope::All, w, cx);
-                }
-                self.result_scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::SettingsPage { tab, scroll } => {
-                self.navigate(Scope::Settings, w, cx);
-                self.set_settings_tab(settings_tab(tab));
-                self.settings_scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::AutomationList { scroll } => {
-                self.open_automations(w, cx);
-                self.automation_ui
-                    .scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::AutomationResults {
-                filter,
-                history_limit,
-                scroll,
-            } => {
-                self.navigate(Scope::AutomationRuns, w, cx);
-                self.automation_ui.result_filter = filter;
-                self.automation_ui.history_limit = history_limit;
-                self.automation_ui
-                    .scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::AutomationDetail { automation, scroll } => {
-                self.open_automation(automation, w, cx);
-                self.automation_ui
-                    .scroll
-                    .set_offset(point(px(scroll.x), px(scroll.y)));
-            }
-            Origin::AutomationSettings {
-                automation,
-                settings_scroll,
-            } => {
-                self.open_automation(automation, w, cx);
-                self.open_automation_settings(w, cx);
-                self.automation_ui
-                    .settings_scroll
-                    .set_offset(point(px(settings_scroll.x), px(settings_scroll.y)));
-            }
-            Origin::AutomationPeriod {
-                automation,
-                occurrence,
-                under,
-                dialog_scroll,
-            } => {
-                match under {
-                    PeriodUnder::Detail { scroll } => {
-                        self.open_automation(automation, w, cx);
-                        self.automation_ui
-                            .scroll
-                            .set_offset(point(px(scroll.x), px(scroll.y)));
-                    }
-                    PeriodUnder::Results {
-                        filter,
-                        history_limit,
-                        scroll,
-                    } => {
-                        self.navigate(Scope::AutomationRuns, w, cx);
-                        self.automation_ui.result_filter = filter;
-                        self.automation_ui.history_limit = history_limit;
-                        self.automation_ui
-                            .scroll
-                            .set_offset(point(px(scroll.x), px(scroll.y)));
-                    }
-                }
-                self.open_occurrence_result(occurrence, w, cx);
-                self.automation_ui
-                    .dialog_scroll
-                    .set_offset(point(px(dialog_scroll.x), px(dialog_scroll.y)));
-            }
-        }
-        cx.notify();
-    }
-
     /// Open a destination selected by global search. The caller page is recorded
     /// so Back restores its filters and scroll (D5).
     pub(crate) fn attempt_navigation(
@@ -501,18 +357,6 @@ impl TaskApp {
             }
         }
         self.open_task(task, w, cx);
-    }
-
-    pub(crate) fn recent_target(&self, task: u64) -> NavigationTarget {
-        NavigationTarget::Recent {
-            task,
-            surface: self
-                .navigation
-                .recent_surfaces
-                .get(&task)
-                .copied()
-                .unwrap_or(RecentSurface::Task),
-        }
     }
 
     pub(crate) fn set_automation_baseline(&mut self, cx: &App) {
@@ -722,7 +566,7 @@ impl TaskApp {
             DecisionSurface::TaskEdit { .. } => {
                 use crate::task_edit_app::TaskSaveOutcome;
                 match self.request_save_draft_outcome(w, cx) {
-                    TaskSaveOutcome::Saved | TaskSaveOutcome::NoChanges => SaveOutcome::Saved,
+                    TaskSaveOutcome::Saved => SaveOutcome::Saved,
                     TaskSaveOutcome::Saving => {
                         let instance = self.task_editor_instance();
                         let Some(values) = self.draft_editor_values(cx) else {

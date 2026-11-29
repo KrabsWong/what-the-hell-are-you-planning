@@ -661,7 +661,7 @@ fn instruction_validation_check(root: &Path) {
         )
         .unwrap();
     {
-        let mut definition = store.automation_mut(id).unwrap();
+        let definition = store.automation_mut(id).unwrap();
         definition.expected_result = "Send email the answer".into();
         definition.approval = None;
         definition.status = DefinitionStatus::Draft;
@@ -1318,7 +1318,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({'status':'complete','
         .update_window(handle, |_, _, cx| {
             app.update(cx, |a, cx| {
                 {
-                    let mut definition = a.store.automation_mut(id).unwrap();
+                    let definition = a.store.automation_mut(id).unwrap();
                     definition.anchor = Some(next_now - 60);
                     definition.cursor = Some(next_now);
                 }
@@ -3689,7 +3689,7 @@ fn undo_protection_check(root: &Path) {
                 // Resume the paused schedule before planning its next tick.
                 a.store.resume_schedule(paused, now).unwrap();
                 {
-                    let mut definition = a.store.automation_mut(paused).unwrap();
+                    let definition = a.store.automation_mut(paused).unwrap();
                     definition.anchor = Some(now - 600);
                     definition.cursor = Some(now);
                 }
@@ -4992,7 +4992,7 @@ print(json.dumps({'type':'text','part':{'text':json.dumps(plan)}}), flush=True)
     );
     let legacy_id = cx
         .update_window(handle, |_, _, cx| {
-            app.update(cx, |a, cx| {
+            app.update(cx, |a, _cx| {
                 let mut legacy = a.store.runs().last().unwrap().clone();
                 legacy.id = a.store.runs().iter().map(|run| run.id).max().unwrap() + 1;
                 legacy.planning_owner = None;
@@ -5685,7 +5685,7 @@ fn ui_interaction(root: &Path) -> PathBuf {
     cx.update_window(handle, |_, _, cx| {
         app.update(cx, |a, cx| {
             {
-                let mut definition = a.store.automation_mut(id).unwrap();
+                let definition = a.store.automation_mut(id).unwrap();
                 definition.anchor = Some(now - 660);
                 definition.cursor = Some(now - 60);
             }
@@ -6214,7 +6214,7 @@ fn ui_interaction(root: &Path) -> PathBuf {
         w.render_frame(cx);
     })
     .unwrap();
-    cx.update_window(handle, |_, w, _| {
+    cx.update_window(handle, |_, _w, _| {
     })
     .unwrap();
     screenshot(&mut cx, handle, &directory, "06-results-blank-column.png");
@@ -6252,7 +6252,7 @@ fn ui_interaction(root: &Path) -> PathBuf {
                     &format!("scroll-fixture-{index}"),
                     now + index,
                 ) {
-                    if let Some(mut value) = a.store.occurrence_mut(occurrence.id) {
+                    if let Some(value) = a.store.occurrence_mut(occurrence.id) {
                         value.status = crate::automation::OccurrenceStatus::Cancelled;
                     }
                 }
@@ -6746,14 +6746,13 @@ fn settings_hierarchy_fixture(root: &Path) {
                     )
                     .unwrap();
                 enable(&mut store, id);
-                let mut definition = store.automation_mut(id).unwrap();
+                let definition = store.automation_mut(id).unwrap();
                 let approval = definition.approval.as_mut().unwrap();
                 approval.models = std::array::from_fn(|_| {
                     "provider-with-a-long-name/research-model-with-an-extended-version-identifier"
                         .into()
                 });
                 approval.agents = std::array::from_fn(|_| Some("OpenCode".into()));
-                drop(definition);
                 Storage::new(path.clone()).save(&store).unwrap();
                 let mut cx = HeadlessAppContext::with_platform(
                     platform::current_platform(true).text_system(),
@@ -6901,7 +6900,7 @@ fn list_hierarchy_fixture(root: &Path) {
             let occurrence = store
                 .request_manual_occurrence(id, &format!("list-{id}"), now() - 600)
                 .unwrap();
-            let mut occurrence = store.occurrence_mut(occurrence.id).unwrap();
+            let occurrence = store.occurrence_mut(occurrence.id).unwrap();
             occurrence.status = status;
             occurrence.actual_started_at = Some(now() - 590);
         }
@@ -7340,7 +7339,7 @@ pub fn performance_fixture() {
     let save_started = std::time::Instant::now();
     cx.update_window(handle, |_, _, cx| {
         app.update(cx, |a, _| {
-            if let Some(mut definition) = a.store.automation_mut(id) {
+            if let Some(definition) = a.store.automation_mut(id) {
                 definition.name.push(' ');
             }
             a.persist_if_changed(true);

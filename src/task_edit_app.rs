@@ -13,8 +13,8 @@
 use crate::app::TaskApp;
 use crate::draft_exit::TaskEditValues;
 use crate::scoped_edit::{
-    CommentEditPlan, ScopedEditError, StageIntent, TaskEditField, TaskEditInput, TaskEditPlan,
-    TaskEditValue, apply_comment_edit, apply_task_edit, prepare_comment_edit, prepare_task_edit,
+    CommentEditPlan, ScopedEditError, StageIntent, TaskEditInput, TaskEditPlan,
+    apply_comment_edit, apply_task_edit, prepare_comment_edit, prepare_task_edit,
     rebase_task_edit,
 };
 use gpui_kit::*;
@@ -54,7 +54,6 @@ pub(crate) enum TaskSaveOutcome {
     Saved,
     /// Accepted and queued in memory, not yet durable. Never treated as Saved.
     Saving,
-    NoChanges,
     PendingImpact,
     PendingDurability(String),
     RetryableFailure(String),
@@ -63,7 +62,7 @@ pub(crate) enum TaskSaveOutcome {
 
 impl TaskSaveOutcome {
     pub(crate) fn is_saved(&self) -> bool {
-        matches!(self, Self::Saved | Self::NoChanges)
+        matches!(self, Self::Saved)
     }
 }
 
@@ -319,56 +318,6 @@ impl TaskApp {
         } else {
             TaskSaveOutcome::Saving
         }
-    }
-
-    /// Direct property change. Reuses the shared task-edit preparation
-    /// and does not enter the task-editor draft/navigation path.
-    pub(crate) fn apply_task_metadata(
-        &mut self,
-        id: u64,
-        field: TaskEditField,
-        value: TaskEditValue,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if field != TaskEditField::DueDate {
-            self.show_save_error("This property requires the task editor.", cx);
-            return false;
-        }
-        let Some(mut input) = self.task_edit_input_from_task(id, StageIntent::Manual) else {
-            self.show_save_error("Task not found.", cx);
-            return false;
-        };
-        match field {
-            TaskEditField::DueDate => {
-                let TaskEditValue::Text(value) = value else {
-                    return false;
-                };
-                input.due_date = value;
-            }
-            _ => unreachable!(),
-        }
-        let plan = match prepare_task_edit(&self.store, &input) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.show_save_error(&scoped_error_text(error), cx);
-                return false;
-            }
-        };
-        if let Err(message) = self.validate_live_task_edit_eligibility(&plan) {
-            self.show_save_error(&message, cx);
-            return false;
-        }
-        let reviewed = reviewed_from_input(&input);
-        self.commit_prepared_task_change(
-            PreparedTaskSave {
-                input,
-                plan,
-                reviewed,
-            },
-            None,
-            cx,
-        )
-        .is_saved()
     }
 
     /// Direct property or stage change and scoped step reopen.
@@ -660,7 +609,7 @@ impl TaskApp {
             cx,
         );
         match &outcome {
-            TaskSaveOutcome::Saved | TaskSaveOutcome::NoChanges => {
+            TaskSaveOutcome::Saved => {
                 self.pending_task_edit = None;
                 self.research_save_impact = None;
             }

@@ -287,7 +287,7 @@ fn read_v4_store(root: &Path, path: &Path) -> Result<Store, String> {
     crate::sqlite_v4::SqliteV4::open(path, root, incarnation)?.load_store()
 }
 
-fn open_live(root: &Path, path: &Path) -> Result<Fixture, String> {
+fn open_live(_root: &Path, path: &Path) -> Result<Fixture, String> {
     let storage = Storage::new(path.to_path_buf());
     let _ = storage.upgrade_paths(|_| {});
     let lock = storage.acquire_lock()?;
@@ -321,7 +321,7 @@ fn open_live(root: &Path, path: &Path) -> Result<Fixture, String> {
         .map_err(|error| format!("open window failed: {error:?}"))?;
     let app = app.ok_or("live app was not created")?;
     let mut cx = cx;
-    cx.update_window(window.into(), |_, w, cx| {
+    cx.update_window(window.into(), |_, _w, cx| {
         app.update(cx, |a, cx| a.poll_runtime(cx))
     })
     .map_err(|error| format!("initial pump failed: {error:?}"))?;
@@ -2893,44 +2893,6 @@ fn sql_hash(conn: &rusqlite::Connection, sql: &str) -> Result<(usize, String), S
     Ok((count, format!("{:x}", hash.finalize())))
 }
 
-fn sql_audit(path: &Path) -> Result<serde_json::Value, String> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| error.to_string())?;
-    let tables = [
-        (
-            "automations",
-            "SELECT id,status,updated_at,payload FROM automations ORDER BY id",
-        ),
-        (
-            "occurrences",
-            "SELECT id,automation_id,status,unread,trigger_key,snapshot_hash,payload FROM automation_occurrences ORDER BY id",
-        ),
-        (
-            "runs",
-            "SELECT id,task_id,occurrence_id,status,has_body,body_bytes,payload FROM runs ORDER BY id",
-        ),
-        (
-            "run_bodies",
-            "SELECT run_id,body FROM run_bodies ORDER BY run_id",
-        ),
-        (
-            "occurrence_snapshots",
-            "SELECT hash,payload,refs FROM occurrence_snapshots ORDER BY hash",
-        ),
-        ("tasks", "SELECT id,stage,payload FROM tasks ORDER BY id"),
-    ];
-    let mut out = serde_json::Map::new();
-    for (name, sql) in tables {
-        let (count, hash) = sql_hash(&conn, sql)?;
-        out.insert(
-            name.into(),
-            serde_json::json!({"rows": count, "sha256": hash}),
-        );
-    }
-    Ok(serde_json::Value::Object(out))
-}
-
 fn seed_live_workspace_with_history(root: &Path) -> Result<(PathBuf, u64), String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
     let mut store = Store::empty();
@@ -3663,7 +3625,7 @@ fn lazy_period_store(root: &Path) -> Result<(Store, u64, u64, Vec<u64>), String>
         store.push_run(run);
         next_id += 1;
     }
-    if let Some(mut value) = store.occurrence_mut(occurrence.id) {
+    if let Some(value) = store.occurrence_mut(occurrence.id) {
         value.run_ids = run_ids.clone();
         value.final_run_id = run_ids.last().copied();
         value.status = crate::automation::OccurrenceStatus::Succeeded;
@@ -3797,7 +3759,7 @@ fn lazy_body_missing_and_retry(root: &Path) -> Result<(), String> {
     }
     // Explicit body retry must re-request this run, not use the persistence footer.
     cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
+        app.update(cx, |a, _cx| {
             a.run_body_state.insert(
                 final_run,
                 crate::history_reader::BodyLoad::Failed {
@@ -3850,7 +3812,7 @@ fn lazy_latest_attempt_invalidates(root: &Path) -> Result<(), String> {
         let a = app.read(cx);
         let mut store = a.store.clone();
         let next_id = store.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1;
-        let mut failed = crate::domain::AgentRun {
+        let failed = crate::domain::AgentRun {
             automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,

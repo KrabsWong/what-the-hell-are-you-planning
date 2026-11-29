@@ -182,7 +182,7 @@ fn completed_noop_and_title_undo(root: &Path) {
         w.render_frame(cx);
     })
     .unwrap();
-    cx.update_window(handle, |_, w, cx| {
+    cx.update_window(handle, |_, _w, cx| {
         let app = app.read(cx);
         assert_eq!(app.store.task(goal).unwrap().stage, Stage::Backlog);
         assert!(app.draft.is_none());
@@ -418,7 +418,7 @@ fn comment_failed_save_retry(root: &Path) {
     })
     .unwrap();
     cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |app, cx| {
+        app.update(cx, |app, _cx| {
             app.store.task_mut(steps[1]).unwrap().title = "Sibling changed after failure".into();
             app.store.reconcile_goal_approvals();
             app.storage = Some(Storage::new(path.clone()));
@@ -661,7 +661,7 @@ fn stage_property_and_undo(root: &Path) {
 fn reopen_step_and_undo(root: &Path) {
     let directory = root.join("reopen-step");
     std::fs::create_dir_all(&directory).unwrap();
-    let (mut store, goal, steps) = workspace(&directory);
+    let (mut store, _goal, steps) = workspace(&directory);
     let child = steps[0];
     store.set_stage(child, Stage::Cancelled).unwrap();
     let path = directory.join("workspace.sqlite3");
@@ -804,7 +804,7 @@ fn material_add_remove_undo_ui(root: &Path) {
     });
     let resolved_b = crate::attachments::resolve(&data_dir, &attachment_b).unwrap();
     app.update(&mut cx, |app, _| {
-        let mut run = crate::domain::AgentRun {
+        let run = crate::domain::AgentRun {
             id: 990,
             task_id: task,
             task_title: "Material task".into(),
@@ -1043,7 +1043,7 @@ fn material_failure_cancel_and_retry(root: &Path) {
     // blocks a new import admission without clearing the pending operation.
     let third = directory.join("third-material.pdf");
     std::fs::write(&third, b"%PDF-1.4\nthird material\n").unwrap();
-    cx.update_window(handle, |_, w, cx| {
+    cx.update_window(handle, |_, _w, cx| {
         app.update(cx, |app, cx| {
             app.import_attachments(task, vec![third], cx);
             assert!(!app.request_material_remove(task, 0, cx));
@@ -1682,7 +1682,7 @@ fn material_workspace_switch_during_verify(root: &Path) {
 fn confirm_retry_preserves_unrelated_fields(root: &Path) {
     let directory = root.join("retry-labels");
     std::fs::create_dir_all(&directory).unwrap();
-    let (store, goal, steps) = workspace(&directory);
+    let (store, goal, _steps) = workspace(&directory);
     let activity_before = store.task(goal).unwrap().activity.len();
     let path = directory.join("workspace.sqlite3");
     Storage::new(path.clone()).save(&store).unwrap();

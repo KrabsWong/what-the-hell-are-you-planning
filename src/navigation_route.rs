@@ -161,9 +161,6 @@ impl ResultSelection {
     pub(crate) fn empty() -> Self {
         Self { run: None }
     }
-    pub(crate) fn run(&self) -> Option<RunId> {
-        self.run
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,9 +175,6 @@ impl ResearchResultPage {
     }
     pub(crate) fn owner(&self) -> ResultOwner {
         self.owner
-    }
-    pub(crate) fn selection(&self) -> ResultSelection {
-        self.selection
     }
     pub(crate) fn run(&self) -> Option<RunId> {
         self.selection.run
@@ -852,23 +846,11 @@ impl NavState {
     pub(crate) fn returns(&self) -> &ReturnStack {
         &self.returns
     }
-    pub(crate) fn last_return(&self) -> Option<&ReturnFrame> {
-        self.returns.last()
-    }
     pub(crate) fn record_return(&mut self, frame: ReturnFrame) {
         self.returns.record(frame);
     }
     pub(crate) fn clear_returns(&mut self) {
         self.returns.clear();
-    }
-    pub(crate) fn remember_recent_surface(&mut self, task: TaskId, surface: RecentSurface) {
-        self.recent_surfaces.insert(task, surface);
-    }
-    pub(crate) fn recent_surface(&self, task: TaskId) -> RecentSurface {
-        self.recent_surfaces
-            .get(&task)
-            .copied()
-            .unwrap_or(RecentSurface::Task)
     }
     pub(crate) fn data_scope(&self, store: &Store) -> DataScope {
         self.route.data_scope(store)
@@ -1245,29 +1227,6 @@ impl NavState {
             }
             _ => Err(NavReject::InvalidRoute),
         }
-    }
-
-    pub(crate) fn set_research_filters(&mut self, all_status: AllStatus) -> Result<(), NavReject> {
-        match &mut self.route {
-            Route::ResearchList(page) => {
-                page.all_status = all_status;
-                Ok(())
-            }
-            _ => Err(NavReject::InvalidRoute),
-        }
-    }
-
-    pub(crate) fn select_run(&mut self, store: &Store, run: RunId) -> Result<(), NavReject> {
-        let mut candidate = self.clone();
-        let Route::ResearchResult(page) = &mut candidate.route else {
-            return Err(NavReject::InvalidRoute);
-        };
-        let next = ResearchResultPage::new(page.owner, ResultSelection { run: Some(run) });
-        validate_result_page(&next, store)?;
-        candidate.route = Route::ResearchResult(next);
-        candidate.validate(store)?;
-        *self = candidate;
-        Ok(())
     }
 
     pub(crate) fn set_results_filter(

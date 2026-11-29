@@ -152,7 +152,7 @@ mod tests {
             .unwrap();
         store.push_run(store.prepare_run(goal).unwrap());
         let id = {
-            let mut run = store.last_run_mut().unwrap();
+            let run = store.last_run_mut().unwrap();
             run.status = "Failed".into();
             run.session_id = Some("existing-session".into());
             run.output = "Partial output".into();

@@ -247,7 +247,6 @@ pub(crate) struct DispatchStatusRetirement {
     pub run_id: u64,
     pub rerun: bool,
     pub replacement: Option<u64>,
-    pub had_claim: bool,
     /// No claim remains (never existed or its removal was acknowledged).
     pub claim_done: bool,
     pub claim_enqueued: bool,
@@ -1135,10 +1134,6 @@ impl TaskApp {
         let undo = match crate::scoped_settings::apply_settings_change(&mut staged, change) {
             Ok(undo) => undo,
             Err(crate::scoped_settings::SettingsError::NoChange) => return true,
-            Err(crate::scoped_settings::SettingsError::Rejected(message)) => {
-                self.show_save_error(message, cx);
-                return false;
-            }
         };
         let acceptance = match self.save_staged_store(
             &staged,
@@ -1255,34 +1250,6 @@ impl TaskApp {
     pub fn show_action_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.error = message.into();
         self.save_feedback = None;
-        cx.notify();
-    }
-    pub fn confirm_save(&mut self, message: &str, cx: &mut Context<Self>) {
-        self.persist_if_changed(true);
-        if !self.storage_error.is_empty() {
-            self.show_save_error(self.storage_error.clone(), cx);
-        } else if self.storage.is_none() {
-            self.show_save_error(
-                "Changes are only in memory. Workspace storage is unavailable.",
-                cx,
-            );
-        } else {
-            self.error.clear();
-            self.toast = message.into();
-            self.save_feedback = Some(Ok(message.into()));
-            cx.notify();
-        }
-    }
-    pub fn finish(&mut self, result: Result<(), String>, message: &str, cx: &mut Context<Self>) {
-        match result {
-            Ok(()) => {
-                self.toast = message.into();
-                self.error.clear();
-            }
-            Err(e) => {
-                self.error = e;
-            }
-        }
         cx.notify();
     }
     /// Read-only page-family projection. The typed `nav` route is the single
@@ -1657,7 +1624,7 @@ impl TaskApp {
     pub(crate) fn push_period_overlay(&mut self, occurrence: u64) -> bool {
         self.pending_result_navigation = None;
         self.automation_ui.pending_period = None;
-        use crate::navigation_route::{Overlay, OverlayKind, Route};
+        use crate::navigation_route::{Overlay, Route};
         let Some(value) = self.store.occurrence(occurrence) else {
             return false;
         };
@@ -1913,7 +1880,7 @@ impl TaskApp {
     /// A disappeared owner falls back inside the same family; return frames are
     /// retained and validated again when Back is used.
     fn reconcile_nav_after_store_change(&mut self) {
-        use crate::navigation_route::Route;
+        
         let route = self.nav.route().clone();
         if self.nav.replace_route(&self.store, route.clone()).is_ok() {
             return;
@@ -2227,11 +2194,6 @@ impl TaskApp {
         title.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
-    pub fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // Bool adapter for the existing caller API. The typed outcome remains
-        // internal; UI save requests use `request_save_draft`.
-        self.request_save_draft(window, cx)
-    }
     /// Scoped undo only needs the edited goal to be idle. Unrelated active or
     /// queued runs must not block a safe task-edit inverse.
     fn scoped_undo_busy_reason_for_task(&self, task: u64) -> Option<String> {
@@ -2283,34 +2245,6 @@ impl TaskApp {
         references
             .iter()
             .any(|path| self.material_cleanup_reserved.contains(path))
-    }
-
-    pub(crate) fn undo_block_reason(&self) -> Option<String> {
-        let global_blocked = !self.active_runs.is_empty()
-            || !self.queued_runs.is_empty()
-            || self
-                .todo_batch
-                .as_ref()
-                .is_some_and(|batch| batch.items.iter().any(|id| batch.contains_pending(*id)));
-        if self.pending_material_job.is_some() {
-            return Some("Material verification is still in progress. Try again shortly.".into());
-        }
-        if self
-            .undo
-            .peek()
-            .is_some_and(|entry| self.undo_references_reserved_material(entry))
-        {
-            return Some("Material cleanup is still in progress. Try again shortly.".into());
-        }
-        match self.undo.peek() {
-            Some(UndoRecord::Domain(_)) if global_blocked => {
-                Some("Stop or finish submitted work before undoing changes.".into())
-            }
-            Some(UndoRecord::TaskEdit(undo)) => self.scoped_undo_busy_reason_for_task(undo.id()),
-            Some(UndoRecord::Comment(undo)) => self.scoped_undo_busy_reason_for_task(undo.id()),
-            Some(UndoRecord::Material(undo)) => self.scoped_undo_busy_reason_for_task(undo.id()),
-            _ => None,
-        }
     }
 
     pub fn undo_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2444,7 +2378,6 @@ impl TaskApp {
                 {
                     self.undo.push_settings(undo);
                     self.error = match error {
-                        crate::scoped_settings::SettingsError::Rejected(message) => message.into(),
                         crate::scoped_settings::SettingsError::NoChange => "Nothing to undo".into(),
                     };
                     cx.notify();
@@ -3062,12 +2995,6 @@ impl TaskApp {
     }
     pub fn start_run(&mut self, id: u64, cx: &mut Context<Self>) {
         let _ = self.start_run_with_navigation(id, true, cx);
-    }
-
-    /// Timer ticks, queue continuations and recovery imports submit work without
-    /// changing the route, selection, drafts or open dialogs.
-    pub(crate) fn start_run_background(&mut self, id: u64, cx: &mut Context<Self>) {
-        let _ = self.start_run_with_navigation(id, false, cx);
     }
 
     /// Batch callers need to distinguish a durably queued run from an accepted
@@ -3701,7 +3628,7 @@ impl TaskApp {
                 };
             if !valid || self.store.run_is_archived(&run) {
                 {
-                    let mut run = self.store.run_at_mut(index).unwrap();
+                    let run = self.store.run_at_mut(index).unwrap();
                     run.status = "Stale".into();
                     run.ended_at = Some(opencode::timestamp());
                     run.logs.push(
@@ -3715,7 +3642,7 @@ impl TaskApp {
             let now = Self::automation_now();
             if run.deadline_at.is_some_and(|deadline| now >= deadline) {
                 {
-                    let mut run = self.store.run_at_mut(index).unwrap();
+                    let run = self.store.run_at_mut(index).unwrap();
                     run.status = "Stale".into();
                     run.ended_at = Some(opencode::timestamp());
                     run.logs.push(if historical_report_regeneration {
@@ -3730,7 +3657,7 @@ impl TaskApp {
             if let Err(error) = self.check_workspace_directory(std::path::Path::new(&run.directory))
             {
                 {
-                    let mut run = self.store.run_at_mut(index).unwrap();
+                    let run = self.store.run_at_mut(index).unwrap();
                     run.status = "Blocked".into();
                     run.ended_at = Some(opencode::timestamp());
                     run.logs.push(format!("[workspace] {error}"));
@@ -3742,7 +3669,7 @@ impl TaskApp {
             if let Some(source) = run.workspace_source.clone() {
                 if let Err(error) = crate::scheduler::migrate_workspace(&source, &run.directory) {
                     {
-                        let mut run = self.store.run_at_mut(index).unwrap();
+                        let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Blocked".into();
                         run.ended_at = Some(opencode::timestamp());
                         run.logs.push(format!("[workspace] {error}"));
@@ -3760,7 +3687,7 @@ impl TaskApp {
                 crate::research::write_dependency_files(&self.store, &self.store.runs()[index])
             {
                 {
-                    let mut run = self.store.run_at_mut(index).unwrap();
+                    let run = self.store.run_at_mut(index).unwrap();
                     run.status = "Blocked".into();
                     run.ended_at = Some(opencode::timestamp());
                     run.logs.push(format!("[workspace] {error}"));
@@ -3776,7 +3703,7 @@ impl TaskApp {
             if let Some(occurrence_id) = automation_occurrence {
                 let Some(occurrence) = self.store.occurrence(occurrence_id).cloned() else {
                     {
-                        let mut run = self.store.run_at_mut(index).unwrap();
+                        let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Blocked".into();
                         run.ended_at = Some(opencode::timestamp());
                         run.logs.push(
@@ -3792,12 +3719,12 @@ impl TaskApp {
                     && automation_research_kind == Some(crate::research::ResearchKind::Advise);
                 if !regeneration && occurrence.first_start_expired(now) {
                     {
-                        let mut run = self.store.run_at_mut(index).unwrap();
+                        let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Stale".into();
                         run.ended_at = Some(opencode::timestamp());
                         run.logs.push("[automation] The queued request exceeded its allowed delay and was skipped.".into());
                     }
-                    let _ = self.store.occurrence_mut(occurrence_id).map(|mut value| value.transition(
+                    let _ = self.store.occurrence_mut(occurrence_id).map(|value| value.transition(
                         crate::automation::OccurrenceStatus::Skipped,
                         Some(crate::automation::OccurrenceReason::new(crate::automation::SkipCode::Expired, "The queued request exceeded its allowed delay before a slot was available.")),
                     ));
@@ -3811,12 +3738,12 @@ impl TaskApp {
                         .is_some_and(|deadline| now >= deadline)
                 {
                     {
-                        let mut run = self.store.run_at_mut(index).unwrap();
+                        let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Stale".into();
                         run.ended_at = Some(opencode::timestamp());
                         run.logs.push("[automation] The occurrence's total time limit was reached before this step started.".into());
                     }
-                    let _ = self.store.occurrence_mut(occurrence_id).map(|mut value| {
+                    let _ = self.store.occurrence_mut(occurrence_id).map(|value| {
                         value.transition(
                             crate::automation::OccurrenceStatus::Failed,
                             Some(crate::automation::OccurrenceReason::new(
@@ -3836,12 +3763,12 @@ impl TaskApp {
                 {
                     let first_start = occurrence.actual_started_at.is_none();
                     let mark_error = match self.store.occurrence_mut(occurrence_id) {
-                        Some(mut value) => value.mark_running(now).err(),
+                        Some(value) => value.mark_running(now).err(),
                         None => None,
                     };
                     if let Some(error) = mark_error {
                         {
-                            let mut run = self.store.run_at_mut(index).unwrap();
+                            let run = self.store.run_at_mut(index).unwrap();
                             run.status = "Blocked".into();
                             run.ended_at = Some(opencode::timestamp());
                             run.logs.push(format!("[automation] {error}"));
@@ -3920,7 +3847,7 @@ impl TaskApp {
                 }
                 Err(e) => {
                     {
-                        let mut run = self.store.run_at_mut(index).unwrap();
+                        let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Failed".into();
                         run.ended_at = Some(opencode::timestamp());
                         run.logs.push(format!("[error] {e}"));
@@ -3947,7 +3874,7 @@ impl TaskApp {
         }
         if let Some(active) = self.active_runs.iter().find(|a| a.id == id) {
             active.handle.cancel();
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Cancelling".into();
                 run.logs.push("[run] Cancellation requested".into());
             }
@@ -3958,7 +3885,7 @@ impl TaskApp {
             .find(|run| run.id == id)
             .is_some_and(|run| run.status == "Recovering")
         {
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Cancelled".into();
                 run.ended_at = Some(opencode::timestamp());
                 run.logs.push(
@@ -3969,7 +3896,7 @@ impl TaskApp {
             self.recovery.checks.remove(&id);
         } else if let Some(index) = self.queued_runs.iter().position(|(run, _)| *run == id) {
             self.queued_runs.remove(index);
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Cancelled".into();
                 run.ended_at = Some(opencode::timestamp());
             }
@@ -4079,7 +4006,7 @@ impl TaskApp {
                 self.toast =
                     format!("Browser paused; research will continue with evidence gaps. {message}");
             }
-            if let Some(mut run) = self.store.run_mut(active.id) {
+            if let Some(run) = self.store.run_mut(active.id) {
                 if record_events(&mut *run, &mut active.had_error, events) {
                     completed.push(active.id);
                 }
@@ -4138,34 +4065,6 @@ impl TaskApp {
             self.pumping = false;
         }
         keep
-    }
-    fn shutdown(&mut self) {
-        self.cancel_automation_timer();
-        self.research_sequences.clear();
-        for mut active in std::mem::take(&mut self.active_runs) {
-            let (stopped, events) = active.handle.stop_and_wait(Duration::from_secs(5));
-            if let Some(mut run) = self.store.run_mut(active.id) {
-                let finished = record_events(&mut *run, &mut active.had_error, events);
-                if !stopped {
-                    run.logs.push(
-                        "[warning] Process cleanup timed out after requesting termination.".into(),
-                    );
-                }
-                if (!finished || run.status == "Cancelled") && run.status != "Blocked" {
-                    run.status = "Interrupted".into();
-                    run.ended_at = Some(opencode::timestamp());
-                    run.logs.push("[interrupted] Application closed before a final result was received; process termination was requested.".into());
-                }
-            }
-            self.finalize_research_run_without_ui(active.id);
-        }
-        for (id, _) in self.queued_runs.drain(..) {
-            if let Some(mut run) = self.store.run_mut(id) {
-                run.status = "Interrupted".into();
-                run.ended_at = Some(opencode::timestamp());
-            }
-        }
-        self.persist_if_changed(true);
     }
 }
 pub(crate) fn record_events(
@@ -4374,7 +4273,7 @@ mod tests {
     fn requested_cancellation_is_not_a_retryable_failure() {
         let mut store = crate::domain::Store::mock();
         store.simulate_run(1).unwrap();
-        let mut run = store.run_at_mut(0).unwrap();
+        let run = store.run_at_mut(0).unwrap();
         run.status = "Cancelling".into();
         super::record_events(
             &mut *run,
@@ -4391,7 +4290,7 @@ mod tests {
     fn browser_handoff_stays_blocked_after_process_cleanup() {
         let mut store = crate::domain::Store::mock();
         store.simulate_run(1).unwrap();
-        let mut run = store.run_at_mut(0).unwrap();
+        let run = store.run_at_mut(0).unwrap();
         assert!(super::record_events(
             &mut *run,
             &mut false,
@@ -4415,7 +4314,7 @@ mod tests {
     fn shutdown_tail_events_preserve_session_output_and_final_status() {
         let mut store = crate::domain::Store::mock();
         store.simulate_run(1).unwrap();
-        let mut run = store.run_at_mut(0).unwrap();
+        let run = store.run_at_mut(0).unwrap();
         run.status = "Running".into();
         assert!(super::record_events(
             &mut *run,

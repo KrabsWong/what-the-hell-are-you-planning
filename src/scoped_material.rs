@@ -658,7 +658,7 @@ pub(crate) fn undo_material_edit(
 
 fn undo_material_add(
     store: &mut Store,
-    data_dir: &Path,
+    _data_dir: &Path,
     undo: &MaterialAddUndo,
 ) -> Result<MaterialUndoEffect, ScopedEditError> {
     let task = store

@@ -126,10 +126,6 @@ impl Freshness {
         labels
     }
 
-    pub fn summary(self) -> Option<&'static str> {
-        self.labels().into_iter().next()
-    }
-
     fn merge(&mut self, other: Self) {
         self.historical |= other.historical;
         self.stale_input |= other.stale_input;
@@ -467,21 +463,6 @@ impl RunIndex {
             by_occurrence,
             by_id,
         }
-    }
-
-    pub fn occurrence_runs<'a>(
-        &self,
-        store: &'a Store,
-        occurrence: u64,
-    ) -> impl Iterator<Item = &'a AgentRun> + 'a {
-        let positions = self
-            .by_occurrence
-            .get(&occurrence)
-            .cloned()
-            .unwrap_or_default();
-        positions
-            .into_iter()
-            .filter_map(move |position| store.runs().get(position))
     }
 
     pub fn run<'a>(&self, store: &'a Store, id: u64) -> Option<&'a AgentRun> {

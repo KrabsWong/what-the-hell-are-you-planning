@@ -374,9 +374,7 @@ impl TaskApp {
                     !self.store.task_is_archived(task.id)
                         && matches!(
                             task.stage,
-                            crate::domain::Stage::InProgress
-                                | crate::domain::Stage::InProgress
-                                | crate::domain::Stage::Done
+                            crate::domain::Stage::InProgress | crate::domain::Stage::Done
                         )
                 }) else {
                     self.todo_batch.as_mut().unwrap().failed_items.push(item);

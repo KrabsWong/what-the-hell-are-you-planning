@@ -573,7 +573,7 @@ impl Store {
     pub(crate) fn enqueue_direct_notification_job(
         &mut self,
         occurrence: u64,
-        final_run: u64,
+        _final_run: u64,
         title: String,
         summary: String,
         fingerprint: String,

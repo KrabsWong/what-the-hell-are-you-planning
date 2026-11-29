@@ -294,7 +294,7 @@ impl TaskApp {
             return;
         }
         for id in stale {
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Interrupted".into();
                 run.ended_at = Some(crate::opencode::timestamp());
                 let message = "[interrupted] The run process is no longer active. Inspect the working folder before retrying.";
@@ -453,7 +453,7 @@ impl TaskApp {
                     )
                 });
             if expired_regeneration {
-                if let Some(mut run) = self.store.run_mut(id) {
+                if let Some(run) = self.store.run_mut(id) {
                     run.status = "Cancelled".into();
                     run.ended_at = Some(opencode::timestamp());
                     if !run.logs.iter().any(|line| line.contains("time limit")) {
@@ -470,7 +470,7 @@ impl TaskApp {
             }
             if let SessionCheck::Complete(output) = &check {
                 {
-                    let mut run = self.store.run_mut(id).unwrap();
+                    let run = self.store.run_mut(id).unwrap();
                     run.output = output.clone();
                     run.status = "Succeeded".into();
                     run.ended_at = Some(opencode::timestamp());
@@ -481,7 +481,7 @@ impl TaskApp {
                 self.persist_if_changed(true);
             }
             if !matches!(check, SessionCheck::Complete(_)) {
-                let mut run = self.store.run_mut(id).unwrap();
+                let run = self.store.run_mut(id).unwrap();
                 run.status = if check == SessionCheck::Running {
                     "Recovering"
                 } else {
@@ -589,7 +589,7 @@ impl TaskApp {
                     .occurrence(occurrence)
                     .is_some_and(|value| value.status.is_terminal())
                 {
-                    if let Some(mut run) = self.store.run_mut(run_id) {
+                    if let Some(run) = self.store.run_mut(run_id) {
                         let note = "[automation] The period already ended; its background session is still running and cannot extend the period.";
                         if !run.logs.iter().any(|line| line == note) {
                             run.logs.push(note.into());
@@ -599,7 +599,7 @@ impl TaskApp {
                     cx.notify();
                     return;
                 }
-                if let Some(mut value) = self.store.occurrence_mut(occurrence)
+                if let Some(value) = self.store.occurrence_mut(occurrence)
                     && value.status != crate::automation::OccurrenceStatus::Running
                 {
                     let _ = value.transition(
@@ -652,7 +652,7 @@ impl TaskApp {
         self.store.task(goal).is_some_and(|t| {
             !self.store.task_is_archived(t.id)
                 && t.automation_id.is_none()
-                && matches!(t.stage, Stage::InProgress | Stage::InProgress)
+                && t.stage == Stage::InProgress
         }) && self.store.goal_execution_approved(goal)
             && !self.store.goal_tasks_complete(goal)
             && !self.goal_busy(goal)

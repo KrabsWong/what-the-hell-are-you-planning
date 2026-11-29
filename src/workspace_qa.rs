@@ -183,7 +183,7 @@ fn reconnect_policy() {
 
     // Save one real period for each automation.
     for id in [quick, research] {
-        let mut definition = store.automation_mut(id).unwrap();
+        let definition = store.automation_mut(id).unwrap();
         definition.anchor = Some(now - 600);
         definition.cursor = Some(now);
     }
@@ -239,7 +239,7 @@ fn reconnect_policy() {
     let run_id = run.id;
     store.push_run(run);
     {
-        let mut occurrence = store.occurrence_mut(occurrence.id).unwrap();
+        let occurrence = store.occurrence_mut(occurrence.id).unwrap();
         occurrence.run_ids.push(run_id);
         occurrence.final_run_id = Some(run_id);
         occurrence.status = OccurrenceStatus::Succeeded;

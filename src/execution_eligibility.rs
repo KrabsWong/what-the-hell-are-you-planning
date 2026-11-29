@@ -950,7 +950,7 @@ mod tests {
         // Complete the same attempt (current result) and re-check the ordered
         // goal barrier. The next step stays inside the first goal.
         {
-            let mut run = store.last_run_mut().unwrap();
+            let run = store.last_run_mut().unwrap();
             run.status = "Succeeded".into();
             run.output = "Collected first goal evidence".into();
         }

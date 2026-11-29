@@ -867,7 +867,7 @@ mod tests {
         store.replace_policies(Store::mock().policies().to_vec());
         store.simulate_run(id).unwrap();
         let run_id = {
-            let mut run = store.last_run_mut().unwrap();
+            let run = store.last_run_mut().unwrap();
             run.status = "Succeeded".into();
             run.output = "Final result".into();
             run.id

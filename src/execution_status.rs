@@ -374,52 +374,6 @@ impl Store {
         Stage(task.stage)
     }
 }
-impl crate::app::TaskApp {
-    pub(crate) fn execution_summary(&self, goal: u64) -> String {
-        let states: Vec<_> = self
-            .store
-            .research_children(goal)
-            .into_iter()
-            .map(|id| self.display_task_status(id).execution)
-            .collect();
-        let mut parts = vec![format!("{} steps", states.len())];
-        for status in ExecutionStatus::ALL
-            .into_iter()
-            .chain(Stage::ALL.into_iter().map(ExecutionStatus::Stage))
-        {
-            let count = states.iter().filter(|state| **state == status).count();
-            if count > 0 {
-                parts.push(format!(
-                    "{count} {}",
-                    crate::i18n::tr_string(status.label()).to_lowercase()
-                ));
-            }
-        }
-        parts.join(" · ")
-    }
-
-    pub(crate) fn execution_indicator(&self, id: u64, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        use gpui_kit::*;
-        let state = self.display_task_status(id);
-        let status = state.execution;
-        // A status is not an action: no button label slot, content gap or hover fill.
-        // Reserve a non-shrinking 24px box for the shared 16px icon in cards and list rows.
-        div()
-            .id(format!("execution-status-{id}"))
-            .aria_label(crate::i18n::tr(state.label()))
-            .size(px(24.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(status.icon_view(format!("execution-status-icon-{id}"), cx))
-            .tooltip(move |window, cx| {
-                component::tooltip::Tooltip::new(crate::i18n::tr_string(state.label()))
-                    .build(window, cx)
-            })
-            .into_any_element()
-    }
-}
 
 #[cfg(test)]
 mod tests {

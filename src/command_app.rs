@@ -50,26 +50,6 @@ pub(crate) enum CommandRun {
     Saving { subject: Option<u64> },
 }
 
-impl CommandRun {
-    pub(crate) fn receipt(&self) -> Option<&CommandReceipt> {
-        match self {
-            Self::Durable(receipt) => Some(receipt),
-            Self::Saving { .. } => None,
-        }
-    }
-
-    pub(crate) fn subject(&self) -> Option<u64> {
-        match self {
-            Self::Durable(receipt) => receipt.subject,
-            Self::Saving { subject } => *subject,
-        }
-    }
-
-    pub(crate) fn is_durable(&self) -> bool {
-        matches!(self, Self::Durable(_))
-    }
-}
-
 fn command_error_text(error: CommandError) -> String {
     match error {
         CommandError::Rejected(message) | CommandError::Conflict(message) => message,
@@ -155,7 +135,7 @@ impl TaskApp {
             .ok_or_else(|| "Automation period not found.".to_string())?;
         let subject = Some(occurrence);
         {
-            let mut value = self
+            let value = self
                 .store
                 .occurrence_mut(occurrence)
                 .ok_or_else(|| "Automation period not found.".to_string())?;
@@ -188,7 +168,7 @@ impl TaskApp {
                 // back only when no obligation exists (a true pre-acceptance
                 // failure).
                 if self.live_primary.is_none()
-                    && let Some(mut value) = self.store.occurrence_mut(occurrence)
+                    && let Some(value) = self.store.occurrence_mut(occurrence)
                 {
                     value.unread = previous;
                 }
@@ -326,10 +306,6 @@ impl TaskApp {
             }
         }
     }
-
-    /// Live commands retain only typed post-commit data in `live_primary`; no
-    /// whole staged store exists to replay here.
-    fn finish_live_command(&mut self, _cx: &mut Context<Self>) {}
 
     /// Footer Retry save / next-command retry. It never replays the old staged
     /// store: it reprepares from the current store under the retained identity.
@@ -1112,10 +1088,10 @@ impl TaskApp {
                     run,
                     ..
                 } => {
-                    if let Some(mut live) = self.store.run_mut(run.id) {
+                    if let Some(live) = self.store.run_mut(run.id) {
                         *live = run.clone();
                     }
-                    if let Some(mut saved) = self.last_saved.run_mut(run.id) {
+                    if let Some(saved) = self.last_saved.run_mut(run.id) {
                         *saved = run;
                     }
                     let key = operation_key;
@@ -1143,7 +1119,6 @@ impl TaskApp {
                         run_id,
                         rerun,
                         replacement,
-                        had_claim: claimed,
                         claim_done: !claimed,
                         claim_enqueued: false,
                         decision_enqueued: false,
@@ -1421,7 +1396,7 @@ impl TaskApp {
                 .as_ref()
                 .is_some_and(|adapter| adapter.launch_claim_exists(&operation_key));
             if claimed {
-                if let Some(mut run) = self.store.run_mut(run_id) {
+                if let Some(run) = self.store.run_mut(run_id) {
                     run.status = "Checking".into();
                     run.logs.push(
                         "[dispatch] A durable launch claim exists but the process start could not be confirmed. Review the working folder, then explicitly rerun or mark this attempt failed."
@@ -1497,7 +1472,7 @@ impl TaskApp {
         operation_key: &str,
         rerun: bool,
         replacement: Option<u64>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         if self.dispatch_resolution_pending.is_none() {
             let run_id = operation_key
@@ -1519,7 +1494,7 @@ impl TaskApp {
             self.store
                 .set_run_id_floor(self.store.run_id_floor().max(new_id.saturating_add(1)));
         }
-        if let Some(mut run) = self.store.run_mut(run_id) {
+        if let Some(run) = self.store.run_mut(run_id) {
             if run.status != "Blocked" {
                 run.status = "Blocked".into();
                 run.ended_at = Some(crate::opencode::timestamp());
@@ -1694,7 +1669,6 @@ impl TaskApp {
 
     /// Claims are removed once the requested replacement attempt is durable
     /// and no longer needs the retired claim as its identity anchor.
-    fn claims_removed_marker(&self) {}
 
     /// Retry the exact claim/marker retirement after a durable status receipt.
     /// A failed enqueue leaves this obligation in place; it never rewrites the
@@ -1749,19 +1723,14 @@ impl TaskApp {
             }
         }
         let rerun_now = retirement.rerun && retirement.claim_done && !retirement.decision_started;
-        let mut rerun_started = false;
-        if rerun_now {
-            rerun_started = false;
-        }
         marker_gone |= retirement.rerun
             && retirement.claim_done
             && adapter.resolution(&retirement.key).is_none();
-        drop(adapter);
         if let Some(error) = error {
             self.dispatch_admission_error = Some(error);
         }
         if rerun_now {
-            rerun_started = self.finish_resolution(
+            let rerun_started = self.finish_resolution(
                 &retirement.key,
                 retirement.run_id,
                 retirement.rerun,
@@ -1770,7 +1739,7 @@ impl TaskApp {
             );
             retirement.decision_started = rerun_started;
             if !rerun_started {
-                error = Some(
+                self.dispatch_admission_error = Some(
                     "The rerun replacement could not be prepared or admitted; retirement will retry."
                         .into(),
                 );
@@ -2273,7 +2242,7 @@ impl TaskApp {
                 .map(|run| run.id)
                 .collect();
             for run_id in ids {
-                let Some(mut run) = self.store.run_mut(run_id) else {
+                let Some(run) = self.store.run_mut(run_id) else {
                     continue;
                 };
                 run.status = "Cancelled".into();

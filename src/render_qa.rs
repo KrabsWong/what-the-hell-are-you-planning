@@ -134,7 +134,7 @@ pub fn run() {
         .iter()
         .rev()
         .find(|r| r.project_plan.is_none() && r.status == "Succeeded" && !r.output.is_empty());
-    let goal = result.and_then(|r| store.owning_research_goal(r.task_id));
+    let _goal = result.and_then(|r| store.owning_research_goal(r.task_id));
     if result.is_some() {
         panels.push(("Report", Scope::All));
     }

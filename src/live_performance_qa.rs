@@ -630,7 +630,7 @@ fn open_settings_measure_surface(
     app: &Entity<TaskApp>,
 ) -> Result<(), String> {
     cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
+        app.update(cx, |a, _cx| {
             a.set_scope_identity(crate::app::Scope::Settings);
             a.set_settings_tab(crate::settings_views::SettingsTab::General);
         });
@@ -1231,7 +1231,7 @@ fn measure_append_ack_shared_snapshot(
     cx.update_window(handle, |_, _, cx| {
         app.update(cx, |a, cx| {
             let ui_started = Instant::now();
-            if let Some(mut value) = a.store.run_mut(next_id) {
+            if let Some(value) = a.store.run_mut(next_id) {
                 value.status = "Succeeded".into();
                 value.output = "append-ack output".into();
             }
@@ -1386,7 +1386,7 @@ fn measure_touched_runs(
         cx.update_window(handle, |_, _, cx| {
             app.update(cx, |a, cx| {
                 let ui = Instant::now();
-                if let Some(mut run) = a.store.run_mut(new_id) {
+                if let Some(run) = a.store.run_mut(new_id) {
                     run.status = "Succeeded".into();
                     run.output = format!("touched-{index}");
                 }

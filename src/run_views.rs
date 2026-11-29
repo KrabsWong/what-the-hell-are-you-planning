@@ -2,14 +2,13 @@ use crate::app::Scope;
 use crate::{
     app::*,
     appearance::palette,
-    domain::{AgentRun, Store},
+    domain::AgentRun,
     research::ResearchKind,
     views::*,
 };
-use gpui_kit::base::{FocusTrapElement, h_resizable, resizable_panel};
-use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::{
-    component::{Disableable, Selectable, menu::DropdownMenu, switch::Switch},
+    component::{Disableable, menu::DropdownMenu, switch::Switch},
     prelude::FluentBuilder,
     *,
 };
@@ -207,7 +206,7 @@ impl TaskApp {
                         task_menu_item(name.clone())
                             .checked(id == selected)
                             .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |a, cx| {
+                                let _ = entity.update(cx, |a, _cx| {
                                     a.set_selected_run(Some(id));
                                     a.reveal_selected_run();
                                 });
@@ -1278,7 +1277,7 @@ impl TaskApp {
 
     pub(crate) fn technical_details_modal(
         &self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(modal) = &self.technical_details_modal else {

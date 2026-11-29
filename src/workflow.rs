@@ -15,21 +15,12 @@ pub enum ExecutionGroup {
     Attention,
 }
 impl ExecutionGroup {
-    pub const ALL: [Self; 4] = [Self::Waiting, Self::Queued, Self::Running, Self::Attention];
     pub fn label(self) -> &'static str {
         match self {
             Self::Waiting => "Waiting for dependencies",
             Self::Queued => "Queued",
             Self::Running => "Running",
             Self::Attention => "Needs attention",
-        }
-    }
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Waiting => "waiting",
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Attention => "attention",
         }
     }
 }
@@ -149,7 +140,7 @@ impl Store {
             Blocked => task
                 .map(|t| t.stage)
                 .unwrap_or(crate::domain::Stage::Backlog),
-            Queued | Retrying | Paused | Stopping | Blocked => task
+            Queued | Retrying | Paused | Stopping => task
                 .map(|t| t.stage)
                 .unwrap_or(crate::domain::Stage::Backlog),
             Done => crate::domain::Stage::Done,

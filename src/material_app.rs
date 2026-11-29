@@ -300,7 +300,7 @@ impl TaskApp {
             }
         };
         let mut staged = self.store.clone();
-        let (undo, impact, change_set) = match &prepared {
+        let (undo, _impact, change_set) = match &prepared {
             PreparedMaterialSave::Add(plan) => {
                 match apply_material_add(&mut staged, &data_dir, plan) {
                     Ok(applied) => (
@@ -479,7 +479,7 @@ impl TaskApp {
         undo: MaterialUndo,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Ok(data_dir) = self.material_data_dir() else {
+        let Ok(_data_dir) = self.material_data_dir() else {
             self.error = "Workspace storage is unavailable. Undo did not run.".into();
             return false;
         };

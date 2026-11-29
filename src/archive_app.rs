@@ -294,7 +294,7 @@ impl TaskApp {
             if owned {
                 self.cancel_run_id(id, cx);
             }
-            let mut run = self.store.run_mut(id).unwrap();
+            let run = self.store.run_mut(id).unwrap();
             if !run.started_at.is_empty()
                 && (run.session_id.is_some() || run.agent == "Codex")
                 && !(owned && run.agent == "Codex")
@@ -344,7 +344,7 @@ impl TaskApp {
             let _ = this.update(cx, |a, cx| {
                 for (id, result) in results {
                     let owned = a.active_runs.iter().any(|r| r.id == id);
-                    if let Some(mut run) = a.store.run_mut(id) {
+                    if let Some(run) = a.store.run_mut(id) {
                         match result {
                             Ok(()) => {
                                 if !owned { run.status = "Cancelled".into(); run.ended_at = Some(opencode::timestamp()); }

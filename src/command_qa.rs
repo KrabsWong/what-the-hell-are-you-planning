@@ -161,7 +161,7 @@ fn regeneration_fixture(
     source.input_signature = store.research_signature(advise).unwrap();
     if let Some(occurrence_id) = occurrence_id_opt {
         source.automation_occurrence_id = Some(occurrence_id);
-        if let Some(mut value) = store.occurrence_mut(occurrence_id) {
+        if let Some(value) = store.occurrence_mut(occurrence_id) {
             value.status = OccurrenceStatus::Succeeded;
         }
     }
@@ -656,7 +656,7 @@ fn multi_stop_failure_check(root: &Path) {
     cx.update(|cx| {
         app.update(cx, |a, _| {
             for occurrence in [10, 11] {
-                if let Some(mut value) = a.store.occurrence_mut(occurrence) {
+                if let Some(value) = a.store.occurrence_mut(occurrence) {
                     value.status = OccurrenceStatus::Running;
                 }
             }
@@ -755,7 +755,7 @@ fn terminal_failure_retains_journal_check(root: &Path) {
         .unwrap();
     cx.update(|cx| {
         app.update(cx, |a, _| {
-            if let Some(mut value) = a.store.occurrence_mut(10) {
+            if let Some(value) = a.store.occurrence_mut(10) {
                 value.status = OccurrenceStatus::Running;
             }
         });
@@ -892,7 +892,7 @@ fn dispatch_checks(root: &Path) {
     // Crash after commit, before queue effect: requeue the same run id.
     let (run_id_recovered, writes, queued) = cx.update(|cx| {
         app.update(cx, |a, cx| {
-            if let Some(mut run) = a.store.run_mut(run_id) {
+            if let Some(run) = a.store.run_mut(run_id) {
                 run.status = "Interrupted".into();
                 run.started_at.clear();
             }
@@ -1031,7 +1031,7 @@ fn dispatch_checks(root: &Path) {
             a.commit_prepared_dispatch(prepared, crate::app::LaunchIntent::Occurrence(occ.id), cx)
                 .unwrap();
             a.queued_runs.clear();
-            if let Some(mut value) = a.store.occurrence_mut(occ.id) {
+            if let Some(value) = a.store.occurrence_mut(occ.id) {
                 value.reference_time = now() - value.snapshot.policy.allowed_delay_seconds - 1;
             }
             a.enqueue_automation_occurrence(occ.id, cx);
@@ -1063,7 +1063,7 @@ fn dispatch_checks(root: &Path) {
             a.commit_prepared_dispatch(prepared, crate::app::LaunchIntent::Occurrence(occ.id), cx)
                 .unwrap();
             a.queued_runs.clear();
-            if let Some(mut value) = a.store.occurrence_mut(occ.id) {
+            if let Some(value) = a.store.occurrence_mut(occ.id) {
                 value.deadline_at = Some(now() - 1);
             }
             a.enqueue_automation_occurrence(occ.id, cx);
@@ -1471,7 +1471,7 @@ fn typed_intent_checks(root: &Path) {
     let directory = root.join("regeneration-material-missing");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("workspace.sqlite3");
-    let (mut store, source_id, _, material_path) = regeneration_fixture(&directory, false, true);
+    let (store, source_id, _, material_path) = regeneration_fixture(&directory, false, true);
     let baseline_runs = store.runs().len();
     let attachment_path = material_path.expect("material fixture path");
     Storage::new(path.clone()).save(&store).unwrap();

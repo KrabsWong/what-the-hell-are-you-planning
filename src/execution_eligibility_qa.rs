@@ -201,7 +201,7 @@ fn ordinary_progress_matrix(root: &Path) {
                     view.update(cx, |a, cx| {
                         a.attach_storage(Storage::new(path.clone()), w, cx);
                         assert!(a.storage_error.is_empty(), "{}", a.storage_error);
-                        if let Some(mut run) = a.store.run_mut(failed_run) {
+                        if let Some(run) = a.store.run_mut(failed_run) {
                             run.status = "Running".into();
                             run.ended_at = None;
                         }

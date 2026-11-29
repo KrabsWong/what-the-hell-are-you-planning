@@ -154,18 +154,6 @@ struct RunDelta {
     after_project_plan: Option<u64>,
 }
 
-impl RunDelta {
-    fn capture(before: &AgentRun, after: &AgentRun) -> Self {
-        Self {
-            id: before.id,
-            before_input_signature: before.input_signature.clone(),
-            after_input_signature: after.input_signature.clone(),
-            before_project_plan: before.project_plan,
-            after_project_plan: after.project_plan,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SettingsDelta {
     default_model: Option<(String, String)>,
@@ -1271,7 +1259,7 @@ pub(crate) fn apply_undo(store: &mut Store, undo: &DomainUndo) -> Result<(), Sco
     }
     for delta in &undo.runs {
         if let Some(index) = run_index.get(&delta.id)
-            && let Some(mut run) = store.run_at_index_mut(*index)
+            && let Some(run) = store.run_at_index_mut(*index)
         {
             run.input_signature = delta.before_input_signature.clone();
             run.project_plan = delta.before_project_plan;
@@ -1980,11 +1968,11 @@ mod tests {
     fn malformed_dependency_cycle_is_rejected_before_move_writes() {
         let (mut store, topic, _goal, steps) = research_fixture();
         {
-            let mut first = store.task_mut(steps[0]).unwrap();
+            let first = store.task_mut(steps[0]).unwrap();
             first.research.as_mut().unwrap().depends_on = vec![steps[1]];
         }
         {
-            let mut second = store.task_mut(steps[1]).unwrap();
+            let second = store.task_mut(steps[1]).unwrap();
             second.research.as_mut().unwrap().depends_on = vec![steps[0]];
         }
         let before = store.clone();

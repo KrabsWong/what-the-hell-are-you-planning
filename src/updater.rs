@@ -100,21 +100,6 @@ pub fn set_automatic(enabled: bool) {
     let _ = enabled;
 }
 
-pub fn version() -> Option<String> {
-    #[cfg(all(feature = "sparkle", target_os = "macos"))]
-    unsafe {
-        let value = native::planning_updater_version();
-        if !value.is_null() {
-            return Some(
-                std::ffi::CStr::from_ptr(value)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
-    None
-}
-
 #[cfg(all(feature = "sparkle", target_os = "macos"))]
 extern "C" fn changed(value: *const std::ffi::c_char) {
     let version = if value.is_null() {

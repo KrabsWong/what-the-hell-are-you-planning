@@ -719,7 +719,7 @@ fn topic_understanding_screenshots(
                 root,
                 &format!("topic-understanding-{state}-{width}-{name}.png"),
             );
-            cx.update_window(handle, |_, w, cx| {
+            cx.update_window(handle, |_, w, _cx| {
                 if state == "active" {
                     let progress = w.find(format!("understanding-retry-{}", request.id));
                     assert_eq!(progress.label(), Some("Understanding your request…"));

@@ -20,7 +20,6 @@ pub(crate) struct SettingsUndo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsError {
-    Rejected(&'static str),
     NoChange,
 }
 

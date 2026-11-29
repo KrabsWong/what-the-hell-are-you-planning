@@ -269,7 +269,7 @@ impl Store {
                 supersede,
             } => {
                 if let Some(id) = supersede {
-                    if let Some(mut pending) = self.occurrence_mut(*id) {
+                    if let Some(pending) = self.occurrence_mut(*id) {
                         if pending.status == OccurrenceStatus::Queued {
                             pending.transition(
                                 OccurrenceStatus::Skipped,
@@ -288,7 +288,7 @@ impl Store {
                 occurrence.skipped_from = decision.skipped_from;
                 occurrence.skipped_to = decision.skipped_to;
                 let occurrence = self.materialize_occurrence(occurrence)?;
-                let mut definition = self.automation_mut(definition.id).unwrap();
+                let definition = self.automation_mut(definition.id).unwrap();
                 definition.cursor = Some(decision.next_cursor);
                 definition.updated_at = now;
                 commit.queued.push(occurrence.id);
@@ -378,7 +378,7 @@ impl Store {
             .map(|o| o.id)
             .collect();
         for id in ids {
-            let Some(mut occurrence) = self.occurrence_mut(id) else {
+            let Some(occurrence) = self.occurrence_mut(id) else {
                 continue;
             };
             if occurrence
@@ -400,7 +400,7 @@ impl Store {
         let automation = occurrence.automation_id;
         let mut runs = vec![];
         if occurrence.status.is_active() {
-            let mut occurrence = self.occurrence_mut(id).unwrap();
+            let occurrence = self.occurrence_mut(id).unwrap();
             if occurrence.status == OccurrenceStatus::Queued {
                 occurrence.transition(
                     OccurrenceStatus::Cancelled,
@@ -420,7 +420,7 @@ impl Store {
             }
             runs = occurrence.run_ids.clone();
         }
-        if let Some(mut definition) = self.automation_mut(automation) {
+        if let Some(definition) = self.automation_mut(automation) {
             definition.updated_at = now;
         }
         Ok(runs)
@@ -479,14 +479,14 @@ impl Store {
         }
         let report_id = latest_report.ok_or("The period has no final report.")?.0;
         let automation = {
-            let mut occurrence = self.occurrence_mut(id).unwrap();
+            let occurrence = self.occurrence_mut(id).unwrap();
             occurrence.final_run_id = Some(report_id.max(final_run_id));
             occurrence.unread = true;
             occurrence.transition(OccurrenceStatus::Succeeded, None)?;
             occurrence.automation_id
         };
         self.note_automation_success(automation);
-        let mut definition = self.automation_mut(automation).unwrap();
+        let definition = self.automation_mut(automation).unwrap();
         definition.updated_at = now;
         Ok(true)
     }
@@ -592,7 +592,7 @@ impl Store {
             return Err(blocker);
         }
         let timeout = occurrence.snapshot.policy.effective_timeout_seconds();
-        let mut occurrence = self.occurrence_mut(id).unwrap();
+        let occurrence = self.occurrence_mut(id).unwrap();
         // An explicit user retry is the only way a terminal period reopens.
         occurrence.status = OccurrenceStatus::Queued;
         occurrence.reason = None;
@@ -604,7 +604,7 @@ impl Store {
     }
 
     pub fn wait_for_retry(&mut self, id: u64, detail: impl Into<String>) -> Result<(), String> {
-        let mut occurrence = self.occurrence_mut(id).ok_or("Automation run not found.")?;
+        let occurrence = self.occurrence_mut(id).ok_or("Automation run not found.")?;
         occurrence.transition(
             OccurrenceStatus::WaitingRetry,
             Some(OccurrenceReason::new(SkipCode::RetryScheduled, detail)),
@@ -612,7 +612,7 @@ impl Store {
     }
 
     pub fn mark_occurrence_read(&mut self, id: u64) {
-        if let Some(mut occurrence) = self.occurrence_mut(id) {
+        if let Some(occurrence) = self.occurrence_mut(id) {
             occurrence.unread = false;
         }
     }
@@ -1575,7 +1575,7 @@ mod tests {
         let (occurrence, _goal, _collect) = failed_period(&mut store, id, "shape-authority");
         let quick = crate::automation_execution::build_quick_template("Check", "A result").unwrap();
         {
-            let mut stored = store.occurrence_mut(occurrence).unwrap();
+            let stored = store.occurrence_mut(occurrence).unwrap();
             stored.snapshot.template = quick;
             stored.snapshot.shape = Some(crate::automation::AutomationShape::Research);
         }
@@ -2185,7 +2185,7 @@ impl TaskApp {
         if let Some(reason) =
             occurrence_recovery_blocker_for(&self.store, &occurrence, &self.recovery.checks, false)
         {
-            if let Some(mut value) = self.store.occurrence_mut(occurrence_id) {
+            if let Some(value) = self.store.occurrence_mut(occurrence_id) {
                 let _ = value.transition(
                     OccurrenceStatus::Verifying,
                     Some(OccurrenceReason::new(
@@ -2297,7 +2297,7 @@ impl TaskApp {
                         .store
                         .fail_occurrence(occurrence_id, error.clone(), now);
                 } else {
-                    if let Some(mut value) = self.store.occurrence_mut(occurrence_id) {
+                    if let Some(value) = self.store.occurrence_mut(occurrence_id) {
                         let _ = value.transition(
                             OccurrenceStatus::Verifying,
                             Some(OccurrenceReason::new(
@@ -2349,7 +2349,7 @@ impl TaskApp {
             .automation_fake
             .get_or_insert_with(FakeAutomationRunner::default);
         let _ = runner.start(&occurrence);
-        if let Some(mut value) = self.store.occurrence_mut(occurrence.id) {
+        if let Some(value) = self.store.occurrence_mut(occurrence.id) {
             let _ = value.mark_running(now);
         }
         self.persist_if_changed(true);
@@ -2389,7 +2389,7 @@ impl TaskApp {
                 return;
             }
             let rollback = (!self.live_persistence_active()).then(|| self.store.clone());
-            if let Some(mut value) = self.store.occurrence_mut(occurrence_id) {
+            if let Some(value) = self.store.occurrence_mut(occurrence_id) {
                 let _ = value.transition(
                     OccurrenceStatus::Skipped,
                     Some(OccurrenceReason::new(
@@ -2448,7 +2448,7 @@ impl TaskApp {
             .map(|r| r.id)
             .collect();
         for run_id in run_ids {
-            let Some(mut run) = self.store.run_mut(run_id) else {
+            let Some(run) = self.store.run_mut(run_id) else {
                 continue;
             };
             run.status = "Cancelled".into();
@@ -2464,7 +2464,7 @@ impl TaskApp {
             .occurrence(occurrence_id)
             .is_some_and(|o| o.status.is_terminal())
         {
-            let _ = self.store.occurrence_mut(occurrence_id).map(|mut value| {
+            let _ = self.store.occurrence_mut(occurrence_id).map(|value| {
                 value.transition(
                     OccurrenceStatus::Failed,
                     Some(OccurrenceReason::new(
@@ -2545,7 +2545,7 @@ impl TaskApp {
                 "[run] Execution time limit reached; stopping this attempt."
             };
             if run.status == "Recovering" || run.status == "Interrupted" {
-                if let Some(mut value) = self.store.run_mut(id) {
+                if let Some(value) = self.store.run_mut(id) {
                     value.status = "Cancelled".into();
                     value.ended_at = Some(crate::opencode::timestamp());
                     if !value.logs.iter().any(|line| line.contains("time limit")) {
@@ -2555,7 +2555,7 @@ impl TaskApp {
                 self.recovery.checks.remove(&id);
                 self.persist_if_changed(true);
             } else {
-                if let Some(mut value) = self.store.run_mut(id)
+                if let Some(value) = self.store.run_mut(id)
                     && !value.logs.iter().any(|line| line.contains("time limit"))
                 {
                     value.logs.push(stopped_log.into());
@@ -2577,7 +2577,7 @@ impl TaskApp {
             .map(|run| run.id)
             .collect();
         for id in expired {
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 if !run.logs.iter().any(|line| line.contains("time limit")) {
                     run.logs.push(
                         "[automation] Report regeneration exceeded its own time limit; the previous successful report is preserved."
@@ -2592,7 +2592,7 @@ impl TaskApp {
                 .find(|run| run.id == id)
                 .is_some_and(|run| run.status == "Recovering")
             {
-                if let Some(mut value) = self.store.run_mut(id) {
+                if let Some(value) = self.store.run_mut(id) {
                     value.status = "Cancelled".into();
                     value.ended_at = Some(crate::opencode::timestamp());
                 }
@@ -2637,7 +2637,7 @@ impl TaskApp {
                 && !run.output.trim().is_empty()
                 && !expired_regeneration(&self.store, &run, now)
                 && occurrence.final_run_id != Some(run_id)
-                && let Some(mut value) = self.store.occurrence_mut(occurrence_id)
+                && let Some(value) = self.store.occurrence_mut(occurrence_id)
             {
                 value.final_run_id = Some(run_id);
                 value.unread = true;
@@ -2758,7 +2758,7 @@ impl TaskApp {
                         )
                         .unwrap_or(None);
                 } else if matches!(run.status.as_str(), "Blocked" | "Stale") {
-                    if let Some(mut value) = self.store.occurrence_mut(occurrence_id) {
+                    if let Some(value) = self.store.occurrence_mut(occurrence_id) {
                         let _ = value.transition(
                             OccurrenceStatus::Verifying,
                             Some(OccurrenceReason::new(
@@ -2771,7 +2771,7 @@ impl TaskApp {
                         definition,
                         crate::goal_steps::run_failure_detail(&run),
                     );
-                } else if let Some(mut value) = self.store.occurrence_mut(occurrence_id) {
+                } else if let Some(value) = self.store.occurrence_mut(occurrence_id) {
                     let _ = value.transition(
                         OccurrenceStatus::Cancelled,
                         Some(OccurrenceReason::new(
@@ -2902,40 +2902,6 @@ impl TaskApp {
             self.publishing_scan_requested = true;
         }
         self.arm_automation_timer(cx);
-        cx.notify();
-    }
-
-    /// Stop the active run and every scheduled retry for one occurrence.
-    pub(crate) fn stop_automation_occurrence(
-        &mut self,
-        occurrence_id: u64,
-        cx: &mut gpui_kit::Context<Self>,
-    ) {
-        let now = Self::automation_now();
-        self.automation_started.remove(&occurrence_id);
-        if self.automation_fake_mode
-            && let Some(runner) = self.automation_fake.as_mut()
-        {
-            runner.cancel(occurrence_id);
-        }
-        let Ok(run_ids) = self.store.stop_occurrence(occurrence_id, now) else {
-            return;
-        };
-        for run in &run_ids {
-            if self.active_runs.iter().any(|a| a.id == *run)
-                || self.queued_runs.iter().any(|(id, _)| id == run)
-            {
-                self.cancel_run_id(*run, cx);
-            }
-        }
-        self.queued_runs.retain(|(id, _)| {
-            !self
-                .store
-                .runs()
-                .iter()
-                .any(|run| run.id == *id && run.automation_occurrence_id == Some(occurrence_id))
-        });
-        self.persist_if_changed(true);
         cx.notify();
     }
 }

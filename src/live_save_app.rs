@@ -7,7 +7,7 @@
 //! the ordered journal writes it next.
 
 use crate::app::TaskApp;
-use crate::domain::{Stage, Store, Task};
+use crate::domain::{Stage, Store};
 use gpui_kit::{Context, Window};
 
 /// Stable instance identity for an open task editor. Reopening the same task
@@ -46,15 +46,6 @@ impl LiveCompletion {
             Self::Command { exit_token, .. }
             | Self::Request { exit_token, .. }
             | Self::TaskEdit { exit_token, .. } => *exit_token,
-            _ => None,
-        }
-    }
-
-    pub(crate) fn automation_save(&self) -> Option<&AutomationSaveReceipt> {
-        match self {
-            Self::Command {
-                automation_save, ..
-            } => automation_save.as_ref(),
             _ => None,
         }
     }
@@ -148,7 +139,6 @@ pub(crate) enum LiveCompletion {
         occurrence: u64,
         resume_recovery: bool,
     },
-    UndoApplied,
 }
 
 #[derive(Clone, Debug)]
@@ -159,12 +149,6 @@ pub(crate) struct LivePending {
     pub workspace: u64,
     pub durable: bool,
     pub completion: LiveCompletion,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LiveInflight {
-    pub generation: u64,
-    pub epoch: u64,
 }
 
 /// One submitted ordinary/runtime group and every continuation that becomes
@@ -211,7 +195,7 @@ pub(crate) const MAX_RETAINED_COMPLETION_BYTES: usize = 256 * 1024;
 /// Pure quit/close safety decision. An unavailable incremental backend with
 /// dirty edits is never considered safe, even though no worker is attached.
 pub(crate) fn quit_state_is_clean(
-    live_required: bool,
+    _live_required: bool,
     live_active: bool,
     dirty: bool,
     primary: bool,
@@ -307,7 +291,6 @@ impl LiveCompletion {
             Self::Settings { message, .. } => base.saturating_add(message.capacity()),
             Self::Domain { message, .. } => base.saturating_add(message.capacity()),
             Self::Request { input, .. } => base.saturating_add(input.capacity()),
-            Self::UndoApplied => base,
         }
     }
 }
@@ -316,21 +299,6 @@ impl TaskApp {
     /// The worker is attached and the live path owns ordinary writes.
     pub(crate) fn live_persistence_active(&self) -> bool {
         self.live_save_enabled && self.dispatch_admission.is_some()
-    }
-
-    pub(crate) fn live_primary_busy(&self) -> bool {
-        self.live_primary.is_some()
-    }
-
-    /// True when the active continuation is a task-editor save. Dirty-exit
-    /// navigation uses this to show Pending rather than a false failure.
-    pub(crate) fn live_task_edit_pending(&self) -> bool {
-        matches!(
-            self.live_primary
-                .as_ref()
-                .map(|pending| &pending.completion),
-            Some(LiveCompletion::TaskEdit { .. })
-        )
     }
 
     pub(crate) fn live_has_pending_receipts(&self) -> bool {
@@ -372,19 +340,10 @@ impl TaskApp {
                 || (self.store.has_tracked_changes() && self.live_failure.is_none()))
     }
 
-    pub(crate) fn drain_live_delta(&self) -> Result<crate::domain::StoreDelta, String> {
-        self.store.drain_store_delta()
-    }
-
     /// Submit a deferred primary group from the autosave/pump path, which has
     /// no GPUI context. The caller wakes the pump separately.
     pub(crate) fn submit_primary_group_in_persist(&mut self) -> Result<(), String> {
         self.submit_primary_group(None)
-    }
-
-    /// Submit a follow-up group from the autosave/pump path.
-    pub(crate) fn submit_followups_in_persist(&mut self) -> Result<(), String> {
-        self.submit_pending_followups(None)
     }
 
     /// Submit the current dirty snapshot as the form/command primary group. The
@@ -415,13 +374,6 @@ impl TaskApp {
         self.submit_primary_group(Some(cx))?;
         self.start_pump(cx);
         Ok(SaveAcceptance::Pending)
-    }
-
-    /// Whether one more ordinary/runtime completion can be retained. A pending
-    /// (generation 0) group accepts additional completions without consuming a
-    /// new slot.
-    fn retained_completion_usage(&self) -> (usize, usize) {
-        followup_usage(&self.live_followups)
     }
 
     /// Reserve capacity for one more auxiliary continuation before any Store
@@ -941,19 +893,6 @@ impl TaskApp {
                     retry_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
                 };
             }
-        }
-    }
-
-    pub(crate) fn load_more_automation_history(&mut self, automation: u64, cx: &mut Context<Self>) {
-        let can = self.history_cache.get(&automation).is_some_and(|cache| {
-            cache.next.is_some()
-                && !matches!(
-                    cache.state,
-                    crate::history_reader::HistoryLoad::Loading { .. }
-                )
-        });
-        if can {
-            self.request_history_page(automation, cx);
         }
     }
 
@@ -1494,7 +1433,7 @@ impl TaskApp {
         self.cancel_automation_timer();
         self.research_sequences.clear();
         for (id, _) in std::mem::take(&mut self.queued_runs) {
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Interrupted".into();
                 run.ended_at = Some(crate::opencode::timestamp());
             }
@@ -1509,7 +1448,7 @@ impl TaskApp {
             .spawn(move || {
                 let stopped = runs
                     .into_iter()
-                    .map(|mut active| {
+                    .map(|active| {
                         let (stopped, events) = active
                             .handle
                             .stop_and_wait(std::time::Duration::from_secs(5));
@@ -1537,7 +1476,7 @@ impl TaskApp {
         };
         self.quit_stopping = None;
         for mut result in results {
-            if let Some(mut run) = self.store.run_mut(result.id) {
+            if let Some(run) = self.store.run_mut(result.id) {
                 let finished = crate::app::record_events(
                     &mut *run,
                     &mut result.had_error,
@@ -1664,7 +1603,7 @@ impl TaskApp {
         self.research_sequences.clear();
         for active in std::mem::take(&mut self.active_runs) {
             active.handle.cancel();
-            if let Some(mut run) = self.store.run_mut(active.id) {
+            if let Some(run) = self.store.run_mut(active.id) {
                 if !matches!(run.status.as_str(), "Succeeded" | "Failed" | "Blocked") {
                     run.status = "Interrupted".into();
                     run.ended_at = Some(crate::opencode::timestamp());
@@ -1672,7 +1611,7 @@ impl TaskApp {
             }
         }
         for (id, _) in std::mem::take(&mut self.queued_runs) {
-            if let Some(mut run) = self.store.run_mut(id) {
+            if let Some(run) = self.store.run_mut(id) {
                 run.status = "Interrupted".into();
                 run.ended_at = Some(crate::opencode::timestamp());
             }
@@ -2012,7 +1951,7 @@ impl TaskApp {
             } => {
                 self.queued_runs.push((run_id, vec![]));
                 if let Some(occurrence) = occurrence
-                    && let Some(mut value) = self.store.occurrence_mut(occurrence)
+                    && let Some(value) = self.store.occurrence_mut(occurrence)
                     && !value.run_ids.contains(&run_id)
                 {
                     value.run_ids.push(run_id);
@@ -2039,11 +1978,6 @@ impl TaskApp {
                 {
                     self.recover_automations(cx);
                 }
-            }
-            LiveCompletion::UndoApplied => {
-                self.undo_invalidation = None;
-                self.toast = "Last change undone".into();
-                self.error.clear();
             }
         }
         cx.notify();
@@ -2100,15 +2034,6 @@ impl TaskApp {
         self.store
             .apply_live_journal_group(&delta.changes, &delta.metadata);
         Ok(())
-    }
-
-    /// Apply a typed entity upsert through the tracked live path.
-    pub(crate) fn upsert_task_live(&mut self, task: Task) {
-        if let Some(mut slot) = self.store.task_mut(task.id) {
-            *slot = task;
-        } else {
-            self.store.push_task(task);
-        }
     }
 
     /// Stable entity identity of the currently open editor. Reopening the same

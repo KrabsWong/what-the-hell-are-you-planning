@@ -145,7 +145,7 @@ fn fixture(root: &Path) -> Result<(PathBuf, PathBuf), String> {
 }
 
 fn open_live(
-    root: &Path,
+    _root: &Path,
     path: &Path,
 ) -> Result<(HeadlessAppContext, AnyWindowHandle, Entity<TaskApp>), String> {
     let storage = Storage::new(path.to_path_buf());
@@ -303,7 +303,7 @@ fn guards_and_prior_dirt(root: &Path) -> Result<(), String> {
     // overwritten by a stale staged snapshot.
     cx.update(|cx| {
         app.update(cx, |a, _| {
-            if let Some(mut value) = a.store.occurrence_mut(3) {
+            if let Some(value) = a.store.occurrence_mut(3) {
                 value.unread = true;
             }
         });
@@ -335,7 +335,7 @@ fn guards_and_prior_dirt(root: &Path) -> Result<(), String> {
     // dirty runtime data rather than claim immediate durability.
     cx.update(|cx| {
         app.update(cx, |a, _| {
-            if let Some(mut value) = a.store.occurrence_mut(3) {
+            if let Some(value) = a.store.occurrence_mut(3) {
                 value.skipped_count = 7;
             }
         });

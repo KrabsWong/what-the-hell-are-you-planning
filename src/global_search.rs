@@ -20,7 +20,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle, Window, assets,
+    AnyElement, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle, Window, assets,
     div, px, relative, rgb, rgba,
 };
 

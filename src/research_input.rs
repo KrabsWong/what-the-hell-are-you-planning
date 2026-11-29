@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn labels_and_due_date_are_presentation_only() {
-        let (mut store, goal, steps, _, _) = fixture();
+        let (store, goal, steps, _, _) = fixture();
         let mut intent = TaskEditIntent::from_task(&store, steps[0]).unwrap();
         intent.labels = vec!["Presentation".into()];
         intent.due_date = "2026-12-01".into();

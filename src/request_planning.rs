@@ -1091,7 +1091,7 @@ impl Store {
             else {
                 continue;
             };
-            if let Some(mut run) = self.run_mut(run_id) {
+            if let Some(run) = self.run_mut(run_id) {
                 run.planning_owner = Some(crate::domain::PlanningOwner {
                     request_id,
                     revision: request.0,

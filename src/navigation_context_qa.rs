@@ -704,7 +704,7 @@ pub fn run() {
                 "{blocked} behind the planning dialog must not activate the page underneath"
             );
         }
-        let mut check = |w: &mut Window, cx: &mut App, label: &str| {
+        let check = |w: &mut Window, cx: &mut App, label: &str| {
             assert!(
                 w.try_find("dirty-exit-stay").is_some(),
                 "{label} must ask before dropping a dirty planning request"
@@ -1003,7 +1003,7 @@ pub fn run() {
                 "{blocked} behind the editor must not change the selection"
             );
         }
-        let mut check = |w: &mut Window, cx: &mut App, label: &str| {
+        let check = |w: &mut Window, cx: &mut App, label: &str| {
             assert!(
                 w.try_find("dirty-exit-stay").is_some(),
                 "{label} must ask before dropping a dirty task edit"

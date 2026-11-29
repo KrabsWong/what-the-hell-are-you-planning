@@ -7,7 +7,7 @@ use crate::{
     app::{Scope, TaskApp},
     automation::{
         AutomationDefinition, AutomationOccurrence, AutomationPolicy, AutomationShape,
-        AutomationTemplate, DefinitionStatus, OccurrenceStatus, TimeWindowState,
+        AutomationTemplate, DefinitionStatus, OccurrenceStatus,
     },
     automation_activity::{compare_newest_first, occurrence_activity},
     automation_execution::build_quick_template,
@@ -19,7 +19,6 @@ use gpui_kit::{
     InteractiveElement,
     base::FocusTrapElement,
     component::Disableable,
-    component::button::ButtonVariants,
     component::input::{Input, InputState, Textarea, TextareaState},
     component::menu::{DropdownMenu, PopupMenuItem},
     component::switch::Switch,
@@ -668,7 +667,7 @@ fn result_scroll_step(
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-struct ResultListKey {
+pub(crate) struct ResultListKey {
     filter: Option<u64>,
     limit: usize,
     ids: Vec<u64>,
@@ -1210,81 +1209,6 @@ fn human_duration(seconds: i64) -> String {
     } else {
         format!("{} s", seconds.max(0))
     }
-}
-
-pub fn occurrence_window_label(occurrence: &AutomationOccurrence) -> String {
-    match &occurrence.data_window.state {
-        TimeWindowState::Resolved {
-            start_utc, end_utc, ..
-        } => format!(
-            "{} → {}",
-            format_in_zone(*start_utc, &occurrence.timezone),
-            format_in_zone(*end_utc, &occurrence.timezone)
-        ),
-        TimeWindowState::Unresolved { reason } => format!("Unresolved · {reason}"),
-    }
-}
-
-/// Quick periods show only the time facts a reader needs; the full scheduler
-/// provenance stays on research periods, where it affects the evidence window.
-fn occurrence_context(
-    definition: Option<&AutomationDefinition>,
-    occurrence: &AutomationOccurrence,
-    store: &Store,
-) -> String {
-    let scheduled = occurrence
-        .scheduled_for
-        .map(|value| format_in_zone(value, &occurrence.timezone))
-        .unwrap_or_else(|| "Manual request".into());
-    let started = occurrence
-        .actual_started_at
-        .map(|value| format_in_zone_precise(value, &occurrence.timezone))
-        .unwrap_or_else(|| "Not started".into());
-    let version = match definition {
-        Some(definition) if definition.version != occurrence.definition_version => format!(
-            "Approved version: v{} · current automation: v{}",
-            occurrence.definition_version, definition.version
-        ),
-        _ => format!("Approved version: v{}", occurrence.definition_version),
-    };
-    if definition.is_some_and(|definition| definition.shape.is_quick()) {
-        let mut lines = vec![
-            format!(
-                "Scheduled: {scheduled} · Started: {started} · {}",
-                occurrence.timezone
-            ),
-            format!(
-                "Reference time: {}",
-                format_in_zone(occurrence.reference_time, &occurrence.timezone)
-            ),
-            version,
-        ];
-        if matches!(
-            occurrence.data_window.state,
-            TimeWindowState::Resolved { .. }
-        ) {
-            lines.push(format!(
-                "Data window: {}",
-                occurrence_window_label(occurrence)
-            ));
-        }
-        return lines.join("\n");
-    }
-    format!(
-        "Scheduled for: {scheduled}\nActual start: {started}\nTime zone: {}\nReference time: {}\nData window: {}\n{}\n{}",
-        occurrence.timezone,
-        format_in_zone(occurrence.reference_time, &occurrence.timezone),
-        occurrence_window_label(occurrence),
-        version,
-        occurrence
-            .research_topic_id
-            .and_then(|topic| store
-                .topics()
-                .iter()
-                .find(|candidate| candidate.id == topic))
-            .map(|topic| format!("Period topic: {} (under Automations)", topic.display_name()))
-            .unwrap_or_else(|| "Stored directly under Automations (no topic).".into()),
-    )
 }
 
 fn stop_outcome_feedback(outcome: &crate::domain_command::StopOutcome) -> Result<String, String> {
@@ -2362,27 +2286,6 @@ impl TaskApp {
         })
     }
 
-    /// Create or revise the draft version through the S1 command executor.
-    /// Returns the definition id only after the staged store is durable.
-    fn save_automation_form(&mut self, cx: &mut Context<Self>) -> Result<u64, String> {
-        let input = self.automation_draft_input(cx)?;
-        let command = crate::domain_command::Command::SaveDraft {
-            id: self.automation_ui.editing,
-            input,
-            now: Self::automation_now(),
-        };
-        let run = self.execute_command(command, cx)?;
-        let receipt = run
-            .receipt()
-            .ok_or_else(|| "Saving… retry when the current change is durable.".to_string())?;
-        let id = receipt
-            .subject
-            .ok_or_else(|| "The saved draft did not return an automation id.".to_string())?;
-        self.automation_ui.editing = Some(id);
-        self.automation_ui.selected = Some(id);
-        Ok(id)
-    }
-
     pub fn save_automation_draft(&mut self, cx: &mut Context<Self>) -> bool {
         matches!(
             self.save_automation_draft_outcome(cx),
@@ -2587,7 +2490,7 @@ impl TaskApp {
             .map(|r| r.id)
             .collect();
         for run_id in ids {
-            let Some(mut run) = self.store.run_mut(run_id) else {
+            let Some(run) = self.store.run_mut(run_id) else {
                 continue;
             };
             run.status = "Cancelled".into();
@@ -4673,7 +4576,7 @@ impl TaskApp {
         &self,
         id: u64,
         presentation: &crate::result_presentation::ResultPresentation,
-        reader_height: Pixels,
+        _reader_height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(occurrence) = self.store.occurrence(id) else {
@@ -6490,7 +6393,7 @@ mod tests {
     };
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext as _, Context, Entity, IntoElement, ListAlignment, ListOffset, ListState,
+        AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState,
         ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
         VisualTestContext, Window, div, init, list, point, px, size,
     };
@@ -6762,7 +6665,7 @@ mod tests {
             project_plan: None,
         });
         {
-            let mut occurrence = store.occurrence_mut(25).unwrap();
+            let occurrence = store.occurrence_mut(25).unwrap();
             occurrence.run_ids = vec![run_id];
             occurrence.final_run_id = Some(run_id);
         }

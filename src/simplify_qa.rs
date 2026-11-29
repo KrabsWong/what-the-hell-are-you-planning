@@ -539,7 +539,7 @@ fn run_checks(layout_only: bool) {
             ] {
                 cx.update_window(handle, |_, w, cx| {
                     app.update(cx, |a, cx| {
-                        let mut r = a.store.run_at_mut(0).unwrap();
+                        let r = a.store.run_at_mut(0).unwrap();
                         r.status = status.into();
                         r.output = output.into();
                         a.show_run_details = false;
@@ -913,7 +913,7 @@ fn run_checks(layout_only: bool) {
                         .map(|run| run.id)
                         .collect();
                     for run in prior {
-                        if let Some(mut run) = a.store.run_mut(run) {
+                        if let Some(run) = a.store.run_mut(run) {
                             run.status = "Failed".into();
                         }
                     }
@@ -955,7 +955,7 @@ fn run_checks(layout_only: bool) {
             cx.update_window(handle, |_, _, cx| {
                 app.update(cx, |a, cx| {
                     let index = a.store.runs().len() - 1;
-                    let mut run = a.store.run_at_mut(index).unwrap();
+                    let run = a.store.run_at_mut(index).unwrap();
                     run.status = "Blocked".into();
                     run.logs.push(
                         "[blocked] Local UI fixture: website needs the user's attention".into(),
@@ -980,7 +980,7 @@ fn run_checks(layout_only: bool) {
             })
             .unwrap();
             // Project identity, attempt history and compact toolbar are exercised together.
-            let (latest_id, other_run_id) = cx
+            let (latest_id, _other_run_id) = cx
                 .update_window(handle, |_, w, cx| {
                     let ids = app.update(cx, |a, cx| {
                         let mut second = a.store.projects()[0].clone();

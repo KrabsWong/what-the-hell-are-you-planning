@@ -316,14 +316,6 @@ fn open(
     (app.unwrap(), cx, window.into())
 }
 
-fn read<T>(cx: &mut HeadlessAppContext, app: &Entity<TaskApp>, f: impl Fn(&Store) -> T) -> T {
-    let mut out = None;
-    cx.update(|cx| {
-        out = Some(f(&app.read(cx).store));
-    });
-    out.unwrap()
-}
-
 fn occurrence(
     store: &Store,
     automation: u64,

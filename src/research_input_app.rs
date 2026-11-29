@@ -6,10 +6,9 @@
 //! from T06.
 
 use crate::app::TaskApp;
-use crate::attachments::Attachment;
 use crate::domain::Store;
 use crate::research::ResearchKind;
-use crate::research_input::{self, PreviousVersion, ResearchInputImpact, StepInputState};
+use crate::research_input::{self, PreviousVersion, ResearchInputImpact};
 use crate::result_presentation::{ResultPresentation, present_run};
 use gpui_kit::*;
 
@@ -148,8 +147,7 @@ impl TaskApp {
             }
             let outcome = self.commit_prepared_material(fresh, cx);
             match outcome {
-                crate::task_edit_app::TaskSaveOutcome::Saved
-                | crate::task_edit_app::TaskSaveOutcome::NoChanges => {
+                crate::task_edit_app::TaskSaveOutcome::Saved => {
                     self.research_save_impact = None;
                     self.pending_material_edit = None;
                     true
@@ -211,8 +209,7 @@ impl TaskApp {
                 cx,
             );
             match outcome {
-                crate::task_edit_app::TaskSaveOutcome::Saved
-                | crate::task_edit_app::TaskSaveOutcome::NoChanges => {
+                crate::task_edit_app::TaskSaveOutcome::Saved => {
                     self.research_save_impact = None;
                     self.pending_comment_edit = None;
                     true
@@ -299,8 +296,7 @@ impl TaskApp {
             let exit_values = self.draft_editor_values(cx);
             let outcome = self.commit_prepared_task_edit(prepared, window, cx);
             match outcome {
-                crate::task_edit_app::TaskSaveOutcome::Saved
-                | crate::task_edit_app::TaskSaveOutcome::NoChanges => {
+                crate::task_edit_app::TaskSaveOutcome::Saved => {
                     self.research_save_impact = None;
                     self.pending_task_edit = None;
                     if let Some(values) = exit_values.as_ref() {
@@ -648,41 +644,6 @@ pub(crate) fn step_kind_label(kind: ResearchKind) -> &'static str {
     }
 }
 
-pub(crate) fn retained_label(impact: &ResearchInputImpact) -> String {
-    let mut changed = Vec::new();
-    let mut downstream = Vec::new();
-    for step in &impact.steps {
-        match step.input_state {
-            StepInputState::Changed => changed.push(step.title.clone()),
-            StepInputState::DownstreamAffected => downstream.push(step.title.clone()),
-            StepInputState::Unchanged => {}
-        }
-    }
-    let mut text = String::new();
-    if !changed.is_empty() {
-        text.push_str(&format!("Changed input: {}.", changed.join(", ")));
-    }
-    if !downstream.is_empty() {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str(&format!(
-            "Downstream input changed: {}.",
-            downstream.join(", ")
-        ));
-    }
-    if impact.retained_matching_results > 0 {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str(&format!(
-            "{} unchanged result(s) keep matching inputs.",
-            impact.retained_matching_results
-        ));
-    }
-    text
-}
-
 fn filename(text: &str) -> String {
     let mut name: String = text
         .chars()
@@ -701,14 +662,6 @@ fn filename(text: &str) -> String {
     } else {
         name
     }
-}
-
-/// Kept for Phase 2b callers so the material gate can use the same pending state
-/// shape without inventing a second review model.
-pub(crate) struct PendingMaterialBatch {
-    pub task: u64,
-    pub attachments: Vec<Attachment>,
-    pub impact: ResearchInputImpact,
 }
 
 #[derive(Clone, Debug, PartialEq)]

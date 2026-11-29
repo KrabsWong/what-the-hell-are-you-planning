@@ -11,23 +11,19 @@
 #![allow(dead_code)]
 
 use crate::automation::{
-    AutomationApproval, AutomationDefinition, AutomationMaterial, AutomationOccurrence,
-    AutomationOccurrenceSnapshot, AutomationPlanBinding, AutomationTemplate, TimeWindow,
-    TimeWindowState,
+    AutomationDefinition, AutomationOccurrence, AutomationPlanBinding,
 };
 use crate::automation_activity::occurrence_activity;
 use crate::domain::{
-    AgentRun, Comment, PlanningOwner, Project, ProjectKind, Stage, StagePolicy, Store, Task, Topic,
+    AgentRun, PlanningOwner, Project, ProjectKind, Stage, StagePolicy, Store, Task,
 };
-use crate::model_profiles::ModelProfile;
 use crate::persistence_journal::{
     CommitSink, EntityChange, EntityKey, EntityPayload, MetadataDelta, StagedGroup, WorkTable,
 };
-use crate::report_publish::{Publication, PublishingConfig};
-use crate::request_planning::{ResearchRequest, StructuredBrief};
-use crate::research::{ResearchConfig, ResearchKind, Source};
+use crate::request_planning::ResearchRequest;
+use crate::research::ResearchKind;
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -2535,7 +2531,7 @@ mod tests {
         let mut store = fixture_store(&root);
         store.set_run_id_floor(50_001);
         let path = root.join("workspace.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
+        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
         assert_eq!(database.load_store().unwrap().run_id_floor(), 50_001);
         drop(database);
 
@@ -2686,7 +2682,7 @@ mod tests {
     fn commit_faults_are_atomic_and_uncertain_commit_is_idempotent() {
         let root = temp_root("fault");
         let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
+        let _path = root.join("workspace.sqlite3");
         let mut journal = ChangeJournal::new(INCARNATION);
         let mut changed = store.task(1).unwrap().clone();
         changed.title = "faulted title".into();
@@ -3068,7 +3064,7 @@ mod tests {
     #[test]
     fn cursor_occurrence_and_run_link_commit_atomically() {
         let root = temp_root("atomic");
-        let mut store = fixture_store(&root);
+        let store = fixture_store(&root);
         let automation = store.automations()[0].id;
         let occurrence = store.all_occurrences()[0].clone();
         let new_run_id = store.runs().iter().map(|run| run.id).max().unwrap() + 500;
@@ -3278,7 +3274,7 @@ mod tests {
             .map(|occurrence| occurrence.id)
             .collect();
         for id in ids {
-            let mut occurrence = store.occurrence_mut(id).unwrap();
+            let occurrence = store.occurrence_mut(id).unwrap();
             occurrence.reference_time = 7_000;
             occurrence.scheduled_for = Some(7_000);
             occurrence.requested_at = Some(7_000);
@@ -3775,7 +3771,7 @@ mod tests {
         let id = base
             .create_research_request(1, None, "orphan input")
             .unwrap();
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &base).unwrap();
+        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &base).unwrap();
         database
             .connection
             .execute(

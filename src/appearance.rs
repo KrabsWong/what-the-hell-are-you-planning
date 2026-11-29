@@ -134,7 +134,6 @@ pub(crate) fn apply_component_colors(cx: &mut App) {
 pub struct Palette {
     pub tag_surface: u32,
     pub tag_text: u32,
-    pub tag_success: u32,
     pub canvas: u32,
     pub side: u32,
     pub panel: u32,
@@ -159,7 +158,7 @@ pub fn palette(cx: &App) -> Palette {
         #[cfg(target_os = "macos")]
         if cx.try_global::<crate::native_glass::GlassPalette>().is_some_and(|g| g.0) {
             return Palette {
-                tag_surface: 0x494c50, tag_text: 0xf0f1f2, tag_success: 0xb0e6c8,
+                tag_surface: 0x494c50, tag_text: 0xf0f1f2,
                 canvas: 0x343638, side: 0x303234, panel: 0x414345,
                 line: 0x55575a, text: 0xf0f0f1, muted: 0xc2c3c5,
                 accent: 0xc8a875, sidebar_selected: 0xffcf83, accent_surface: 0x494236,
@@ -171,7 +170,6 @@ pub fn palette(cx: &App) -> Palette {
         Palette {
             tag_surface: 0x34383e,
             tag_text: 0xf0f1f3,
-            tag_success: 0xb0e6c8,
             canvas: 0x191a1c,
             side: 0x141517,
             panel: 0x202124,
@@ -195,7 +193,6 @@ pub fn palette(cx: &App) -> Palette {
         Palette {
             tag_surface: 0xe5eae5,
             tag_text: 0x303830,
-            tag_success: 0x205739,
             canvas: 0xfafaf9,
             side: 0xeeeeec,
             panel: 0xffffff,

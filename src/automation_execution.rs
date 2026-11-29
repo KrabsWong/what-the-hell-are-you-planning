@@ -369,7 +369,7 @@ impl Store {
                 .map(|occurrence| occurrence.id)
                 .collect();
             for id in ids {
-                let Some(mut occurrence) = self.occurrence_mut(id) else {
+                let Some(occurrence) = self.occurrence_mut(id) else {
                     continue;
                 };
                 let _ = occurrence.transition(
@@ -461,7 +461,7 @@ impl Store {
                 .map(|run| run.id)
                 .collect();
             for run_id in run_ids {
-                let Some(mut run) = self.run_mut(run_id) else {
+                let Some(run) = self.run_mut(run_id) else {
                     continue;
                 };
                 if !run.logs.is_empty() {
@@ -584,7 +584,7 @@ impl Store {
             .map(|o| o.id)
             .collect();
         for occurrence_id in ids {
-            let Some(mut occurrence) = self.occurrence_mut(occurrence_id) else {
+            let Some(occurrence) = self.occurrence_mut(occurrence_id) else {
                 continue;
             };
             let _ = occurrence.transition(
@@ -628,7 +628,7 @@ impl Store {
         if name.is_empty() || name.chars().count() > 160 {
             return Err("Automation name must be 1–160 characters.".into());
         }
-        let mut definition = self.automation_mut(id).ok_or("Automation not found.")?;
+        let definition = self.automation_mut(id).ok_or("Automation not found.")?;
         definition.name = name.into();
         definition.updated_at = now;
         Ok(())
@@ -655,7 +655,7 @@ impl Store {
         }
         let approval = approval_for(self, &definition, now, materials)?;
         let first = definition.schedule.first_after(now)?;
-        let mut definition = self.automation_mut(id).unwrap();
+        let definition = self.automation_mut(id).unwrap();
         definition.approval = Some(approval.clone());
         definition.status = DefinitionStatus::Enabled;
         definition.anchor = Some(now);
@@ -683,7 +683,7 @@ impl Store {
             .map(|o| o.id)
             .collect();
         for occurrence_id in ids {
-            let Some(mut occurrence) = self.occurrence_mut(occurrence_id) else {
+            let Some(occurrence) = self.occurrence_mut(occurrence_id) else {
                 continue;
             };
             let _ = occurrence.transition(
@@ -694,7 +694,7 @@ impl Store {
                 )),
             );
         }
-        let mut definition = self.automation_mut(id).unwrap();
+        let definition = self.automation_mut(id).unwrap();
         definition.status = DefinitionStatus::Paused;
         definition.cursor = None;
         definition.updated_at = now;
@@ -723,7 +723,7 @@ impl Store {
             );
         }
         let first = definition.schedule.first_after(now)?;
-        let mut definition = self.automation_mut(id).unwrap();
+        let definition = self.automation_mut(id).unwrap();
         definition.status = DefinitionStatus::Enabled;
         definition.anchor = Some(now);
         definition.cursor = Some(first);
@@ -750,7 +750,7 @@ impl Store {
             .map(|o| o.id)
             .collect();
         for occurrence_id in ids {
-            let Some(mut occurrence) = self.occurrence_mut(occurrence_id) else {
+            let Some(occurrence) = self.occurrence_mut(occurrence_id) else {
                 continue;
             };
             let _ = occurrence.transition(
@@ -761,7 +761,7 @@ impl Store {
                 )),
             );
         }
-        let mut definition = self.automation_mut(id).unwrap();
+        let definition = self.automation_mut(id).unwrap();
         definition.status = DefinitionStatus::Archived;
         definition.cursor = None;
         definition.updated_at = now;
@@ -797,7 +797,7 @@ impl Store {
     }
 
     pub fn mark_automation_attention(&mut self, id: u64, reason: impl Into<String>) {
-        if let Some(mut definition) = self.automation_mut(id) {
+        if let Some(definition) = self.automation_mut(id) {
             definition.status = DefinitionStatus::NeedsAttention;
             definition.attention_reason = Some(reason.into());
             definition.cursor = None;
@@ -805,7 +805,7 @@ impl Store {
     }
 
     pub fn note_automation_success(&mut self, id: u64) {
-        if let Some(mut definition) = self.automation_mut(id) {
+        if let Some(definition) = self.automation_mut(id) {
             definition.consecutive_failures = 0;
         }
     }
@@ -813,7 +813,7 @@ impl Store {
     /// Record a final failure and pause the schedule at the configured threshold.
     /// Skipped and cancelled occurrences are not failures.
     pub fn note_automation_failure(&mut self, id: u64, now: i64) -> Option<String> {
-        let mut definition = self.automation_mut(id)?;
+        let definition = self.automation_mut(id)?;
         definition.consecutive_failures = definition.consecutive_failures.saturating_add(1);
         definition.updated_at = now;
         (definition.consecutive_failures >= definition.policy.max_consecutive_failures).then(|| {
@@ -1398,7 +1398,7 @@ mod tests {
 
         // A legacy stored draft stays readable but cannot be enabled.
         {
-            let mut stored = store.automation_mut(id).unwrap();
+            let stored = store.automation_mut(id).unwrap();
             stored.expected_result = "Send email the answer".into();
             stored.approval = None;
             stored.status = DefinitionStatus::Draft;

@@ -281,10 +281,6 @@ impl DispatchAdmissionAdapter {
         })
     }
 
-    pub(crate) fn workspace(&self) -> u64 {
-        self.workspace
-    }
-
     pub(crate) fn is_ready(&self) -> bool {
         self.worker.is_started() && self.journal.is_some()
     }
@@ -299,14 +295,6 @@ impl DispatchAdmissionAdapter {
         self.unstaged.len() + self.active.len()
     }
 
-    pub(crate) fn retained_len(&self) -> usize {
-        self.retained
-    }
-
-    pub(crate) fn staged_count(&self) -> usize {
-        self.staged
-    }
-
     /// True while an ordered status group is staged or awaiting its receipt.
     pub(crate) fn has_status_pending(&self) -> bool {
         !self.status_pending.is_empty()
@@ -314,21 +302,6 @@ impl DispatchAdmissionAdapter {
 
     pub(crate) fn durable_count(&self) -> usize {
         self.durable
-    }
-
-    pub(crate) fn pending_run_ids(&self) -> Vec<u64> {
-        self.unstaged
-            .iter()
-            .chain(self.active.values())
-            .map(|pending| pending.parts.run.id)
-            .collect()
-    }
-
-    pub(crate) fn awaiting_acknowledgement(&self) -> Vec<AdmissionId> {
-        self.awaiting_ack
-            .values()
-            .map(|parts| admission_id(parts, 0))
-            .collect()
     }
 
     /// Admit one prepared DispatchRun. The worker persists the intent before the
@@ -1163,17 +1136,6 @@ impl DispatchAdmissionAdapter {
         !self.live_saves.is_empty() || self.live_retained.is_some()
     }
 
-    /// True while this exact generation still belongs to an unacknowledged live
-    /// save. A duplicate or stale receipt for another generation must never
-    /// complete a UI continuation.
-    pub(crate) fn live_tracks(&self, generation: u64) -> bool {
-        self.live_saves.contains_key(&generation)
-    }
-
-    pub(crate) fn live_workspace(&self) -> u64 {
-        self.workspace
-    }
-
     pub(crate) fn durable_generation(&self) -> u64 {
         self.worker.durable_generation()
     }
@@ -1404,7 +1366,7 @@ pub(crate) fn apply_durable_parts(
             None => store.push_occurrence(occurrence.clone()),
             Some(live) => {
                 if !live.run_ids.contains(&parts.run.id) {
-                    if let Some(mut link) = store.occurrence_mut(occurrence.id) {
+                    if let Some(link) = store.occurrence_mut(occurrence.id) {
                         link.run_ids.push(parts.run.id);
                     }
                 }
@@ -1428,7 +1390,7 @@ pub(crate) fn apply_durable_parts(
         {
             None => store.push_request(request.clone()),
             Some(existing) if existing.revision < request.revision => {
-                if let Some(mut slot) = store.request_mut(request.id) {
+                if let Some(slot) = store.request_mut(request.id) {
                     *slot = request.clone();
                 }
             }
@@ -1457,7 +1419,7 @@ pub(crate) fn apply_durable_parts(
             });
         if owner_valid
             && supersedes
-            && let Some(mut request) = store.request_mut(link.request_id)
+            && let Some(request) = store.request_mut(link.request_id)
         {
             request.planning_run_id = Some(link.run_id);
         }
@@ -1471,7 +1433,6 @@ pub(crate) fn apply_durable_parts(
 #[derive(Debug, Default)]
 pub(crate) struct FakeDispatchRunner {
     pub starts: Vec<u64>,
-    pub completions: Vec<u64>,
     pub launch_log: Option<std::path::PathBuf>,
 }
 
@@ -1491,16 +1452,12 @@ impl FakeDispatchRunner {
             }
         }
     }
-
-    pub(crate) fn complete(&mut self, run_id: u64) {
-        self.completions.push(run_id);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AgentRun, Store};
+    use crate::domain::Store;
     use crate::persistence_worker::WorkerOptions;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1700,7 +1657,7 @@ mod tests {
     fn planning_link_replay_never_regresses_newer_attempt_or_orphan() {
         let root = temp_root("planning-link");
         let (store, request_id, prepared) = prepared_request_plan(&root, 10);
-        let mut older = extract_parts(&prepared).unwrap();
+        let older = extract_parts(&prepared).unwrap();
         let mut newer = older.clone();
         newer.run.id = 20;
         if let Some(link) = newer.planning_request.as_mut() {

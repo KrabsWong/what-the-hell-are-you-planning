@@ -685,7 +685,7 @@ fn build_fixture(project: &Path, spec: FixtureSpec) -> Result<Store, String> {
     // Retried older periods keep their reference time but move to the top of the
     // shared activity order. This exercises ordering/pagination, not a new run.
     if spec.retried > 0 {
-        let mut remaining = spec.retried;
+        let remaining = spec.retried;
         let ids: Vec<u64> = store
             .all_occurrences()
             .iter()
@@ -694,7 +694,7 @@ fn build_fixture(project: &Path, spec: FixtureSpec) -> Result<Store, String> {
             .take(remaining)
             .collect();
         for id in ids {
-            if let Some(mut occurrence) = store.occurrence_mut(id) {
+            if let Some(occurrence) = store.occurrence_mut(id) {
                 occurrence.retry_requested_at = Some(occurrence.reference_time + 10_000);
             }
         }
@@ -849,7 +849,7 @@ fn app_suite(
         let started = Instant::now();
         cx.update_window(handle, |_, w, cx| {
             app.update(cx, |a, _| {
-                if let Some(mut definition) = a.store.automation_mut(definition.unwrap_or(0)) {
+                if let Some(definition) = a.store.automation_mut(definition.unwrap_or(0)) {
                     definition.name.push(if index % 2 == 0 { 'a' } else { 'b' });
                 }
                 a.persist_if_changed(true);
@@ -912,7 +912,7 @@ fn app_suite(
     let mut streaming_skipped = 0usize;
     let mut streaming_throttle_skips = 0usize;
     let mut streaming_durable = 0usize;
-    let mut streaming_error_samples = 0usize;
+    let streaming_error_samples = 0usize;
     let mut previous_commits = metrics::counter("persist.commit.ok");
     let mut last_marker = String::new();
     for index in 0..streaming_samples {
@@ -921,7 +921,7 @@ fn app_suite(
         cx.update_window(handle, |_, w, cx| {
             app.update(cx, |a, _| {
                 if let Some(first_id) = a.store.runs().first().map(|run| run.id) {
-                    if let Some(mut run) = a.store.run_mut(first_id) {
+                    if let Some(run) = a.store.run_mut(first_id) {
                         run.logs.push(marker.clone());
                     }
                 }
@@ -947,7 +947,6 @@ fn app_suite(
             })
             .map_err(|_| "cannot verify streaming durability".to_string())?;
         if !error.is_empty() {
-            streaming_error_samples += 1;
             return Err(format!(
                 "streaming sample {index} reported a storage error: {error}; throttle skips are not storage errors"
             ));

@@ -258,10 +258,6 @@ impl AppHarness {
             .unwrap()
     }
 
-    fn advance(&mut self, step: Duration) {
-        self.cx.advance_clock(step);
-    }
-
     fn render(&mut self) {
         self.cx
             .update_window(self.handle, |_, window, cx| window.render_frame(cx))
@@ -297,14 +293,6 @@ impl AppHarness {
             .update_window(self.handle, |_, _, cx| {
                 self.app
                     .update(cx, |a, cx| a.cancel_pending_dispatch(run_id, cx))
-            })
-            .unwrap()
-    }
-
-    fn retry_dispatch(&mut self) -> bool {
-        self.cx
-            .update_window(self.handle, |_, _, cx| {
-                self.app.update(cx, |a, cx| a.retry_dispatch_admission(cx))
             })
             .unwrap()
     }
@@ -396,13 +384,16 @@ fn idle_first_dispatch_keeps_runtime_pump(root: &Path) {
     let (store, steps) = independent_tasks_fixture(root);
     let mut harness = AppHarness::new("idle-pump", store.clone());
     harness.wait_recovery();
-    harness.cx.update_window(harness.handle, |_, _, cx| {
-        harness.app.update(cx, |a, _| {
-            // Keep the scheduler from spawning a real agent in this focused
-            // polling regression; the admitted run must still queue exactly once.
-            a.storage_error = "QA runtime polling fixture: launch suppressed".into();
-        });
-    });
+    harness
+        .cx
+        .update_window(harness.handle, |_, _, cx| {
+            harness.app.update(cx, |a, _| {
+                // Keep the scheduler from spawning a real agent in this focused
+                // polling regression; the admitted run must still queue exactly once.
+                a.storage_error = "QA runtime polling fixture: launch suppressed".into();
+            });
+        })
+        .unwrap();
     for (index, task) in steps.iter().enumerate() {
         let run = queued_run(&store, *task, 2_000 + index as u64);
         assert!(!harness.commit(run.clone(), LaunchIntent::Task(*task)));
@@ -429,16 +420,19 @@ fn idle_first_dispatch_keeps_runtime_pump(root: &Path) {
             assert!(harness.poll_runtime_once());
             std::thread::sleep(Duration::from_millis(10));
         }
-        harness.cx.update_window(harness.handle, |_, _, cx| {
-            harness.app.update(cx, |a, _| {
-                assert_eq!(
-                    a.queued_runs.iter().filter(|(id, _)| *id == run.id).count(),
-                    1,
-                    "one admission must queue exactly one dispatch"
-                );
-                assert!(a.active_runs.is_empty(), "no process launched by polling");
-            });
-        });
+        harness
+            .cx
+            .update_window(harness.handle, |_, _, cx| {
+                harness.app.update(cx, |a, _| {
+                    assert_eq!(
+                        a.queued_runs.iter().filter(|(id, _)| *id == run.id).count(),
+                        1,
+                        "one admission must queue exactly one dispatch"
+                    );
+                    assert!(a.active_runs.is_empty(), "no process launched by polling");
+                });
+            })
+            .unwrap();
         let ack_deadline = Instant::now() + Duration::from_secs(3);
         while harness
             .cx
@@ -492,7 +486,7 @@ fn executor_driven_three_step_dispatch(root: &Path) {
     );
     cx.update(init);
     let mut entity = None;
-    let window = cx
+    let _window = cx
         .open_window(size(px(1000.), px(680.)), |w, cx| {
             let view = cx.new(|cx| TaskApp::new_mock(w, cx));
             view.update(cx, |a, cx| {
@@ -528,7 +522,7 @@ fn executor_driven_three_step_dispatch(root: &Path) {
     let mut complete = false;
     while Instant::now() < deadline {
         cx.advance_clock(Duration::from_millis(100));
-        let (done, settled) = cx.update(|cx| {
+        let (_done, settled) = cx.update(|cx| {
             let a = app.read(cx);
             let done = steps.iter().all(|task| {
                 a.store
@@ -1611,7 +1605,7 @@ fn resolve_claimed_ambiguity(root: &Path) {
             harness.app.update(cx, |a, _| {
                 a.dispatch_recovery_done = false;
                 a.queued_runs.clear();
-                if let Some(mut run) = a.store.run_mut(run.id) {
+                if let Some(run) = a.store.run_mut(run.id) {
                     run.status = "Queued".into();
                 }
             })
@@ -1723,7 +1717,7 @@ fn rerun_resolution_admits_distinct_attempt(root: &Path) {
             harness.app.update(cx, |a, _| {
                 a.dispatch_recovery_done = false;
                 a.queued_runs.clear();
-                if let Some(mut run) = a.store.run_mut(run.id) {
+                if let Some(run) = a.store.run_mut(run.id) {
                     run.status = "Queued".into();
                 }
             })

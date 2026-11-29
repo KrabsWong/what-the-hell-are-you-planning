@@ -857,7 +857,7 @@ fn worker_main(
             break;
         }
         match submissions.recv_timeout(Duration::from_millis(20)) {
-            Ok(WorkerRequest::Submit(mut submitted)) => {
+            Ok(WorkerRequest::Submit(submitted)) => {
                 if !delay.is_zero() {
                     thread::sleep(delay);
                 }

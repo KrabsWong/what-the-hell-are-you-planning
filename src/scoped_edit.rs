@@ -43,7 +43,6 @@ pub(crate) enum TaskEditField {
 pub(crate) enum TaskEditValue {
     Text(String),
     Labels(Vec<String>),
-    OptionalText(Option<String>),
 }
 
 /// One exact changed field. Construction and values are private; only checked
@@ -831,10 +830,6 @@ pub(crate) struct CommentEditPlan {
 }
 
 impl CommentEditPlan {
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn body(&self) -> &str {
         &self.body
     }
@@ -858,14 +853,6 @@ pub(crate) struct CommentEditUndo {
 impl CommentEditUndo {
     pub(crate) fn id(&self) -> u64 {
         self.id
-    }
-
-    pub(crate) fn body(&self) -> &str {
-        &self.body
-    }
-
-    pub(crate) fn approval(&self) -> &[GoalApprovalCompanion] {
-        &self.approval
     }
 }
 

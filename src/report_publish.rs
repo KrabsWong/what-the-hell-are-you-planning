@@ -1555,7 +1555,7 @@ mod tests {
     }
     #[test]
     fn new_content_overwrites_the_topic_url_instead_of_creating_a_new_one() {
-        use super::{Publication, claim_publication, current_publication_index};
+        use super::{Publication, current_publication_index};
         let config = PublishingConfig::default();
         let first = Publication {
             id: "a".repeat(32),
@@ -1627,7 +1627,7 @@ mod tests {
 
     #[test]
     fn an_unpushed_earlier_record_does_not_steal_the_shared_url() {
-        use super::{Publication, claim_publication, current_publication_index};
+        use super::{Publication, current_publication_index};
         let config = PublishingConfig::default();
         let failed = Publication {
             id: "a".repeat(32),

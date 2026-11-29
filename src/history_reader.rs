@@ -330,7 +330,7 @@ mod tests {
         let expected = RunBodyRevision::capture(&run);
         // A streaming/runtime update lands while the disk read is in flight.
         {
-            let mut live = store.run_mut(run.id).unwrap();
+            let live = store.run_mut(run.id).unwrap();
             live.output = "newer streaming output".into();
             live.status = "Running".into();
         }
@@ -347,7 +347,7 @@ mod tests {
         let (mut store, run) = fixture();
         let expected = RunBodyRevision::capture(&run);
         {
-            let mut live = store.run_mut(run.id).unwrap();
+            let live = store.run_mut(run.id).unwrap();
             live.output.clear();
         }
         let live = store
@@ -363,7 +363,7 @@ mod tests {
         let (mut store, run) = fixture();
         let expected = RunBodyRevision::capture(&run);
         {
-            let mut live = store.run_mut(run.id).unwrap();
+            let live = store.run_mut(run.id).unwrap();
             live.output.clear();
             live.logs.push("[research] Regenerating".into());
         }

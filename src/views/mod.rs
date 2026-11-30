@@ -712,9 +712,6 @@ impl Render for TaskApp {
                     ),
             );
         }
-        if self.technical_details_modal.is_some() {
-            root = root.child(self.technical_details_modal(window, cx));
-        }
         if self.research_save_impact.is_some() {
             root = root.child(crate::research_input_views::save_impact_dialog(self, cx));
         }
@@ -826,6 +823,9 @@ impl Render for TaskApp {
         }
         if self.planning_attempt_overlay().is_some() {
             root = root.child(self.planning_attempt_dialog(cx));
+        }
+        if self.technical_details_modal.is_some() {
+            root = root.child(self.technical_details_modal(window, cx));
         }
         // Global search is the topmost surface. Opening it from a dialog must not
         // dismiss that dialog; Escape closes only the search overlay.

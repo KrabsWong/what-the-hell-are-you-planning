@@ -1676,25 +1676,46 @@ impl TaskApp {
             .gap_3()
             .rounded(px(crate::appearance::GROUP_RADIUS))
             .bg(rgb(colors.side));
+        let mut retry_button = self.automation_retry_button(occurrence, cx);
         if let Some(reason) = &occurrence.reason {
-            panel = panel.child(
-                if occurrence.status == OccurrenceStatus::WaitingRetry
-                    && reason.code == crate::automation::SkipCode::RetryScheduled
-                {
-                    crate::views::notice_panel(
-                        crate::views::NoticeTone::Info,
-                        "Retrying automatically",
-                        "The previous attempt did not finish. The retry will start automatically; no action is needed.",
-                        cx,
-                    )
-                } else {
-                    crate::views::notice(
-                        crate::views::NoticeTone::Warning,
-                        reason.detail.clone(),
-                        cx,
-                    )
-                },
-            );
+            if occurrence.status == OccurrenceStatus::WaitingRetry
+                && reason.code == crate::automation::SkipCode::RetryScheduled
+            {
+                panel = panel.child(crate::views::notice_panel(
+                    crate::views::NoticeTone::Info,
+                    "Retrying automatically",
+                    "The previous attempt did not finish. The retry will start automatically; no action is needed.",
+                    cx,
+                ));
+            } else {
+                let tone = crate::views::NoticeTone::Warning;
+                let tone_color = tone.color(&colors);
+                panel = panel.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(crate::appearance::GROUP_RADIUS))
+                        .border_1()
+                        .border_color(rgb(tone_color))
+                        .bg(rgb(tone.surface(&colors)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(tone_color))
+                                .child(selectable(reason.detail.clone())),
+                        )
+                        .when_some(retry_button.take(), |d, button| {
+                            d.child(div().flex_shrink_0().child(button))
+                        }),
+                );
+            }
+        }
+        if let Some(button) = retry_button.take() {
+            panel = panel.child(row().w_full().justify_end().child(button));
         }
         if let Some(definition) = self.store.automation(occurrence.automation_id)
             && definition.version != occurrence.definition_version
@@ -1816,17 +1837,6 @@ impl TaskApp {
                 .aria_label(crate::i18n::tr("Saved report body missing"))
                 .map(observed),
             );
-        } else if !presentation.has_final_report && !active {
-            panel = panel.child(
-                crate::views::notice(
-                    crate::views::NoticeTone::Info,
-                    "No final report is available. Review the completed steps below.",
-                    cx,
-                )
-                .id("automation-no-final-notice")
-                .aria_label(crate::i18n::tr("No final report yet"))
-                .map(observed),
-            );
         }
         let selected_doc = self.automation_selected_result_doc(presentation);
         let single_final_report = !matches!(selected_doc, Some(AutomationResultDoc::Step(_)))
@@ -1841,6 +1851,7 @@ impl TaskApp {
                 || presentation.freshness.historical
                 || presentation.freshness.legacy_contract);
         let state_label = presentation.state_label();
+        let show_state = show_state && (presentation.has_final_report || presentation.has_reader_body());
         if show_state && !step_result_selected {
             panel = panel.child(
                 div()
@@ -1962,16 +1973,11 @@ impl TaskApp {
             Some(AutomationResultDoc::Report(index)) => {
                 if let Some(report) = presentation.reports.get(index) {
                     let result = &report.presentation;
-                    if result.run_id.is_none()
-                        && result.kind == crate::result_presentation::ResultKind::None
+                    if result.kind == crate::result_presentation::ResultKind::None
+                        && !result.has_reader_body()
                     {
-                        panel = panel.child(muted(
-                            format!(
-                                "{} · No final report yet",
-                                self.result_owner_title(&report.owner_label)
-                            ),
-                            cx,
-                        ));
+                        // A failed period has no report to describe; the failure
+                        // reason and retry action at the top already say so.
                     } else {
                         if !single_final_report {
                             let mut heading = format!(
@@ -2033,21 +2039,6 @@ impl TaskApp {
                                     cx,
                                 ));
                             }
-                        } else if result.quality
-                            == crate::result_presentation::EvidenceQuality::Rejected
-                        {
-                            panel = panel.child(muted(
-                                "The saved output did not pass report validation. Raw output remains in Technical details.",
-                                cx,
-                            ));
-                        } else if result.quality
-                            == crate::result_presentation::EvidenceQuality::NotValidated
-                            && result.kind != crate::result_presentation::ResultKind::LiveProgress
-                        {
-                            panel = panel.child(muted(
-                                "This attempt has no validated reader report. Raw output remains in Technical details.",
-                                cx,
-                            ));
                         }
                     }
                 }
@@ -2086,26 +2077,6 @@ impl TaskApp {
         // Their full titles are shown, not just identifiers, so a research
         // automation's split work is readable at a glance.
         panel = panel.child(self.automation_occurrence_steps(occurrence, cx));
-        let runs: Vec<_> = self
-            .store
-            .runs()
-            .iter()
-            .filter(|run| run.automation_occurrence_id == Some(id))
-            .collect();
-        let latest_run = runs.last().map(|run| run.id);
-        panel = panel.child(
-            quiet_button("automation-technical", "Technical details")
-                .px_0()
-                .self_start()
-                .icon(assets::IconName::ExternalLink)
-                .disabled(latest_run.is_none())
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    if let Some(run_id) = latest_run {
-                        app.open_automation_technical_details(run_id, window, cx);
-                    }
-                    cx.notify();
-                })),
-        );
         panel.map(observed).into_any_element()
     }
 
@@ -2119,29 +2090,9 @@ impl TaskApp {
         if sources.is_empty() {
             return div().into_any_element();
         }
+        let colors = palette(cx);
         let disclosure_id = format!("automation-sources-{occurrence_id}-{key}");
-        let expanded = self.automation_ui.expanded_sources.contains(&disclosure_id);
-        let toggle_id = disclosure_id.clone();
-        let mut section = col().gap_1().child(
-            quiet_button(disclosure_id, format!("Sources · {}", sources.len()))
-                .px_0()
-                .self_start()
-                .icon(if expanded {
-                    assets::IconName::ChevronDown
-                } else {
-                    assets::IconName::ChevronRight
-                })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if !app.automation_ui.expanded_sources.remove(&toggle_id) {
-                        app.automation_ui.expanded_sources.insert(toggle_id.clone());
-                    }
-                    cx.notify();
-                })),
-        );
-        if !expanded {
-            return section.into_any_element();
-        }
-        let mut list = col().pl_6().gap_1();
+        let mut list = col().gap_2();
         for (index, source) in sources.iter().enumerate() {
             let url = source.url.clone();
             let source_id = format!("automation-source-{occurrence_id}-{key}-{index}");
@@ -2163,8 +2114,107 @@ impl TaskApp {
                     )),
             );
         }
-        section = section.child(list);
-        section.into_any_element()
+        col()
+            .mt_6()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(colors.line))
+            .gap_3()
+            .child(
+                div()
+                    .id(disclosure_id)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.secondary))
+                    .child(selectable(crate::i18n::tr(format!(
+                        "Sources · {}",
+                        sources.len()
+                    )))),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Retry/Continue control for an unfinished period. It lives beside the
+    /// failure reason at the top of the result for every automation shape.
+    fn automation_retry_button(
+        &self,
+        occurrence: &AutomationOccurrence,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let goals: Vec<u64> = if occurrence.research_goal_ids.is_empty() {
+            occurrence.research_goal_id.into_iter().collect()
+        } else {
+            occurrence.research_goal_ids.clone()
+        };
+        let task_ids: Vec<u64> = goals
+            .iter()
+            .flat_map(|goal| self.store.research_children(*goal))
+            .collect();
+        if task_ids.is_empty() {
+            return None;
+        }
+        let total = task_ids.len();
+        let completed = task_ids
+            .iter()
+            .filter(|task| self.store.research_result_available_or_pending(**task))
+            .count();
+        let resumable = occurrence.status.is_active()
+            || matches!(
+                occurrence.status,
+                OccurrenceStatus::Failed
+                    | OccurrenceStatus::Cancelled
+                    | OccurrenceStatus::Interrupted
+            );
+        if completed == total || !resumable {
+            return None;
+        }
+        let busy = occurrence.status.is_active() || goals.iter().any(|goal| self.goal_busy(*goal));
+        let retry_blocker = self
+            .store
+            .occurrence_retry_blocker(occurrence)
+            .or_else(|| self.occurrence_recovery_blocker(occurrence));
+        let runnable = retry_blocker.is_none();
+        let occurrence_id = occurrence.id;
+        // An ended period can still have a background session shutting down.
+        // That is not "running"; say "Stopping…" so the control cannot be read
+        // as live period work.
+        let winding_down = occurrence.status.is_terminal() && busy;
+        let retry_reason = retry_blocker.unwrap_or_default();
+        Some(
+            primary_button(
+                "resume-automation-steps",
+                if winding_down {
+                    "Stopping…"
+                } else if busy {
+                    "Running…"
+                } else if occurrence.status.is_active() {
+                    "Continue period"
+                } else {
+                    "Retry period"
+                },
+            )
+            .icon(assets::IconName::Play)
+            .disabled(busy || !runnable)
+            .tooltip(crate::i18n::tr(if !runnable {
+                retry_reason
+            } else if winding_down {
+                "The last step's background session is still shutting down. Retry becomes available when it finishes; it cannot extend the period.".to_string()
+            } else if busy {
+                "Steps are already running or queued.".to_string()
+            } else if occurrence.status.is_active() {
+                "Continue this period's unfinished steps using its original approved version. The schedule and definition are unchanged.".to_string()
+            } else {
+                format!(
+                    "Retry this period in place using approved version v{}. Finished steps keep their results; only unfinished work runs again.",
+                    occurrence.definition_version
+                )
+            }))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.retry_automation_occurrence(occurrence_id, cx)
+            }))
+            .into_any_element(),
+        )
     }
 
     /// The period's split research work as a readable list: status, kind and
@@ -2176,6 +2226,10 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
+        let is_quick = occurrence.snapshot.approved_shape().is_quick();
+        if is_quick {
+            return div().into_any_element();
+        }
         let goals: Vec<u64> = if occurrence.research_goal_ids.is_empty() {
             occurrence.research_goal_id.into_iter().collect()
         } else {
@@ -2197,26 +2251,15 @@ impl TaskApp {
             .iter()
             .filter(|task| self.store.research_result_available_or_pending(**task))
             .count();
+        if completed == total {
+            return div().into_any_element();
+        }
         let selected_task = self
             .automation_ui
             .selected_result_doc
             .as_deref()
             .and_then(|key| key.strip_prefix("step-"))
             .and_then(|value| value.parse::<u64>().ok());
-        let busy = occurrence.status.is_active() || goals.iter().any(|goal| self.goal_busy(*goal));
-        let retry_blocker = self
-            .store
-            .occurrence_retry_blocker(occurrence)
-            .or_else(|| self.occurrence_recovery_blocker(occurrence));
-        let runnable = retry_blocker.is_none();
-        let resumable = occurrence.status.is_active()
-            || matches!(
-                occurrence.status,
-                OccurrenceStatus::Failed
-                    | OccurrenceStatus::Cancelled
-                    | OccurrenceStatus::Interrupted
-            );
-        let occurrence_id = occurrence.id;
         let heading = if completed == total {
             format!("Research complete · {completed}/{total} steps")
         } else {
@@ -2362,46 +2405,6 @@ impl TaskApp {
                         div().font_weight(FontWeight::SEMIBOLD)
                             .child(selectable(heading)).into_any_element()
                     })
-                    .when(completed < total && resumable, |d| {
-                        // An ended period can still have a background session
-                        // shutting down. That is not "running"; say "Stopping…"
-                        // so the control cannot be read as live period work.
-                        let winding_down = occurrence.status.is_terminal() && busy;
-                        let retry_reason = retry_blocker.clone().unwrap_or_default();
-                        d.child(
-                            primary_button(
-                                "resume-automation-steps",
-                                if winding_down {
-                                    "Stopping…"
-                                } else if busy {
-                                    "Running…"
-                                } else if occurrence.status.is_active() {
-                                    "Continue period"
-                                } else {
-                                    "Retry period"
-                                },
-                            )
-                            .icon(assets::IconName::Play)
-                            .disabled(busy || !runnable)
-                            .tooltip(crate::i18n::tr(if !runnable {
-                                retry_reason
-                            } else if winding_down {
-                                "The last step's background session is still shutting down. Retry becomes available when it finishes; it cannot extend the period.".to_string()
-                            } else if busy {
-                                "Steps are already running or queued.".to_string()
-                            } else if occurrence.status.is_active() {
-                                "Continue this period's unfinished steps using its original approved version. The schedule and definition are unchanged.".to_string()
-                            } else {
-                                format!(
-                                    "Retry this period in place using approved version v{}. Finished steps keep their results; only unfinished work runs again.",
-                                    occurrence.definition_version
-                                )
-                            }))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.retry_automation_occurrence(occurrence_id, cx)
-                            })),
-                        )
-                    }),
             )
             .when(expanded, |d| d.child(list))
             .into_any_element()
@@ -2451,6 +2454,13 @@ impl TaskApp {
             crate::i18n::tr_string(activity.kind.label()),
             format_in_zone_precise(activity.utc, &occurrence.timezone)
         );
+        let latest_run = self
+            .store
+            .runs()
+            .iter()
+            .rev()
+            .find(|run| run.automation_occurrence_id == Some(id))
+            .map(|run| run.id);
         div()
             .absolute()
             .inset_0()
@@ -2559,23 +2569,19 @@ impl TaskApp {
                                     })
                                     .child(
                                         tool_icon(
-                                            "mark-automation-read",
-                                            if occurrence.unread {
-                                                assets::IconName::CircleDot
-                                            } else {
-                                                assets::IconName::CircleCheck
-                                            },
-                                            if occurrence.unread {
-                                                "Mark read"
-                                            } else {
-                                                "Mark unread"
-                                            },
+                                            "automation-technical",
+                                            assets::IconName::Code,
+                                            "Technical details",
                                         )
-                                        .on_click(
-                                            cx.listener(move |app, _, _, cx| {
-                                                app.toggle_automation_read(id, cx)
-                                            }),
-                                        ),
+                                        .disabled(latest_run.is_none())
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if let Some(run_id) = latest_run {
+                                                app.open_automation_technical_details(
+                                                    run_id, window, cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
                                         tool_icon(

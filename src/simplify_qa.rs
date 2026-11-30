@@ -1057,14 +1057,26 @@ fn run_checks(layout_only: bool) {
             let before = cx
                 .update_window(handle, |_, _, cx| app.read(cx).store.clone())
                 .unwrap();
-            choose_menu(&mut cx, handle, "run-version-picker", 1);
+            cx.update_window(handle, |_, _, cx| {
+                app.update(cx, |a, _| {
+                    a.set_selected_run(Some(report_id));
+                    a.reveal_selected_run();
+                });
+            })
+            .unwrap();
             cx.update_window(handle, |_, w, cx| {
                 assert_eq!(app.read(cx).selected_run(), Some(report_id));
                 assert!(w.find("research-result-scroll").visible());
                 assert!(w.try_find(format!("run-{latest_id}")).is_some());
             })
             .unwrap();
-            choose_menu(&mut cx, handle, "run-version-picker", 0);
+            cx.update_window(handle, |_, _, cx| {
+                app.update(cx, |a, _| {
+                    a.set_selected_run(Some(latest_id));
+                    a.reveal_selected_run();
+                });
+            })
+            .unwrap();
             cx.update_window(handle, |_, _, cx| {
                 assert_eq!(app.read(cx).selected_run(), Some(latest_id));
                 assert_eq!(
@@ -1083,10 +1095,6 @@ fn run_checks(layout_only: bool) {
                     cx.notify();
                 });
                 w.render_frame(cx);
-                assert!(
-                    w.try_find("run-version-picker").is_some(),
-                    "Historical report can switch to latest"
-                );
                 app.update(cx, |a, cx| {
                     a.navigate(Scope::All, w, cx);
                 });

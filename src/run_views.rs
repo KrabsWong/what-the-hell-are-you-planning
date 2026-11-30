@@ -72,6 +72,11 @@ fn attempt_indicator(run: &AgentRun, cx: &App) -> AnyElement {
             String::new()
         }
     );
+    // Completed attempts show no dot. Reserving an empty 24 px slot would push
+    // the first metadata label away from the left edge, so render nothing.
+    if !status.shows_dot() {
+        return div().into_any_element();
+    }
     // This is a status, not a button. An empty button label still reserves layout
     // space and clips the custom icon inside its narrow content container.
     div()
@@ -157,65 +162,14 @@ impl TaskApp {
     }
 
     fn run_version_picker(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {
-        let attempts: Vec<_> = self
-            .store
-            .runs()
-            .iter()
-            .rev()
-            .filter(|r| r.task_id == run.task_id && r.project_plan == run.project_plan)
-            .collect();
         let caption = crate::time_display::timestamp(if run.started_at.is_empty() {
             &run.queued_at
         } else {
             &run.started_at
         });
-        if attempts.len() < 2 {
-            return label(caption, cx).into_any_element();
-        }
-        let selected = run.id;
-        let options: Vec<_> = attempts
-            .iter()
-            .map(|r| {
-                (
-                    r.id,
-                    format!(
-                        "Run #{} · {} · {}",
-                        r.id,
-                        crate::time_display::timestamp(if r.started_at.is_empty() {
-                            &r.queued_at
-                        } else {
-                            &r.started_at
-                        }),
-                        status_label(&r.status)
-                    ),
-                )
-            })
-            .collect();
-        let entity = cx.entity().downgrade();
-        quiet_button("run-version-picker", caption)
-            .px_1()
-            .text_xs()
-            .text_color(rgb(palette(cx).muted))
-            .dropdown_caret(true)
-            .tooltip(crate::i18n::tr("View earlier attempts for this task"))
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for (id, name) in &options {
-                    let entity = entity.clone();
-                    let id = *id;
-                    menu = menu.item(
-                        task_menu_item(name.clone())
-                            .checked(id == selected)
-                            .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |a, _cx| {
-                                    a.set_selected_run(Some(id));
-                                    a.reveal_selected_run();
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+        // Earlier attempts are reachable from Technical details; the result
+        // header only states when this report was produced.
+        label(caption, cx).into_any_element()
     }
 
     fn run_content(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {

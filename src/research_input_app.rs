@@ -400,6 +400,7 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) {
         let entries = self.previous_version_entries(task);
+        self.task_detail_modal = None;
         self.previous_versions_opener = window.focused(cx);
         self.previous_versions_task = Some(task);
         self.previous_versions_run = entries.first().map(|entry| entry.version.run_id);

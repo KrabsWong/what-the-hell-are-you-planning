@@ -256,6 +256,7 @@ fn quick_goal(
         goal_id: goal,
         depends_on: vec![],
         space_name: "qa".into(),
+        goal_execution: crate::research::GoalExecutionState::Idle,
     });
     let run = add_run(store, task, Some(occurrence_id), status, output);
     if status == "Succeeded" {
@@ -1917,7 +1918,14 @@ fn copy_result_check(root: &Path) {
         w.render_frame(cx);
         w.click("run-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(3usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Copy result")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
     })
     .unwrap();
     cx.run_until_parked();

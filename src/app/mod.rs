@@ -69,6 +69,20 @@ pub(crate) struct PendingBatchRun {
     pub batch_generation: u64,
 }
 
+/// One in-flight durable dispatch tracked by its unique `operation_key`.
+/// Multiple concurrent dispatches (parallel goal steps and automations) can
+/// progress independently through Durable -> LaunchClaim -> Queue -> Ack.
+#[derive(Clone, Debug)]
+pub(crate) struct InflightAdmission {
+    pub id: crate::dispatch_admission::AdmissionId,
+    pub task_id: u64,
+    pub project_plan: Option<u64>,
+    pub request_id: Option<u64>,
+    pub files: Vec<std::path::PathBuf>,
+    pub claim_pending: Option<std::sync::Arc<crate::dispatch_intent::AdmissionParts>>,
+    pub ack_pending: bool,
+}
+
 /// Ordered retirement phase for a cancelled pre-launch dispatch. The durable
 /// dispatch intent is removed first; only its acknowledgement allows the
 /// cancellation marker to be removed.
@@ -338,7 +352,10 @@ pub struct TaskApp {
     pub(crate) pending_dispatch_reserved: Option<(LaunchIntent, AgentRun, Vec<std::path::PathBuf>)>,
     /// L1b durable dispatch admission. None keeps the accepted synchronous path.
     pub(crate) dispatch_admission: Option<crate::dispatch_admission::DispatchAdmissionAdapter>,
-    /// The admission awaiting a matching durable receipt; no queue/launch until set.
+    /// Multi-entry in-flight admissions keyed by `operation_key`.
+    pub(crate) dispatch_inflight: std::collections::BTreeMap<String, InflightAdmission>,
+    /// Legacy single-slot projection of the head in-flight admission (kept in
+    /// sync by `sync_dispatch_compat_slots` for existing QA/UI readers).
     pub(crate) dispatch_awaiting: Option<crate::dispatch_admission::AdmissionId>,
     /// Batch run bindings accepted but not yet present in the durable store.
     pub(crate) batch_pending_runs: Vec<PendingBatchRun>,
@@ -410,6 +427,8 @@ pub struct TaskApp {
     /// Control that opened the research-request form, restored when it closes.
     pub(crate) planning_opener_focus: Option<gpui_kit::FocusHandle>,
     pub(crate) technical_details_modal: Option<crate::run_views::TechnicalDetailsModal>,
+    pub(crate) task_detail_modal: Option<u64>,
+    pub(crate) task_detail_modal_opener: Option<gpui_kit::FocusHandle>,
     pub project_brief: Entity<TextareaState>,
     pub(crate) understanding_editor: Option<(u64, Entity<TextareaState>)>,
     pub(crate) understanding_editor_subscription: Option<Subscription>,
@@ -1006,6 +1025,7 @@ impl TaskApp {
             deferred_dispatches: Vec::new(),
             pending_dispatch_reserved: None,
             dispatch_admission: None,
+            dispatch_inflight: std::collections::BTreeMap::new(),
             dispatch_awaiting: None,
             batch_pending_runs: Vec::new(),
             batch_generation_seq: 0,
@@ -1048,6 +1068,8 @@ impl TaskApp {
             planning_destination_error: None,
             planning_opener_focus: None,
             technical_details_modal: None,
+            task_detail_modal: None,
+            task_detail_modal_opener: None,
             understanding_editor: None,
             understanding_editor_subscription: None,
             understanding_history_expanded: None,
@@ -1896,7 +1918,8 @@ impl TaskApp {
             || self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
-            || self.technical_details_modal.is_some();
+            || self.technical_details_modal.is_some()
+            || self.task_detail_modal.is_some();
         self.clear_navigation_overlays();
         if removed_modal_focus {
             window.focus(&self.focus, cx);
@@ -2012,6 +2035,35 @@ impl TaskApp {
             self.expanded_sidebar_projects.push(task.project_id);
         }
     }
+    pub(crate) fn open_task_detail_modal(
+        &mut self,
+        task: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.task(task).is_none() || self.selected() == Some(task) {
+            return;
+        }
+        self.task_detail_modal_opener = window.focused(cx);
+        self.task_detail_modal = Some(task);
+        self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub(crate) fn close_task_detail_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_detail_modal = None;
+        if let Some(opener) = self.task_detail_modal_opener.take() {
+            window.focus(&opener, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
     pub fn open_task(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.task(id).is_none() {
             return;
@@ -2021,7 +2073,8 @@ impl TaskApp {
             || self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
-            || self.technical_details_modal.is_some();
+            || self.technical_details_modal.is_some()
+            || self.task_detail_modal.is_some();
         if self.selected() != Some(id) && self.task_result_context() != Some(id) {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
         }

@@ -758,16 +758,38 @@ impl TaskApp {
                     {
                         list = list.child(div().px_2().py_2().child(label("No tasks yet", cx)));
                     }
-                    // Preserve the parent tree for research steps and manually added subtasks.
-                    let mut pending: Vec<_> = tasks
+                    // Collapse 1:1 Topics so the sidebar reads Project -> Research (Topic) -> Steps,
+                    // skipping the redundant middle Goal row. Multi-root fallbacks still keep the tree.
+                    let root_tasks: Vec<_> = tasks
                         .iter()
-                        .rev()
+                        .copied()
                         .filter(|t| {
                             t.parent_id
                                 .is_none_or(|id| !tasks.iter().any(|p| p.id == id))
                         })
-                        .map(|t| (*t, 0usize))
                         .collect();
+                    let collapsed_single_goal = topic_id.and_then(|_| {
+                        if root_tasks.len() == 1
+                            && root_tasks[0]
+                                .research
+                                .as_ref()
+                                .is_some_and(|r| r.kind == crate::research::ResearchKind::Goal)
+                        {
+                            Some(root_tasks[0].id)
+                        } else {
+                            None
+                        }
+                    });
+                    let mut pending: Vec<_> = if let Some(goal_id) = collapsed_single_goal {
+                        tasks
+                            .iter()
+                            .rev()
+                            .filter(|t| t.parent_id == Some(goal_id))
+                            .map(|t| (*t, 1usize))
+                            .collect()
+                    } else {
+                        root_tasks.into_iter().rev().map(|t| (t, 0usize)).collect()
+                    };
                     let mut ordered = Vec::new();
                     let mut visited = std::collections::BTreeSet::new();
                     while let Some((task, depth)) = pending.pop() {
@@ -842,10 +864,12 @@ impl TaskApp {
                                         .w_full()
                                         .min_w_0()
                                         .gap(px(6.))
-                                        .child(execution.compact_icon_view(
-                                            format!("task-state-icon-{tid}"),
-                                            cx,
-                                        ))
+                                        .when(execution.shows_dot(), |d| {
+                                            d.child(execution.compact_icon_view(
+                                                format!("task-state-icon-{tid}"),
+                                                cx,
+                                            ))
+                                        })
                                         .child(single_line_text(
                                             format!("sidebar-task-title-{tid}"),
                                             format!(
@@ -1276,13 +1300,6 @@ impl TaskApp {
                     CrumbTarget::View(Scope::Project(project.id)),
                 ));
             }
-            if let Some(topic) = self.store.task_topic(task.id) {
-                links.push((
-                    "location-topic".into(),
-                    topic.display_name(),
-                    CrumbTarget::View(Scope::Topic(topic.id)),
-                ));
-            }
             let mut ancestors = vec![];
             let mut seen = vec![task.id];
             let mut parent = task.parent_id;
@@ -1300,19 +1317,37 @@ impl TaskApp {
                 } else {
                     format!("location-ancestor-{}", t.id)
                 };
-                links.push((key, self.task_location_label(t), CrumbTarget::Task(t.id)));
-            }
-            current = self.task_location_label(task);
-            if result {
-                links.push(("location-task".into(), current, CrumbTarget::Task(task.id)));
-                current = if run
-                    .is_some_and(|r| r.research_kind == Some(crate::research::ResearchKind::Goal))
+                let crumb_label = if t.parent_id.is_none()
+                    && t.research
+                        .as_ref()
+                        .is_some_and(|r| r.kind == crate::research::ResearchKind::Goal)
                 {
-                    "Planning result"
+                    self.store
+                        .task_topic(t.id)
+                        .map(|topic| topic.display_name())
+                        .unwrap_or_else(|| self.task_location_label(t))
                 } else {
-                    "Result"
-                }
-                .into();
+                    self.task_location_label(t)
+                };
+                links.push((key, crumb_label, CrumbTarget::Task(t.id)));
+            }
+            current = if task.parent_id.is_none()
+                && task
+                    .research
+                    .as_ref()
+                    .is_some_and(|r| r.kind == crate::research::ResearchKind::Goal)
+            {
+                self.store
+                    .task_topic(task.id)
+                    .map(|topic| topic.display_name())
+                    .unwrap_or_else(|| self.task_location_label(task))
+            } else {
+                self.task_location_label(task)
+            };
+            if result
+                && run.is_some_and(|r| r.research_kind == Some(crate::research::ResearchKind::Goal))
+            {
+                current = "Planning result".into();
             }
         } else if let Some(project) = run
             .and_then(|r| r.project_plan)
@@ -1373,7 +1408,7 @@ impl TaskApp {
                                     scope: scope.clone(),
                                 }),
                                 CrumbTarget::Task(id) => {
-                                    ExitTarget::Structural(NT::ResearchTask(*id))
+                                    ExitTarget::Structural(NT::ResearchTaskResult(*id))
                                 }
                                 CrumbTarget::Automation(id) => {
                                     ExitTarget::Structural(NT::AutomationSettings(*id))

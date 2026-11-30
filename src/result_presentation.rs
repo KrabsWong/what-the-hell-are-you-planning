@@ -1895,6 +1895,7 @@ mod tests {
             goal_id: goal,
             depends_on: vec![steps[1]],
             space_name: "qa".into(),
+            goal_execution: crate::research::GoalExecutionState::Idle,
         });
 
         let occurrence = occurrence(

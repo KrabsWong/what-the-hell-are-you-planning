@@ -1018,6 +1018,14 @@ impl TaskApp {
     }
 
     pub(crate) fn request_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.task_detail_modal.is_some() {
+            self.close_task_detail_modal(w, cx);
+            return;
+        }
+        if self.technical_details_modal.is_some() {
+            self.close_technical_details(w, cx);
+            return;
+        }
         if self.show_run_details {
             self.show_run_details = false;
             self.show_run_result = true;
@@ -1116,6 +1124,10 @@ impl TaskApp {
         }
         if self.technical_details_modal.is_some() {
             self.close_technical_details(w, cx);
+            return true;
+        }
+        if self.task_detail_modal.is_some() {
+            self.close_task_detail_modal(w, cx);
             return true;
         }
         if self.previous_versions_task.is_some() {

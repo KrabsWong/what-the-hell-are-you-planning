@@ -379,7 +379,15 @@ pub fn run() {
         click_in(w, cx, "detail-scroll", &format!("subtask-{}", children[0]));
         w.render_frame(cx);
         w.click("task-actions-menu", cx);
-        w.within("popup-menu").click(0usize, cx);
+        w.render_frame(cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Technical details")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         assert!(app.read(cx).technical_details_modal.is_some());
         assert!(w.find("technical-details-modal").visible());
@@ -657,7 +665,15 @@ pub fn run() {
         click_in(w, cx, "detail-scroll", &format!("subtask-{task_id}"));
         w.render_frame(cx);
         w.click("task-actions-menu", cx);
-        w.within("popup-menu").click(0usize, cx);
+        w.render_frame(cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Technical details")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         assert!(app.read(cx).technical_details_modal.is_some());
         assert!(w.find("technical-details-modal").visible());
@@ -1424,7 +1440,14 @@ assert 'Read the attached file directly' in args[-1]
     .unwrap();
     screenshot(&mut cx, handle, &root, "result-actions-menu.png");
     cx.update_window(handle, |_, w, cx| {
-        w.within("popup-menu").click(0usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Technical details")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         assert!(app.read(cx).show_run_details);
     })
     .unwrap();
@@ -1443,7 +1466,14 @@ assert 'Read the attached file directly' in args[-1]
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        w.within("popup-menu").click(3usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Copy result")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         assert!(
             cx.read_from_clipboard()
                 .unwrap()
@@ -1462,7 +1492,14 @@ assert 'Read the attached file directly' in args[-1]
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        w.within("popup-menu").click(1usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("View original task")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         assert!(app.read(cx).selected().is_some());
     })
     .unwrap();

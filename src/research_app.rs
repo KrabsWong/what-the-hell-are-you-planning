@@ -843,7 +843,12 @@ impl TaskApp {
         } else {
             self.data_dir().and_then(|dir| {
                 let files = run.attachments.iter().map(|a| attachments::resolve(&dir, a)).collect::<Result<Vec<_>, _>>()?;
-                research::parse_report_with_materials(&run.output, kind, &files)
+                research::parse_report_in_dir(
+                    &run.output,
+                    kind,
+                    &files,
+                    Some(std::path::Path::new(&run.directory)),
+                )
             })
                 .and_then(|report| {
                     research::validate_material_citations(&report, &run.attachments)?;
@@ -914,6 +919,10 @@ impl TaskApp {
         self.finalize_research_run(run_id, cx);
         // Persist the parsed result and generated tasks before another external side effect.
         self.persist_if_changed(true);
+        if self.storage_error.is_empty() {
+            self.cleanup_run_event_files(run_id);
+        }
+        self.auto_open_completed_task_result(run_id, cx);
         let automation_occurrence = self
             .store
             .runs()
@@ -1012,7 +1021,9 @@ impl TaskApp {
             return;
         }
         if let Some(goal) = self.run_goal(run_id) {
-            if self.research_sequences.contains(&goal) && self.storage_error.is_empty() {
+            if self.store.goal_execution_state(goal).is_active() && self.storage_error.is_empty() {
+                self.advance_active_goals(cx);
+            } else if self.research_sequences.contains(&goal) && self.storage_error.is_empty() {
                 self.run_research_next(goal, true, cx);
             } else {
                 self.research_sequences.remove(&goal);
@@ -1020,6 +1031,30 @@ impl TaskApp {
         }
         cx.notify();
     }
+    /// When the user is currently viewing a task's detail page while it runs,
+    /// automatically open its result page once that run completes with a valid result.
+    pub(crate) fn auto_open_completed_task_result(&mut self, run_id: u64, cx: &mut Context<Self>) {
+        let Some(task_id) = self
+            .store
+            .runs()
+            .iter()
+            .find(|run| {
+                run.id == run_id
+                    && run.project_plan.is_none()
+                    && run.automation_occurrence_id.is_none()
+                    && run.status == "Succeeded"
+            })
+            .map(|run| run.task_id)
+        else {
+            return;
+        };
+        if self.selected() == Some(task_id)
+            && self.store.research_result_available_or_pending(task_id)
+        {
+            self.show_task_result(run_id, cx);
+        }
+    }
+
     pub fn view_task_result(&mut self, id: u64, cx: &mut Context<Self>) {
         let run_id = if self.store.task_is_archived(id) {
             crate::archive_presentation::validated_history_result(&self.store, id)
@@ -1070,6 +1105,7 @@ impl TaskApp {
         if self.defer_result_navigation(run_id, context, false, None, cx) {
             return;
         }
+        self.task_detail_modal = None;
         self.show_run_details = false;
         self.show_run_result = true;
         let context = self.result_context_for_run(run_id);

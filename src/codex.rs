@@ -37,6 +37,14 @@ pub fn valid_model(model: &str) -> bool {
 /// A lease exists before the CLI assigns its thread ID, including on first launch.
 #[cfg(unix)]
 pub(crate) fn lock_attempt(request: &Request) -> Result<Option<std::fs::File>, String> {
+    lock_attempt_in(request, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn lock_attempt_in(
+    request: &Request,
+    lease_dir: Option<&Path>,
+) -> Result<Option<std::fs::File>, String> {
     use sha2::{Digest, Sha256};
     let mut lease = request.clone();
     lease.directory = lease.directory.canonicalize().map_err(|e| e.to_string())?;
@@ -44,11 +52,18 @@ pub(crate) fn lock_attempt(request: &Request) -> Result<Option<std::fs::File>, S
         "codex-attempt-{:x}",
         Sha256::digest(request.prompt.as_bytes())
     ));
-    opencode::lock_session(&lease).map_err(|error| error.replace("OpenCode", "Codex"))
+    opencode::lock_session_in(&lease, lease_dir).map_err(|error| error.replace("OpenCode", "Codex"))
 }
 
 pub fn start(request: Request) -> Result<Running, String> {
     opencode::start_codex(request)
+}
+
+pub(crate) fn start_with_runtime(
+    request: Request,
+    runtime: Option<opencode::RunRuntimePaths>,
+) -> Result<Running, String> {
+    opencode::start_with_runtime(request, true, runtime)
 }
 
 pub(crate) fn configure_command(cmd: &mut Command, request: &Request) {

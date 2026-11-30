@@ -67,6 +67,7 @@ pub fn run() {
     durable_before_launch(&root);
     idle_first_dispatch_keeps_runtime_pump(&root);
     executor_driven_three_step_dispatch(&root);
+    executor_driven_parallel_fanout_dispatch(&root);
     cancel_before_receipt_never_launches(&root);
     cancel_after_receipt_before_claim_never_launches(&root);
     pending_admission_defers_fanout_and_cancel_cleans_binding(&root);
@@ -588,6 +589,123 @@ fn executor_driven_three_step_dispatch(root: &Path) {
         assert!(
             !a.runtime_pump_active(),
             "runtime pump settles after the durable chain"
+        );
+    });
+}
+
+fn executor_driven_parallel_fanout_dispatch(root: &Path) {
+    let directory = root.join("executor-live-fanout");
+    std::fs::create_dir_all(&directory).unwrap();
+    let cli = directory.join("fake-opencode");
+    write_fake_cli(&cli);
+    let fanout_plan = r#"{"tasks":[
+        {"title":"Collect 1","instructions":"Collect A","kind":"collect","depends_on":[]},
+        {"title":"Collect 2","instructions":"Collect B","kind":"collect","depends_on":[]},
+        {"title":"Collect 3","instructions":"Collect C","kind":"collect","depends_on":[]},
+        {"title":"Analyze","instructions":"Analyze all","kind":"analyze","depends_on":[0,1,2]},
+        {"title":"Report","instructions":"Write report","kind":"advise","depends_on":[3]}
+    ]}"#;
+    let (mut store, goal, steps) = approved_goal_with_plan(&directory, fanout_plan);
+    store.set_opencode_path(cli.to_string_lossy().into_owned());
+    store.research_config_mut().models = std::array::from_fn(|_| "fixture/model".to_string());
+
+    let path = directory.join("workspace.sqlite3");
+    crate::sqlite_v4::SqliteV4::create_seeded(&path, &directory, INCARNATION, &store).unwrap();
+    let storage = Storage::new(path.clone());
+    let _ = storage.upgrade_paths(|_| {});
+    let lock = storage.acquire_lock().unwrap();
+    let mut live = persistence_live::select_existing(&storage)
+        .unwrap()
+        .unwrap();
+    let loaded = live.migrated_store.take();
+
+    let mut cx = HeadlessAppContext::with_platform(
+        platform::current_platform(true).text_system(),
+        Arc::new(crate::ui_assets::AppAssets),
+        platform::current_headless_renderer,
+    );
+    cx.update(init);
+    let mut entity = None;
+    let _window = cx
+        .open_window(size(px(1000.), px(680.)), |w, cx| {
+            let view = cx.new(|cx| TaskApp::new_mock(w, cx));
+            view.update(cx, |a, cx| {
+                a.attach_loaded_storage_live(storage, Ok((lock, loaded)), Some(live), w, cx);
+            });
+            entity = Some(view.clone());
+            cx.new(|cx| base::Root::new(view, w, cx))
+        })
+        .unwrap();
+    let app = entity.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        cx.advance_clock(Duration::from_millis(100));
+        let ready = cx.update(|cx| {
+            let a = app.read(cx);
+            a.live_persistence_active() && a.dispatch_recovery_done
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.update(|cx| app.update(cx, |a, cx| a.start_goal_batch(goal, cx)));
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut complete = false;
+    while Instant::now() < deadline {
+        cx.advance_clock(Duration::from_millis(100));
+        let settled = cx.update(|cx| {
+            let a = app.read(cx);
+            let done = steps.iter().all(|task| {
+                a.store
+                    .runs()
+                    .iter()
+                    .filter(|run| run.task_id == *task)
+                    .count()
+                    == 1
+                    && a.store
+                        .runs()
+                        .iter()
+                        .filter(|run| run.task_id == *task)
+                        .all(|run| run.status == "Succeeded")
+            });
+            done && !a.runtime_pump_active()
+        });
+        if settled {
+            complete = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        complete,
+        "parallel fan-out dispatch did not settle: {}",
+        cx.update(|cx| {
+            let a = app.read(cx);
+            format!(
+                "runs={:?} error={:?} storage_error={:?} admission_error={:?} inflight={} batch={:?}",
+                a.store
+                    .runs()
+                    .iter()
+                    .map(|r| (r.id, r.task_id, r.status.clone()))
+                    .collect::<Vec<_>>(),
+                a.error,
+                a.storage_error,
+                a.dispatch_admission_error,
+                a.dispatch_inflight.len(),
+                a.todo_batch.as_ref().map(|b| b.state.clone()),
+            )
+        })
+    );
+    cx.update(|cx| {
+        let a = app.read(cx);
+        assert!(a.storage_error.is_empty(), "{}", a.storage_error);
+        assert!(a.dispatch_inflight.is_empty());
+        assert!(
+            a.dispatch_admission
+                .as_ref()
+                .is_none_or(|adapter| adapter.launch_claims().is_empty()),
+            "launch claims must be retired after durable completion"
         );
     });
 }
@@ -1930,18 +2048,17 @@ fn backpressure_retains_intent(root: &Path) {
     let second = queued_run(&store, task, 3_001);
     let mut harness = AppHarness::new("backpressure", store);
     assert!(!harness.commit(first, LaunchIntent::Task(task)));
-    // A second dispatch while the first awaits durability must preserve its
-    // caller intent and files instead of dropping them.
+    // Multi-entry admission accepts concurrent dispatches into `dispatch_inflight`
+    // without blocking behind the first receipt or queueing before durability.
     assert!(!harness.commit(second.clone(), LaunchIntent::Task(task)));
     harness
         .cx
         .update_window(harness.handle, |_, _, cx| {
             harness.app.update(cx, |a, _| {
-                let pending = a
-                    .pending_dispatch
-                    .as_ref()
-                    .expect("second intent retained under backpressure");
-                assert_eq!(pending.intent, LaunchIntent::Task(task));
+                assert!(
+                    a.dispatch_inflight.len() == 2 || a.pending_dispatch.is_some(),
+                    "second dispatch must be admitted concurrently or retained under backpressure"
+                );
                 assert!(a.queued_runs.is_empty());
             })
         })

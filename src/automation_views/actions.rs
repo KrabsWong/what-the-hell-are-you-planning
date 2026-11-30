@@ -718,10 +718,7 @@ impl TaskApp {
             .runs()
             .iter()
             .any(|candidate| candidate.id == run_id)
-            || self
-                .dispatch_awaiting
-                .as_ref()
-                .is_some_and(|pending| pending.run_id == run_id);
+            || self.has_inflight_admission(run_id);
         if !accepted {
             return Err(if self.error.is_empty() {
                 "The plan could not start. Retry after resolving the pending change.".into()

@@ -393,14 +393,21 @@ impl TaskApp {
     /// true when this call owned the pending admission.
     pub(crate) fn cancel_pending_dispatch(&mut self, run_id: u64, cx: &mut Context<Self>) -> bool {
         let Some(id) = self
-            .dispatch_awaiting
-            .clone()
+            .dispatch_inflight
+            .values()
+            .find(|entry| entry.id.run_id == run_id)
+            .map(|entry| entry.id.clone())
+            .or_else(|| {
+                self.dispatch_awaiting
+                    .clone()
+                    .filter(|id| id.run_id == run_id)
+            })
             .or_else(|| {
                 self.dispatch_claim_pending
                     .as_ref()
                     .map(|(id, _)| id.clone())
+                    .filter(|id| id.run_id == run_id)
             })
-            .filter(|id| id.run_id == run_id)
         else {
             return false;
         };
@@ -408,6 +415,9 @@ impl TaskApp {
             .insert(run_id, id.operation_key.clone());
         // A cancelled run must not proceed to a claim even if one was already
         // requested; the durable status path retires any claim that exists.
+        if let Some(entry) = self.dispatch_inflight.get_mut(&id.operation_key) {
+            entry.claim_pending = None;
+        }
         if self
             .dispatch_claim_pending
             .as_ref()
@@ -415,6 +425,7 @@ impl TaskApp {
         {
             self.dispatch_claim_pending = None;
         }
+        self.sync_dispatch_compat_slots();
         if let Some(adapter) = self.dispatch_admission.as_ref()
             && let Err(error) = adapter.persist_cancel(&id)
         {
@@ -710,13 +721,55 @@ impl TaskApp {
     /// obligation can still progress without user input. Parked work (a retained
     /// or failed worker group) needs an explicit retry, so it must not keep the
     /// bounded pump awake forever.
+    pub(crate) fn has_inflight_admission(&self, run_id: u64) -> bool {
+        self.dispatch_inflight
+            .values()
+            .any(|entry| entry.id.run_id == run_id)
+            || self
+                .dispatch_awaiting
+                .as_ref()
+                .is_some_and(|id| id.run_id == run_id)
+            || self
+                .dispatch_claim_pending
+                .as_ref()
+                .is_some_and(|(id, _)| id.run_id == run_id)
+    }
+
+    pub(crate) fn sync_dispatch_compat_slots(&mut self) {
+        self.dispatch_awaiting = self
+            .dispatch_inflight
+            .values()
+            .next()
+            .map(|entry| entry.id.clone());
+        self.dispatch_awaiting_files = self
+            .dispatch_inflight
+            .values()
+            .next()
+            .map(|entry| entry.files.clone());
+        self.dispatch_claim_pending = self.dispatch_inflight.values().find_map(|entry| {
+            entry
+                .claim_pending
+                .as_ref()
+                .map(|parts| (entry.id.clone(), parts.clone()))
+        });
+        self.dispatch_ack_pending = self
+            .dispatch_inflight
+            .values()
+            .find(|entry| entry.ack_pending)
+            .map(|entry| entry.id.clone());
+        if self.dispatch_inflight.is_empty() {
+            self.dispatch_waiting = None;
+        }
+    }
+
     pub(crate) fn dispatch_pump_pending(&self) -> bool {
         if self.dispatch_parked {
             // Parked work cannot progress without an explicit retry. Polling it
             // forever would spin a bounded timer after a worker failure.
             return false;
         }
-        self.dispatch_awaiting.is_some()
+        !self.dispatch_inflight.is_empty()
+            || self.dispatch_awaiting.is_some()
             || self.dispatch_ack_pending.is_some()
             || self.dispatch_claim_pending.is_some()
             || self.dispatch_resolution_pending.is_some()
@@ -746,7 +799,8 @@ impl TaskApp {
 
     /// Real command-handling path for an admitted dispatch. It prepares the same
     /// typed command the synchronous path uses, then waits for durability before
-    /// any queue effect or launch.
+    /// any queue effect or launch. Multiple concurrent dispatches can be in
+    /// flight simultaneously keyed by `operation_key`.
     pub(crate) fn admit_prepared_dispatch(
         &mut self,
         command: Command,
@@ -754,18 +808,6 @@ impl TaskApp {
         files: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) -> Option<RunDispatch> {
-        if self.dispatch_awaiting.is_some() {
-            if let Some(run) = Self::dispatched_run(&command) {
-                self.pending_dispatch_reserved = Some((intent.clone(), run.clone(), files.clone()));
-            }
-            self.pending_dispatch = Some(PendingDispatch { intent, files });
-            self.dispatch_waiting = Some(
-                "Waiting for the previous dispatch to finish saving. This intent is retained and will start automatically after that receipt; it is not in the run queue yet."
-                    .into(),
-            );
-            cx.notify();
-            return None;
-        }
         let reserved_run = Self::dispatched_run(&command).cloned();
         let prepared = match self
             .store
@@ -789,11 +831,32 @@ impl TaskApp {
         };
         match adapter.admit(prepared) {
             Ok(id) => {
+                let (task_id, project_plan, request_id) = reserved_run
+                    .as_ref()
+                    .map(|run| {
+                        (
+                            run.task_id,
+                            run.project_plan,
+                            run.planning_owner.as_ref().map(|owner| owner.request_id),
+                        )
+                    })
+                    .unwrap_or((0, None, None));
                 if let Some(run) = reserved_run {
                     self.pending_dispatch_reserved = Some((intent.clone(), run, files.clone()));
                 }
-                self.dispatch_awaiting = Some(id);
-                self.dispatch_awaiting_files = Some(files);
+                self.dispatch_inflight.insert(
+                    id.operation_key.clone(),
+                    crate::app::InflightAdmission {
+                        id,
+                        task_id,
+                        project_plan,
+                        request_id,
+                        files,
+                        claim_pending: None,
+                        ack_pending: false,
+                    },
+                );
+                self.sync_dispatch_compat_slots();
                 self.dispatch_admission_error = None;
                 self.dispatch_waiting = None;
                 self.dispatch_parked = false;
@@ -837,10 +900,11 @@ impl TaskApp {
         for update in updates {
             match update {
                 crate::dispatch_admission::AdmissionUpdate::Durable(durable) => {
-                    let matches = self.dispatch_awaiting.as_ref().is_none_or(|id| {
-                        id.operation_key == durable.id.operation_key
-                            && id.run_id == durable.id.run_id
-                    });
+                    let matches = self.dispatch_inflight.is_empty()
+                        || self
+                            .dispatch_inflight
+                            .get(&durable.id.operation_key)
+                            .is_some_and(|entry| entry.id.run_id == durable.id.run_id);
                     if !matches {
                         self.dispatch_admission_error =
                             Some("A stale dispatch acknowledgement was ignored.".into());
@@ -889,7 +953,23 @@ impl TaskApp {
                                 }
                             }
                         }
-                        self.dispatch_awaiting = Some(durable.id.clone());
+                        self.dispatch_inflight
+                            .entry(key.clone())
+                            .and_modify(|entry| entry.id = durable.id.clone())
+                            .or_insert_with(|| crate::app::InflightAdmission {
+                                id: durable.id.clone(),
+                                task_id: durable.parts.run.task_id,
+                                project_plan: durable.parts.run.project_plan,
+                                request_id: durable
+                                    .parts
+                                    .run
+                                    .planning_owner
+                                    .as_ref()
+                                    .map(|owner| owner.request_id),
+                                files: Vec::new(),
+                                claim_pending: None,
+                                ack_pending: false,
+                            });
                         self.dispatch_admission_error = None;
                         self.error.clear();
                         // A cancellation recorded before this receipt must retire
@@ -900,6 +980,7 @@ impl TaskApp {
                                 |cancelled_key| cancelled_key == &durable.id.operation_key,
                             );
                         if cancelled {
+                            self.sync_dispatch_compat_slots();
                             let snapshot = if let Some(run) = self.store.run_mut(durable.id.run_id)
                             {
                                 run.status = "Cancelled".into();
@@ -928,19 +1009,23 @@ impl TaskApp {
                     #[cfg(feature = "qa")]
                     if std::mem::take(&mut self.qa_hold_claim) {
                         // Deterministic QA window: receipt applied, claim not yet
-                        // requested. Keeping `dispatch_claim_pending` set holds the
+                        // requested. Keeping `claim_pending` set holds the
                         // real Stop route before any launch without parking.
-                        self.dispatch_claim_pending = Some((
-                            durable.id.clone(),
-                            std::sync::Arc::new(durable.parts.clone()),
-                        ));
+                        let parts = std::sync::Arc::new(durable.parts.clone());
+                        if let Some(entry) = self.dispatch_inflight.get_mut(&key) {
+                            entry.claim_pending = Some(parts);
+                        }
+                        self.sync_dispatch_compat_slots();
                         changed = true;
                         continue;
                     }
                     // Persist the launch claim before any spawn. The claim is the
                     // durable at-most-once marker for the external process.
                     let parts = std::sync::Arc::new(durable.parts.clone());
-                    self.dispatch_claim_pending = Some((durable.id.clone(), parts.clone()));
+                    if let Some(entry) = self.dispatch_inflight.get_mut(&key) {
+                        entry.claim_pending = Some(parts);
+                    }
+                    self.sync_dispatch_compat_slots();
                     if let Some(adapter) = self.dispatch_admission.as_mut() {
                         if let Err(error) = adapter.claim_launch(&durable.id) {
                             // Keep the exact id/parts so an explicit retry
@@ -1050,9 +1135,12 @@ impl TaskApp {
                     operation_key,
                 } => {
                     let matched = self
-                        .dispatch_claim_pending
-                        .as_ref()
-                        .is_some_and(|(id, _)| operation_key.ends_with(&id.operation_key));
+                        .dispatch_inflight
+                        .values()
+                        .any(|entry| {
+                            entry.claim_pending.is_some()
+                                && operation_key.ends_with(&entry.id.operation_key)
+                        });
                     self.dispatch_admission_error = Some(format!(
                         "Launch claim was not durable; no process was started: {reason}. Retry dispatch admission to resume this exact run."
                     ));
@@ -1119,7 +1207,18 @@ impl TaskApp {
                     changed = true;
                 }
                 crate::dispatch_admission::AdmissionUpdate::Acknowledged { operation_key } => {
-                    if self
+                    if let Some(removed) = self.dispatch_inflight.remove(&operation_key) {
+                        let run_id = removed.id.run_id;
+                        self.dispatch_admission_error = None;
+                        if self
+                            .pending_dispatch_reserved
+                            .as_ref()
+                            .is_some_and(|(_, run, _)| run.id == run_id)
+                        {
+                            self.pending_dispatch_reserved = None;
+                        }
+                        self.sync_dispatch_compat_slots();
+                    } else if self
                         .dispatch_awaiting
                         .as_ref()
                         .is_some_and(|id| id.operation_key == operation_key)
@@ -1194,7 +1293,10 @@ impl TaskApp {
                         }
                     }
                     self.dispatch_admission_error = Some(reason);
-                    self.dispatch_ack_pending = None;
+                    if let Some(entry) = self.dispatch_inflight.get_mut(&operation_key) {
+                        entry.ack_pending = false;
+                    }
+                    self.sync_dispatch_compat_slots();
                     // The acknowledgement request failed. Park rather than
                     // re-sending every frame; explicit retry resumes it.
                     self.dispatch_parked = true;
@@ -1304,12 +1406,21 @@ impl TaskApp {
         }
         // Acknowledgement is retried only after an explicit failure; a pending
         // request is not re-sent every frame, and parked work waits for retry.
-        if !self.dispatch_parked
-            && self.dispatch_ack_pending.is_none()
-            && let Some(id) = self.dispatch_awaiting.clone()
-            && self.dispatch_applied.contains(&id.operation_key)
-        {
-            self.begin_acknowledgement(id);
+        if !self.dispatch_parked {
+            let ready_to_ack: Vec<crate::dispatch_admission::AdmissionId> = self
+                .dispatch_inflight
+                .values()
+                .filter(|entry| {
+                    !entry.ack_pending
+                        && entry.claim_pending.is_none()
+                        && self.dispatch_applied.contains(&entry.id.operation_key)
+                        && !self.dispatch_cancelled.contains_key(&entry.id.run_id)
+                })
+                .map(|entry| entry.id.clone())
+                .collect();
+            for id in ready_to_ack {
+                self.begin_acknowledgement(id);
+            }
         }
         // A failed/backpressured dispatch-intent retirement is retried on the
         // next bounded poll. The launch claim and resolution marker are retired
@@ -1345,11 +1456,20 @@ impl TaskApp {
         let Some(adapter) = self.dispatch_admission.as_mut() else {
             return;
         };
+        let key = id.operation_key.clone();
         match adapter.acknowledge(&id) {
-            Ok(()) => self.dispatch_ack_pending = Some(id),
+            Ok(()) => {
+                if let Some(entry) = self.dispatch_inflight.get_mut(&key) {
+                    entry.ack_pending = true;
+                }
+                self.sync_dispatch_compat_slots();
+            }
             Err(error) => {
                 self.dispatch_admission_error = Some(error);
-                self.dispatch_ack_pending = None;
+                if let Some(entry) = self.dispatch_inflight.get_mut(&key) {
+                    entry.ack_pending = false;
+                }
+                self.sync_dispatch_compat_slots();
             }
         }
     }
@@ -1624,10 +1744,21 @@ impl TaskApp {
 
     fn launch_claimed(&mut self, operation_key: &str, cx: &mut Context<Self>) {
         let pending = self
-            .dispatch_claim_pending
-            .take()
-            .filter(|(id, _)| id.operation_key == operation_key);
-        let Some((id, parts)) = pending else {
+            .dispatch_inflight
+            .get_mut(operation_key)
+            .and_then(|entry| {
+                entry.claim_pending.take().map(|parts| {
+                    let files = std::mem::take(&mut entry.files);
+                    (entry.id.clone(), parts, Some(files))
+                })
+            })
+            .or_else(|| {
+                self.dispatch_claim_pending
+                    .take()
+                    .filter(|(id, _)| id.operation_key == operation_key)
+                    .map(|(id, parts)| (id, parts, self.dispatch_awaiting_files.take()))
+            });
+        let Some((id, parts, files)) = pending else {
             return;
         };
         let run_id = parts.run.id;
@@ -1648,7 +1779,8 @@ impl TaskApp {
                 .queued_runs
                 .iter_mut()
                 .find(|(queued, _)| *queued == run_id)
-                && let Some(files) = self.dispatch_awaiting_files.take()
+                && let Some(files) = files
+                && !files.is_empty()
             {
                 entry.1 = files;
             }
@@ -1792,17 +1924,31 @@ impl TaskApp {
                 // retired after that resolution status is durable.
                 continue;
             }
+            let is_confirmed_status = |run: &crate::domain::AgentRun| {
+                matches!(
+                    run.status.as_str(),
+                    "Running" | "Succeeded" | "Failed" | "Blocked" | "Cancelled" | "Stale"
+                )
+            };
+            let live_durable = self.live_persistence_active()
+                && !self.store.has_tracked_changes()
+                && !self
+                    .dispatch_admission
+                    .as_ref()
+                    .is_some_and(|adapter| adapter.live_pending());
             let confirmed = self
                 .last_saved
                 .runs()
                 .iter()
                 .find(|run| run.id == run_id)
-                .is_some_and(|run| {
-                    matches!(
-                        run.status.as_str(),
-                        "Running" | "Succeeded" | "Failed" | "Blocked" | "Cancelled" | "Stale"
-                    )
-                });
+                .is_some_and(is_confirmed_status)
+                || (live_durable
+                    && self
+                        .store
+                        .runs()
+                        .iter()
+                        .find(|run| run.id == run_id)
+                        .is_some_and(is_confirmed_status));
             if confirmed && let Some(adapter) = self.dispatch_admission.as_mut() {
                 let _ = adapter.release_launch_claim(&operation_key);
                 changed = true;
@@ -1880,16 +2026,24 @@ impl TaskApp {
             return true;
         }
 
-        if let Some((id, _)) = self.dispatch_claim_pending.clone() {
-            // The run is durable; only its at-most-once launch claim is missing.
-            if let Some(adapter) = self.dispatch_admission.as_mut()
-                && let Err(error) = adapter.claim_launch(&id)
-            {
-                self.dispatch_admission_error = Some(format!(
-                    "The launch claim still could not be queued; no process was started: {error}"
-                ));
-                self.dispatch_parked = true;
-                return false;
+        let pending_claims: Vec<crate::dispatch_admission::AdmissionId> = self
+            .dispatch_inflight
+            .values()
+            .filter(|entry| entry.claim_pending.is_some())
+            .map(|entry| entry.id.clone())
+            .collect();
+        if !pending_claims.is_empty() {
+            // The run(s) are durable; only their at-most-once launch claims are missing.
+            for id in pending_claims {
+                if let Some(adapter) = self.dispatch_admission.as_mut()
+                    && let Err(error) = adapter.claim_launch(&id)
+                {
+                    self.dispatch_admission_error = Some(format!(
+                        "The launch claim still could not be queued; no process was started: {error}"
+                    ));
+                    self.dispatch_parked = true;
+                    return false;
+                }
             }
         } else if self.dispatch_status_durable.is_none() {
             // A cancellation status write may have failed before it became
@@ -1898,11 +2052,7 @@ impl TaskApp {
             let cancelled_entry = self
                 .dispatch_cancelled
                 .iter()
-                .find(|(run_id, _)| {
-                    self.dispatch_awaiting
-                        .as_ref()
-                        .is_some_and(|id| id.run_id == **run_id)
-                })
+                .find(|(run_id, _)| self.has_inflight_admission(**run_id))
                 .map(|(run_id, key)| (*run_id, key.clone()));
             if let Some((run_id, key)) = cancelled_entry {
                 let already_pending = self

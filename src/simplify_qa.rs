@@ -508,7 +508,7 @@ fn run_checks(layout_only: bool) {
                 assert_eq!(w.find_all("cancel-run").len(), 0);
             })
             .unwrap();
-            choose_menu(&mut cx, handle, "run-actions-menu", 0);
+            choose_menu_label(&mut cx, handle, "run-actions-menu", "Technical details");
             cx.update_window(handle, |_, w, cx| {
                 assert!(app.read(cx).technical_details_modal.is_some());
                 assert!(w.find("technical-details-modal").visible());
@@ -691,7 +691,14 @@ fn run_checks(layout_only: bool) {
             cx.update_window(handle, |_, w, cx| {
                 w.click("run-actions-menu", cx);
                 w.render_frame(cx);
-                w.within("popup-menu").click(1usize, cx);
+                let item = w
+                    .within("popup-menu")
+                    .find_by_label("View original task")
+                    .path()
+                    .last()
+                    .cloned()
+                    .unwrap();
+                w.within("popup-menu").click(item, cx);
                 assert_eq!(app.read(cx).selected(), Some(steps[0]));
                 assert_eq!(app.read(cx).detail_scroll.offset(), task_scroll);
                 app.update(cx, |a, cx| a.navigate(Scope::All, w, cx));
@@ -801,7 +808,14 @@ fn run_checks(layout_only: bool) {
                     w.find_by_label("Archive task").visible(),
                     "Archive task menu item"
                 );
-                w.within("popup-menu").click(0usize, cx);
+                let item = w
+                    .within("popup-menu")
+                    .find_by_label("Edit task")
+                    .path()
+                    .last()
+                    .cloned()
+                    .unwrap();
+                w.within("popup-menu").click(item, cx);
                 w.render_frame(cx);
                 assert!(app.read(cx).editing(), "menu opens the real Edit task form");
                 assert!(app.read(cx).draft.is_some());
@@ -1148,7 +1162,7 @@ fn run_checks(layout_only: bool) {
             .unwrap();
             let original_result = cx.update(|cx| app.read(cx).selected_run());
             assert!(original_result.is_some());
-            choose_menu(&mut cx, handle, "run-actions-menu", 1);
+            choose_menu_label(&mut cx, handle, "run-actions-menu", "View original task");
             cx.update_window(handle, |_, w, cx| {
                 println!(
                     "Result origin before Back: {:?}; history: {:?}",
@@ -1554,6 +1568,32 @@ fn choose_menu(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, trigger: &s
         .unwrap();
     cx.update_window(handle, |_, w, cx| w.within("popup-menu").click(item, cx))
         .unwrap();
+    cx.run_until_parked();
+}
+
+fn choose_menu_label(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    trigger: &str,
+    label: &str,
+) {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| w.click(trigger.to_string(), cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        let item = w
+            .within("popup-menu")
+            .find_by_label(label)
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
+    })
+    .unwrap();
     cx.run_until_parked();
 }
 

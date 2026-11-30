@@ -1007,9 +1007,19 @@ fn research(value: usize, research: &Option<ResearchTask>) -> usize {
                 goal_id: _,
                 depends_on,
                 space_name,
+                goal_execution,
             } = research;
             let value = slots::<u64>(value, depends_on.capacity());
-            text(value, space_name)
+            let value = text(value, space_name);
+            match goal_execution {
+                crate::research::GoalExecutionState::Paused {
+                    reason: crate::research::GoalPauseReason::Storage(reason),
+                }
+                | crate::research::GoalExecutionState::Attention { reason, .. } => {
+                    text(value, reason)
+                }
+                _ => value,
+            }
         }
     }
 }

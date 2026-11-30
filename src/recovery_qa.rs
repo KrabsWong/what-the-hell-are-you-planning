@@ -242,7 +242,14 @@ print(json.dumps({'type':'text','part':{'text':json.dumps(result)}}),flush=True)
         assert_eq!(app.read(cx).selected(), Some(goals[1].1[0]));
         w.click("task-actions-menu", cx);
         assert!(w.find_by_label("Technical details").visible());
-        w.within("popup-menu").click(0usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Technical details")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         assert!(app.read(cx).technical_details_modal.is_some());
         assert!(w.find("technical-details-modal").visible());

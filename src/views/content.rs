@@ -240,7 +240,22 @@ impl TaskApp {
                                         .child(gpui_kit::component::Icon::new(assets::IconName::ChevronRight).size_4().flex_shrink_0()))
                                     .on_click(cx.listener(move |a, _, w, cx| {
                                         if let Some(id) = id {
-                                            a.request_scope(Scope::Topic(id), w, cx);
+                                            let is_archive = a.scope() == Scope::Archive;
+                                            if let Some(goal_id) = a
+                                                .store
+                                                .tasks()
+                                                .iter()
+                                                .find(|t| {
+                                                    t.parent_id.is_none()
+                                                        && t.topic_id == Some(id)
+                                                        && t.archived == is_archive
+                                                })
+                                                .map(|t| t.id)
+                                            {
+                                                a.request_task_result_first(goal_id, w, cx);
+                                            } else {
+                                                a.request_scope(Scope::Topic(id), w, cx);
+                                            }
                                         }
                                     })).into_any_element()
                             }
@@ -551,7 +566,7 @@ impl TaskApp {
             })
             .into_any_element()
     }
-    fn detail(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn detail(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(t) = self.store.task(id) else {
             return col().child(selectable("Task not found")).into_any_element();
@@ -615,12 +630,66 @@ impl TaskApp {
             .runs()
             .iter()
             .any(|run| run.task_id == id && run.project_plan.is_none());
+        let header_status = self.display_task_status(id);
+        let show_header_status = header_status.execution.shows_dot();
+        let goal_topic = is_goal
+            .then(|| self.store.task_topic(id).cloned())
+            .flatten()
+            .filter(|_| !automation_owned);
+        let replan_source_link = goal_topic.as_ref().and_then(|topic| {
+            topic.replanned_from.map(|source| {
+                let text = self
+                    .store
+                    .topics()
+                    .iter()
+                    .find(|t| t.id == source)
+                    .map(|t| format!("From {} · Open original topic", t.display_name()))
+                    .unwrap_or_else(|| "Original topic unavailable".into());
+                let target_goal = self
+                    .store
+                    .tasks()
+                    .iter()
+                    .find(|t| t.parent_id.is_none() && t.topic_id == Some(source))
+                    .map(|t| t.id);
+                (source, text, target_goal)
+            })
+        });
         let metadata = row()
             .gap_2()
             .items_center()
             .min_w_0()
             .flex_1()
             .overflow_hidden()
+            .when(show_header_status, |d| {
+                let status = header_status.clone();
+                let tooltip_text = format!("{} — {}", status.label(), status.reason);
+                d.child(
+                    div()
+                        .id("task-execution-status")
+                        .role(Role::Label)
+                        .aria_label(crate::i18n::tr(status.label()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone())
+                                .build(window, cx)
+                        })
+                        .child(
+                            status
+                                .execution
+                                .icon_view(format!("task-status-icon-{id}"), cx),
+                        )
+                        .map(observed),
+                )
+            })
+            .when(
+                goal_topic
+                    .as_ref()
+                    .is_some_and(|topic| topic.replanned_from.is_some()),
+                |d| d.child(crate::topic_views::topic_copy_tag("goal-copy-tag", cx)),
+            )
             .child(
                 row().gap_2().items_center().child(
                     div()
@@ -637,41 +706,6 @@ impl TaskApp {
                         .map(observed),
                 ),
             )
-            .when(is_goal && t.parent_id.is_none(), |d| {
-                d.child(self.topic_picker(Some(id), t.project_id, cx))
-            })
-            .when(is_goal, |d| {
-                let status = self.display_task_status(id);
-                d.child(
-                    div()
-                        .id("task-execution-status")
-                        .role(Role::Label)
-                        .aria_label(crate::i18n::tr(status.label()))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .bg(rgb(colors.tag_surface))
-                        .text_sm()
-                        .text_color(rgb(status.execution.color(cx)))
-                        .tooltip({
-                            let reason = status.reason.clone();
-                            move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(reason.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                        .child(
-                            status
-                                .execution
-                                .icon_view(format!("task-status-icon-{id}"), cx),
-                        )
-                        .child(div().whitespace_nowrap().child(selectable(status.label())))
-                        .map(observed),
-                )
-            })
             .when(result_evidence_gap, |d| {
                 d.child(evidence_gap_tag(
                     "task-evidence-gap",
@@ -688,17 +722,36 @@ impl TaskApp {
             .items_center()
             .justify_between()
             .child(metadata);
+        let in_modal = self.task_detail_modal == Some(id);
+        let menu_topic = goal_topic.as_ref().map(|topic| (topic.id, topic.project_id));
+        let can_replan = menu_topic
+            .is_some_and(|(topic_id, _)| self.store.can_replan_topic(topic_id));
+        let regenerate_request = menu_topic.and_then(|(topic_id, _)| {
+            self.store
+                .research_requests()
+                .iter()
+                .find(|r| r.topic_id == Some(topic_id) && self.store.can_regenerate_request_plan(r.id))
+                .map(|r| r.id)
+        });
+        let plan_running = menu_topic.is_some_and(|(topic_id, _)| {
+            self.store
+                .research_requests()
+                .iter()
+                .filter(|r| r.topic_id == Some(topic_id))
+                .any(|r| {
+                    r.planning_run_id.is_some_and(|rid| {
+                        self.store.runs().iter().any(|run| {
+                            run.id == rid
+                                && matches!(run.status.as_str(), "Queued" | "Running" | "Cancelling")
+                        })
+                    })
+                })
+        });
         head = head.child(
             row()
                 .gap_2()
                 .items_center()
                 .flex_shrink_0()
-                .when(show_version_history, |d| d.child(
-                    button("previous-versions-open", "Version history")
-                        .h(px(28.)).px_2().text_sm()
-                        .tooltip(crate::i18n::tr("View every retained version without resuming execution"))
-                        .on_click(cx.listener(move |a, _, w, cx| a.open_previous_versions(id, w, cx))),
-                ))
                 .when(archived, |d| d.child(
                     button(format!("restore-archived-{id}"), "Restore")
                         .icon(assets::IconName::RotateCw)
@@ -723,39 +776,42 @@ impl TaskApp {
                         .h(px(28.)).px_2().text_sm()
                         .on_click(
                             cx.listener(move |this, _, _, cx| {
+                                this.task_detail_modal = None;
                                 this.record_origin();
                                 this.view_task_result(target, cx)
                             }),
                         ),
                     )
                 })
-                .when(result_target.is_some() || is_goal, |d| d.child(
+                .when(!in_modal && (result_target.is_some() || is_goal), |d| d.child(
                     div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)),
                 ))
-                .when_some(overview, |d, overview| {
-                    d.child(
-                        quiet_button("period-overview", "Overview")
-                            .h(px(28.)).px_2().text_sm()
-                            .tooltip(crate::i18n::tr(overview.tooltip.clone()))
-                            .on_click(cx.listener(move |a, _, w, cx| {
-                                a.open_task_neighbor(&overview, false, w, cx);
-                            })),
-                    )
+                .when(!in_modal, |d| {
+                    d.when_some(overview, |d, overview| {
+                        d.child(
+                            quiet_button("period-overview", "Overview")
+                                .h(px(28.)).px_2().text_sm()
+                                .tooltip(crate::i18n::tr(overview.tooltip.clone()))
+                                .on_click(cx.listener(move |a, _, w, cx| {
+                                    a.open_task_neighbor(&overview, false, w, cx);
+                                })),
+                        )
+                    })
+                    .child(tool_icon("previous-task", assets::IconName::ArrowUp, "Previous task")
+                        .h(px(28.)).w(px(28.))
+                        .disabled(!previous_enabled)
+                        .tooltip(crate::i18n::tr(previous.tooltip.clone()))
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            a.open_task_neighbor(&previous, false, w, cx);
+                        })))
+                    .child(tool_icon("next-task", assets::IconName::ArrowDown, "Next task")
+                        .h(px(28.)).w(px(28.))
+                        .disabled(!next_enabled)
+                        .tooltip(crate::i18n::tr(next.tooltip.clone()))
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            a.open_task_neighbor(&next, false, w, cx);
+                        })))
                 })
-                .child(tool_icon("previous-task", assets::IconName::ArrowUp, "Previous task")
-                    .h(px(28.)).w(px(28.))
-                    .disabled(!previous_enabled)
-                    .tooltip(crate::i18n::tr(previous.tooltip.clone()))
-                    .on_click(cx.listener(move |a, _, w, cx| {
-                        a.open_task_neighbor(&previous, false, w, cx);
-                    })))
-                .child(tool_icon("next-task", assets::IconName::ArrowDown, "Next task")
-                    .h(px(28.)).w(px(28.))
-                    .disabled(!next_enabled)
-                    .tooltip(crate::i18n::tr(next.tooltip.clone()))
-                    .on_click(cx.listener(move |a, _, w, cx| {
-                        a.open_task_neighbor(&next, false, w, cx);
-                    })))
                 .child(div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)))
                 .child(
                     tool_icon(
@@ -770,26 +826,101 @@ impl TaskApp {
                             let edit = task_menu_entity.clone();
                             let archive = task_menu_entity.clone();
                             let details = task_menu_entity.clone();
+                            let versions = task_menu_entity.clone();
                             menu = menu
+                                .label(crate::i18n::tr(if is_goal { "Goal" } else { "Task" }))
                                 .item(
                                     PopupMenuItem::new(crate::i18n::tr("Edit task"))
+                                        .icon(assets::IconName::Pencil)
                                         .disabled(editing_disabled)
                                         .on_click(move |_, w, cx| {
                                             let _ = edit.update(cx, |a, cx| {
+                                                a.task_detail_modal = None;
                                                 a.begin_draft(id, w, cx)
                                             });
                                         }),
                                 );
-                            if has_attempts {
+                            if show_version_history {
                                 menu = menu.item(
-                                    PopupMenuItem::new(crate::i18n::tr("Technical details"))
+                                    PopupMenuItem::new(crate::i18n::tr("Version history"))
+                                        .icon(assets::IconName::Clock)
                                         .on_click(move |_, w, cx| {
-                                            let _ = details.update(cx, |a, cx| {
-                                                a.open_technical_details(id, w, cx);
-                                                cx.notify();
+                                            let _ = versions.update(cx, |a, cx| {
+                                                a.open_previous_versions(id, w, cx);
                                             });
                                         }),
                                 );
+                            }
+                            if let Some((topic_id, topic_project)) = menu_topic {
+                                let rename = task_menu_entity.clone();
+                                let moving = task_menu_entity.clone();
+                                let replan = task_menu_entity.clone();
+                                menu = menu.separator().label(crate::i18n::tr("Research"));
+                                if can_replan {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(crate::i18n::tr("Replan"))
+                                            .icon(assets::IconName::RefreshCw)
+                                            .on_click(move |_, w, cx| {
+                                                let _ = replan.update(cx, |a, cx| {
+                                                    a.open_topic_replan(topic_id, w, cx);
+                                                });
+                                            }),
+                                    );
+                                } else if let Some(req_id) = regenerate_request {
+                                    let regen = task_menu_entity.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(crate::i18n::tr("Regenerate"))
+                                            .icon(assets::IconName::RefreshCw)
+                                            .disabled(plan_running)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = regen.update(cx, |a, cx| {
+                                                    a.task_detail_modal = None;
+                                                    a.retry_research_request(req_id, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu = menu
+                                    .item(
+                                        PopupMenuItem::new(crate::i18n::tr("Rename topic"))
+                                            .icon(assets::IconName::Pencil)
+                                            .on_click(move |_, w, cx| {
+                                                let _ = rename.update(cx, |a, cx| {
+                                                    a.open_topic_editor(
+                                                        topic_project,
+                                                        Some(topic_id),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(crate::i18n::tr("Move to project…"))
+                                            .icon(assets::IconName::Folder)
+                                            .disabled(editing_disabled)
+                                            .on_click(move |_, w, cx| {
+                                                let _ = moving.update(cx, |a, cx| {
+                                                    a.request_topic_move(topic_id, w, cx);
+                                                });
+                                            }),
+                                    );
+                            }
+                            if has_attempts {
+                                menu = menu
+                                    .separator()
+                                    .label(crate::i18n::tr("Diagnostics"))
+                                    .item(
+                                        PopupMenuItem::new(crate::i18n::tr("Technical details"))
+                                            .icon(assets::IconName::Code)
+                                            .on_click(move |_, w, cx| {
+                                                let _ = details.update(cx, |a, cx| {
+                                                    a.task_detail_modal = None;
+                                                    a.open_technical_details(id, w, cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
                             }
                             if !automation_owned {
                                 menu = menu.separator().item(
@@ -799,6 +930,7 @@ impl TaskApp {
                                         (false, true) => "Archive goal",
                                         (false, false) => "Archive task",
                                     }))
+                                    .icon(assets::IconName::Archive)
                                     .on_click(move |_, w, cx| {
                                         let _ = archive.update(cx, |a, cx| {
                                             if a.store.task_is_archived(id) {
@@ -831,6 +963,21 @@ impl TaskApp {
             .gap_3()
             .px_6()
             .py_4()
+            .when_some(replan_source_link, |d, (source, text, target_goal)| {
+                d.child(
+                    row().child(
+                        link_button("goal-replan-source", text)
+                            .disabled(target_goal.is_none() && !self.store.topics().iter().any(|t| t.id == source))
+                            .on_click(cx.listener(move |a, _, w, cx| {
+                                if let Some(goal_id) = target_goal {
+                                    a.request_task_result_first(goal_id, w, cx);
+                                } else {
+                                    a.navigate(Scope::Topic(source), w, cx);
+                                }
+                            })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .text_xl()
@@ -989,7 +1136,7 @@ impl TaskApp {
             );
         }
         body = body.when(show_children, |d| d.child(subtask_list));
-        let mut properties = col().w_full().min_w_0().gap_2();
+        let mut properties = col().id("detail-properties").w_full().min_w_0().gap_2();
         let archived = self.store.task_is_archived(id);
         let has_result = t
             .research

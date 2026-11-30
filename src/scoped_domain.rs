@@ -2075,6 +2075,7 @@ mod tests {
                     goal_id: goal,
                     depends_on: Vec::new(),
                     space_name: String::new(),
+                    goal_execution: crate::research::GoalExecutionState::Idle,
                 }),
             });
             steps.push(id);

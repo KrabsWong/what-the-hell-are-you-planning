@@ -1,7 +1,7 @@
 //! A user-started, in-memory queue. Saved runs remain the source of research progress.
 use crate::{
     domain::{Stage, Store},
-    research::ResearchKind,
+    research::{GoalExecutionState, GoalPauseReason, ResearchKind},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +36,129 @@ impl Store {
             .unwrap_or_else(|| {
                 ExecutionTopic::Task(self.owning_research_goal(task).unwrap_or(task))
             })
+    }
+
+    pub fn goal_execution_state(&self, goal: u64) -> GoalExecutionState {
+        self.task(goal)
+            .and_then(|task| task.research.as_ref())
+            .filter(|r| r.kind == ResearchKind::Goal)
+            .map(|r| r.goal_execution.clone())
+            .unwrap_or(GoalExecutionState::Idle)
+    }
+
+    pub fn set_goal_execution_state(&mut self, goal: u64, state: GoalExecutionState) {
+        if let Some(task) = self.task_mut(goal)
+            && let Some(research) = task.research.as_mut()
+            && research.kind == ResearchKind::Goal
+            && research.goal_execution != state
+        {
+            research.goal_execution = state;
+        }
+    }
+
+    pub fn next_goal_queue_seq(&self) -> u64 {
+        self.tasks()
+            .iter()
+            .filter_map(|task| {
+                task.research
+                    .as_ref()
+                    .filter(|r| r.kind == ResearchKind::Goal)
+                    .and_then(|r| r.goal_execution.queue_seq())
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Return the single FIFO head goal (`smallest queue_seq`) for each Topic
+    /// that has at least one `Active`, approved, non-archived ordinary goal.
+    /// Different Topics run concurrently; goals inside the same Topic serialize.
+    pub fn active_goal_topic_heads(&self) -> Vec<u64> {
+        let mut active: Vec<(u64, u64, ExecutionTopic)> = self
+            .tasks()
+            .iter()
+            .filter(|task| {
+                !self.task_is_archived(task.id)
+                    && task.automation_id.is_none()
+                    && task.stage == Stage::InProgress
+                    && task
+                        .research
+                        .as_ref()
+                        .is_some_and(|r| r.kind == ResearchKind::Goal && r.goal_execution.is_active())
+                    && self.goal_execution_approved(task.id)
+            })
+            .filter_map(|task| {
+                let seq = task.research.as_ref()?.goal_execution.queue_seq()?;
+                Some((seq, task.id, self.execution_topic(task.id)))
+            })
+            .collect();
+        active.sort_by_key(|(seq, id, _)| (*seq, *id));
+        let mut seen_topics: Vec<ExecutionTopic> = Vec::new();
+        let mut heads = Vec::new();
+        for (_, id, topic) in active {
+            if !seen_topics.contains(&topic) {
+                seen_topics.push(topic);
+                heads.push(id);
+            }
+        }
+        heads
+    }
+
+    pub fn goal_is_active_topic_head(&self, goal: u64) -> bool {
+        self.active_goal_topic_heads().contains(&goal)
+    }
+
+    /// Return the first child step whose latest non-plan attempt failed
+    /// terminally (no queued auto-retry). Used by Option A failure isolation.
+    pub fn goal_has_terminal_failure(&self, goal: u64) -> Option<(u64, String)> {
+        for step in self.research_children(goal) {
+            if self.task(step).is_some_and(|t| t.stage == Stage::Done)
+                && self.research_result_available_or_pending(step)
+            {
+                continue;
+            }
+            if let Some(latest) = self
+                .runs()
+                .iter()
+                .rev()
+                .find(|r| r.task_id == step && r.project_plan.is_none())
+                && matches!(
+                    latest.status.as_str(),
+                    "Failed" | "Blocked" | "Cancelled"
+                )
+            {
+                return Some((step, crate::goal_steps::run_failure_detail(latest)));
+            }
+        }
+        None
+    }
+
+    /// On startup, settle any previously `Active` ordinary research goals into
+    /// `Paused { reason: Restarted }` so they wait for explicit user resumption.
+    pub fn settle_active_goals_on_startup(&mut self) -> usize {
+        let active_goals: Vec<u64> = self
+            .tasks()
+            .iter()
+            .filter(|task| {
+                !task.archived
+                    && task.automation_id.is_none()
+                    && task
+                        .research
+                        .as_ref()
+                        .is_some_and(|r| r.kind == ResearchKind::Goal && r.goal_execution.is_active())
+            })
+            .map(|task| task.id)
+            .collect();
+        let count = active_goals.len();
+        for goal in active_goals {
+            self.set_goal_execution_state(
+                goal,
+                GoalExecutionState::Paused {
+                    reason: GoalPauseReason::Restarted,
+                },
+            );
+        }
+        count
     }
 }
 
@@ -327,5 +450,60 @@ mod tests {
         assert_eq!(s.ready_research_tasks(goal).unwrap(), vec![ids[2]]);
         s.task_mut(goal).unwrap().stage = Stage::Backlog;
         assert!(s.ready_research_tasks(goal).is_err());
+    }
+
+    #[test]
+    fn persisted_goal_execution_supports_cross_topic_concurrency_and_intra_topic_fifo() {
+        let mut s = Store::empty();
+        s.project_at_mut(0).unwrap().directory = "/tmp".into();
+        s.set_default_model("fixture/model".into());
+        let topic_a = s.create_topic(1, "Topic A").unwrap();
+        let topic_b = s.create_topic(1, "Topic B").unwrap();
+        let a1 = s
+            .create_research_goal_in_topic("A1".into(), "Scope".into(), 1, Some(topic_a))
+            .unwrap();
+        let a2 = s
+            .create_research_goal_in_topic("A2".into(), "Scope".into(), 1, Some(topic_a))
+            .unwrap();
+        let b1 = s
+            .create_research_goal_in_topic("B1".into(), "Scope".into(), 1, Some(topic_b))
+            .unwrap();
+        for g in [a1, a2, b1] {
+            s.approve_goal_plan(g);
+            s.set_stage(g, Stage::InProgress).unwrap();
+            let seq = s.next_goal_queue_seq();
+            s.set_goal_execution_state(g, GoalExecutionState::Active { queue_seq: seq });
+        }
+        // Topic A head (a1) and Topic B head (b1) are both eligible concurrently;
+        // a2 waits behind a1 in Topic A FIFO order.
+        assert_eq!(s.active_goal_topic_heads(), vec![a1, b1]);
+        assert!(s.goal_is_active_topic_head(a1));
+        assert!(s.goal_is_active_topic_head(b1));
+        assert!(!s.goal_is_active_topic_head(a2));
+
+        // Pausing a1 releases Topic A's head to a2 without affecting b1.
+        s.set_goal_execution_state(
+            a1,
+            GoalExecutionState::Paused {
+                reason: GoalPauseReason::User,
+            },
+        );
+        assert_eq!(s.active_goal_topic_heads(), vec![a2, b1]);
+
+        // Startup settlement moves remaining Active goals to Paused(Restarted).
+        assert_eq!(s.settle_active_goals_on_startup(), 2);
+        assert_eq!(
+            s.goal_execution_state(a2),
+            GoalExecutionState::Paused {
+                reason: GoalPauseReason::Restarted
+            }
+        );
+        assert_eq!(
+            s.goal_execution_state(b1),
+            GoalExecutionState::Paused {
+                reason: GoalPauseReason::Restarted
+            }
+        );
+        assert!(s.active_goal_topic_heads().is_empty());
     }
 }

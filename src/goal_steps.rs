@@ -208,6 +208,39 @@ impl TaskApp {
                 "Steps are running or queued. Review the progress below or retry a blocked step individually.",
             );
         }
+        match self.store.goal_execution_state(goal) {
+            crate::research::GoalExecutionState::Active { .. } => {
+                if !self.store.goal_is_active_topic_head(goal) {
+                    return (
+                        "Queued",
+                        true,
+                        "Queued behind an earlier active goal in this topic.",
+                    );
+                }
+            }
+            crate::research::GoalExecutionState::Paused { reason } => {
+                let hint = match reason {
+                    crate::research::GoalPauseReason::Restarted => {
+                        "Paused after app restart. Resume to continue unfinished steps."
+                    }
+                    crate::research::GoalPauseReason::User => {
+                        "Paused by user. Resume to continue unfinished steps."
+                    }
+                    crate::research::GoalPauseReason::Storage(_) => {
+                        "Paused after a local storage error. Resume once storage is healthy."
+                    }
+                };
+                return ("Resume goal", false, hint);
+            }
+            crate::research::GoalExecutionState::Attention { .. } => {
+                return (
+                    "Resume goal",
+                    false,
+                    "A step needs attention. Review the failed step or resume to continue.",
+                );
+            }
+            crate::research::GoalExecutionState::Idle => {}
+        }
         if self.store.goal_tasks_complete(goal) || self.store.goal_tasks_present(goal) {
             return (
                 "Completed",

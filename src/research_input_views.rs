@@ -240,9 +240,11 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
     });
     let mut list = col()
         .id("previous-version-list")
-        .gap_1()
-        .h(px(210.))
+        .w(px(268.))
         .flex_shrink_0()
+        .h_full()
+        .gap_1()
+        .pr_1()
         .overflow_y_scroll();
     for entry in &entries {
         let run = entry.version.run_id;
@@ -300,12 +302,10 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
                                 .child(entry.task_title.clone()),
                         )
                         .child(label(
-                            format!(
-                                "{} · Run #{run} · {recorded} · {status}",
-                                step_kind_label(entry.kind)
-                            ),
+                            format!("{} · Run #{run}", step_kind_label(entry.kind)),
                             cx,
-                        )),
+                        ))
+                        .child(label(format!("{recorded} · {status}"), cx)),
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.select_previous_version(run, cx);
@@ -317,72 +317,92 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
         .task(task)
         .map(|task| task.title.clone())
         .unwrap_or_else(|| "Research".into());
-    let mut body = col()
+    let dialog_title = crate::i18n::tr(format!("Version history · {title}"));
+    let tooltip_title = dialog_title.clone();
+    let mut header_meta = col()
         .id("previous-version-body-content")
         .w_full()
         .flex_shrink_0()
-        .gap_2();
+        .gap_1p5();
     if let Some(history) = &history {
         let facts = history.facts();
-        if !facts.is_empty() {
-            body = body.child(
-                label(facts.join(" · "), cx)
-                    .id("previous-version-facts")
-                    .aria_label(crate::i18n::tr(facts.join(" · ")))
-                    .map(observed),
-            );
+        if !facts.is_empty() || history.presentation.notice.is_some() {
+            let mut fact_row = row().w_full().items_center().justify_between().gap_2().flex_wrap();
+            if !facts.is_empty() {
+                fact_row = fact_row.child(
+                    label(facts.join(" · "), cx)
+                        .id("previous-version-facts")
+                        .aria_label(crate::i18n::tr(facts.join(" · ")))
+                        .map(observed),
+                );
+            }
+            if history.presentation.notice.is_some() {
+                fact_row = fact_row.child(evidence_gap_tag(
+                    "previous-version-evidence-gap",
+                    crate::i18n::tr_result_gap_summary(),
+                    cx,
+                ));
+            }
+            header_meta = header_meta.child(fact_row);
         }
-        if history.presentation.notice.is_some() {
-            body = body.child(evidence_gap_tag(
-                "previous-version-evidence-gap",
-                crate::i18n::tr_result_gap_summary(),
-                cx,
-            ));
-        }
-        body = body
-            .child(div().child(selectable(history.context.clone())))
+        header_meta = header_meta
             .child(
                 div()
-                    .id(format!(
-                        "previous-version-report-{}",
-                        selected.unwrap_or_default()
-                    ))
-                    .w_full()
-                    .flex_shrink_0()
-                    .child(if let Some(state) = app.previous_version_text.as_ref() {
-                        gpui_kit::base::text::TextView::new(state)
-                            .markdown_extensions(crate::rich_markdown::extensions())
-                            .scrollable(true)
-                            .h(px(140.))
-                            .w_full()
-                            .on_link_click(|url, _, _, cx| {
-                                if url.starts_with("https://") || url.starts_with("http://") {
-                                    cx.open_url(url);
-                                }
-                            })
-                            .into_any_element()
-                    } else {
-                        div()
-                            .h(px(140.))
-                            .child(muted("No retained report is selected.", cx))
-                            .into_any_element()
-                    })
-                    .map(observed),
-            );
-        if !history.presentation.sources.is_empty() {
-            body = body.child(label(
-                format!(
-                    "{} source(s) recorded · included in Copy and Export",
-                    history.presentation.sources.len()
-                ),
-                cx,
-            ));
-        }
+                    .text_sm()
+                    .text_color(rgb(colors.muted))
+                    .child(selectable(history.context.clone())),
+            )
+            .child(div().w_full().h(px(1.)).bg(rgb(colors.line)));
     } else {
-        body = body.child(muted("No retained result is selected.", cx));
+        header_meta = header_meta.child(muted("No retained result is selected.", cx));
     }
     let run = selected.unwrap_or_default();
-    let mut actions = row().justify_end().gap_2();
+    let reader = div()
+        .id(format!("previous-version-report-{run}"))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(if history.is_some() {
+            if let Some(state) = app.previous_version_text.as_ref() {
+                gpui_kit::base::text::TextView::new(state)
+                    .markdown_extensions(crate::rich_markdown::extensions())
+                    .scrollable(true)
+                    .size_full()
+                    .on_link_click(|url, _, _, cx| {
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            cx.open_url(url);
+                        }
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(muted("No retained report is selected.", cx))
+                    .into_any_element()
+            }
+        } else {
+            div().size_full().into_any_element()
+        })
+        .map(observed);
+    let source_note: AnyElement = if let Some(history) = history
+        .as_ref()
+        .filter(|h| !h.presentation.sources.is_empty())
+    {
+        label(
+            format!(
+                "{} source(s) recorded · included in Copy and Export",
+                history.presentation.sources.len()
+            ),
+            cx,
+        )
+        .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+    let mut actions = row().items_center().gap_2();
     if selected.is_some() {
         actions = actions
             .child(
@@ -416,6 +436,32 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
                 .into_any_element()
             });
     }
+    let footer = row()
+        .w_full()
+        .flex_shrink_0()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(colors.line))
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(source_note)
+        .child(actions);
+    let right_pane = col()
+        .id("previous-version-body-scroll")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .p_4()
+        .gap_3()
+        .rounded(px(crate::appearance::GROUP_RADIUS))
+        .bg(rgb(colors.canvas))
+        .border_1()
+        .border_color(rgb(colors.line))
+        .child(header_meta.map(observed))
+        .child(reader)
+        .when(selected.is_some(), |c| c.child(footer))
+        .map(observed);
     div()
         .absolute()
         .inset_0()
@@ -427,20 +473,34 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
         .child(
             col()
                 .id("previous-versions")
-                .w(px(760.))
-                .max_h(relative(0.96))
-                .p_6()
-                .pb_5()
+                .w(px(960.))
+                .max_w(relative(0.92))
+                .h(px(640.))
+                .max_h(relative(0.88))
+                .p_5()
                 .gap_3()
                 .map(|d| crate::appearance::floating_surface(d, cx))
                 .child(
                     row()
+                        .items_center()
                         .justify_between()
+                        .gap_3()
+                        .flex_shrink_0()
                         .child(
                             div()
+                                .id("previous-versions-title")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Version history · {title}")),
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        crate::views::wrapped_tooltip(&tooltip_title),
+                                    )
+                                    .build(w, cx)
+                                })
+                                .child(dialog_title),
                         )
                         .child(
                             quiet_button("previous-version-close", "Close")
@@ -450,28 +510,24 @@ pub(crate) fn previous_versions_dialog(app: &TaskApp, cx: &mut Context<TaskApp>)
                                 })),
                         ),
                 )
-                .child(muted(
+                .child(div().flex_shrink_0().child(muted(
                     if app.store.task_is_archived(task) {
                         "Archived history · retained reports are read-only. Restore the goal to resume work; no approval or run action is offered here."
                     } else {
                         "Retained reports remain readable. Execution needs the current plan to be approved; viewing does not resume work."
                     },
                     cx,
-                ))
-                .child(list.map(observed))
+                )))
                 .child(
-                    col()
-                        .id("previous-version-body-scroll")
+                    row()
+                        .flex_1()
+                        .min_h_0()
                         .w_full()
-                        .flex_shrink_0()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(crate::appearance::GROUP_RADIUS))
-                        .bg(rgb(colors.canvas))
-                        .child(body.map(observed))
-                        .map(observed),
+                        .gap_4()
+                        .items_stretch()
+                        .child(list.map(observed))
+                        .child(right_pane),
                 )
-                .child(actions)
                 .map(observed),
         )
         .track_focus(&app.modal_focus)

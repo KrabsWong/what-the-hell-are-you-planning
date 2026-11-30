@@ -49,6 +49,7 @@ impl TaskApp {
         if self.live_has_pending_receipts()
             || self.pending_dispatch.is_some()
             || self.pending_dispatch_reserved.is_some()
+            || !self.dispatch_inflight.is_empty()
             || self.dispatch_awaiting.is_some()
             || self.pending_material_job.is_some()
             || self.pending_material_edit.is_some()

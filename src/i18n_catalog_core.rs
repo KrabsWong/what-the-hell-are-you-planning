@@ -405,6 +405,7 @@ pub(crate) static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "描述你想了解的内容及所需输出。我们将在 Backlog 中起草完整计划供你审核。",
     ),
     ("Destination project", "目标项目"),
+    ("Diagnostics", "诊断"),
     ("Diagram", "图表"),
     ("Diagram preview unavailable: {e}", "图表预览不可用：{e}"),
     ("Discard draft", "放弃草稿"),

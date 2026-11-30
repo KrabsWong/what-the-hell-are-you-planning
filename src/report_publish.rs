@@ -1294,7 +1294,16 @@ impl TaskApp {
             action.label()
         };
         let tooltip = blocker.unwrap_or_else(|| action.help().into());
-        button("publish-topic-report", text)
+        let control = if !busy
+            && ready
+            && matches!(action, PublicationAction::Publish(_) | PublicationAction::Retry(_))
+        {
+            primary_button("publish-topic-report", text)
+        } else {
+            button("publish-topic-report", text)
+        };
+        control
+            .h(px(32.))
             .when(busy, |b| b.icon(assets::IconName::Loader))
             .loading_icon(assets::IconName::Loader)
             .loading(busy)

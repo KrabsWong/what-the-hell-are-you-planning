@@ -858,6 +858,7 @@ impl Store {
                 "What the hell are you planning - research {id} {}",
                 chrono::Utc::now().timestamp_millis()
             ),
+            goal_execution: crate::research::GoalExecutionState::Idle,
         });
         Ok(id)
     }
@@ -900,6 +901,7 @@ impl Store {
             goal_id: goal,
             depends_on: vec![],
             space_name,
+            goal_execution: crate::research::GoalExecutionState::Idle,
         });
         self.task_mut(goal).unwrap().activity.push(format!(
             "Generated 1 automation step · {}",

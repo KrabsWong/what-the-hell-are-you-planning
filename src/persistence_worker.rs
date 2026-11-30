@@ -39,8 +39,8 @@ impl Default for WorkerOptions {
         Self {
             max_retained_groups: 32,
             max_retained_bytes: 8 * 1024 * 1024,
-            channel_capacity: 4,
-            event_capacity: 16,
+            channel_capacity: 16,
+            event_capacity: 32,
         }
     }
 }

@@ -66,131 +66,101 @@ impl ExecutionStatus {
             _ => IconName::Circle,
         }
     }
-    /// Status icon shared by every list and step row.
-    ///
-    /// `id` scopes the animation so each row can animate on its own. Live work
-    /// pulses and a retry turns, which reads as "still working" at a glance;
-    /// every other state stays a static glyph.
-    /// Compact variant for dense sidebar tree rows. The shared frame reserves
-    /// 24 px for the running ripple; the tree cannot afford that, so it keeps
-    /// the 16 px glyph, drops the ripple and lets indentation carry the state
-    /// change. Retry still rotates so live work stays visible.
-    pub(crate) fn compact_icon_view(
-        self,
-        id: impl Into<gpui_kit::ElementId>,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        use gpui_kit::*;
-        let color = self.color(cx);
-        let frame = div()
-            .w(px(16.))
-            .h(px(16.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(color));
-        let icon = self.icon();
-        match self {
-            Self::Retrying => frame
-                .with_animation(
-                    id,
-                    Animation::new(std::time::Duration::from_millis(1400)).repeat_synced(),
-                    move |element, phase| {
-                        element.child(
-                            component::Icon::new(icon)
-                                .size(px(16.))
-                                .rotate(radians(phase * std::f32::consts::TAU)),
-                        )
-                    },
-                )
-                .into_any_element(),
-            Self::Running => frame
-                .with_animation(
-                    id,
-                    Animation::new(std::time::Duration::from_millis(1500)).repeat_synced(),
-                    move |element, phase| {
-                        element.child(
-                            component::Icon::new(icon)
-                                .size(px(16.))
-                                .opacity(0.55 + 0.45 * (std::f32::consts::PI * phase).sin().abs()),
-                        )
-                    },
-                )
-                .into_any_element(),
-            _ => frame
-                .child(component::Icon::new(icon).size(px(16.)))
-                .into_any_element(),
-        }
+    /// Only active/in-flight and failed states render a visual status dot;
+    /// completed and idle tasks stay visually quiet.
+    pub(crate) fn shows_dot(self) -> bool {
+        matches!(
+            self,
+            Self::Running
+                | Self::Retrying
+                | Self::Stopping
+                | Self::Queued
+                | Self::Paused
+                | Self::Blocked
+        )
     }
-    pub(crate) fn icon_view(
+
+    /// Shared colored dot indicator with ripple animation for active states.
+    ///
+    /// Used everywhere execution status is displayed (sidebar tree, task detail
+    /// headers, step lists, recovery, automation runs, and attempt history) so
+    /// status semantics stay visually uniform across the entire application.
+    fn status_dot(
         self,
         id: impl Into<gpui_kit::ElementId>,
+        frame_size: f32,
+        dot_size: f32,
         cx: &gpui_kit::App,
     ) -> gpui_kit::AnyElement {
         use gpui_kit::*;
+        if !self.shows_dot() {
+            return div().into_any_element();
+        }
         let color = self.color(cx);
-        // Reserve the ripple's full reach inside the frame. Parent cards and
-        // buttons clip their content box, so a ripple that overflows a 16 px box
-        // gets sliced at the edge; 24 px keeps the animation whole everywhere.
+        let ripple_ms: Option<u64> = match self {
+            Self::Running => Some(1500),
+            Self::Retrying => Some(1100),
+            Self::Stopping => Some(1800),
+            _ => None,
+        };
+        let core = div().size(px(dot_size)).rounded_full().bg(rgb(color));
         let frame = div()
-            .w(px(24.))
-            .h(px(24.))
+            .w(px(frame_size))
+            .h(px(frame_size))
             .flex_shrink_0()
+            .relative()
             .flex()
             .items_center()
-            .justify_center()
-            .text_color(rgb(color));
-        let icon = self.icon();
-        match self {
-            Self::Running => frame
-                .relative()
+            .justify_center();
+        if let Some(duration_ms) = ripple_ms {
+            let max_ring = (frame_size - 2.0).max(dot_size + 4.0);
+            frame
                 .with_animation(
                     id,
-                    Animation::new(std::time::Duration::from_millis(1500)).repeat_synced(),
+                    Animation::new(std::time::Duration::from_millis(duration_ms)).repeat_synced(),
                     move |element, phase| {
-                        // A ripple leaves the glyph, expands outward and fades,
-                        // so live work stays visible without the glyph itself
-                        // moving. It starts and ends transparent, which also
-                        // keeps the reduced-motion frame static and clean.
-                        let size = 16. + 7. * phase;
-                        let inset = (24. - size) / 2.;
-                        let fade = (std::f32::consts::PI * phase).sin();
-                        let line = ((fade * 0.8) * 255.) as u32;
-                        let wash = ((fade * 0.16) * 255.) as u32;
+                        let ring_size = dot_size + (max_ring - dot_size) * phase;
+                        let inset = (frame_size - ring_size) / 2.;
+                        let fade = (1.0 - phase).powf(1.2);
+                        let line = ((fade * 0.78) * 255.) as u32;
+                        let wash = ((fade * 0.20) * 255.) as u32;
                         element
                             .child(
                                 div()
                                     .absolute()
                                     .left(px(inset))
                                     .top(px(inset))
-                                    .size(px(size))
+                                    .size(px(ring_size))
                                     .rounded_full()
                                     .bg(rgba((color << 8) | wash))
                                     .border_1()
                                     .border_color(rgba((color << 8) | line)),
                             )
-                            .child(component::Icon::new(icon).size(px(16.)))
+                            .child(div().size(px(dot_size)).rounded_full().bg(rgb(color)))
                     },
                 )
-                .into_any_element(),
-            Self::Retrying => frame
-                .with_animation(
-                    id,
-                    Animation::new(std::time::Duration::from_millis(1400)).repeat_synced(),
-                    move |element, phase| {
-                        element.child(
-                            component::Icon::new(icon)
-                                .size(px(16.))
-                                .rotate(radians(phase * std::f32::consts::TAU)),
-                        )
-                    },
-                )
-                .into_any_element(),
-            _ => frame
-                .child(component::Icon::new(icon).size(px(16.)))
-                .into_any_element(),
+                .into_any_element()
+        } else {
+            frame.child(core).into_any_element()
         }
+    }
+
+    /// Compact dot variant for dense sidebar tree rows (16 px frame, 7 px dot).
+    pub(crate) fn compact_icon_view(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        self.status_dot(id, 16., 7., cx)
+    }
+
+    /// Standard dot indicator shared by headers, step lists, and run rows (20 px frame, 8 px dot).
+    pub(crate) fn icon_view(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        self.status_dot(id, 20., 8., cx)
     }
     pub(crate) fn hint(self) -> &'static str {
         match self {
@@ -224,9 +194,10 @@ impl ExecutionStatus {
             Self::Stopping => p.muted,
             Self::Blocked => p.danger,
             Self::Done => p.success,
-            Self::Queued => p.secondary,
+            Self::Queued => p.accent,
+            Self::Paused | Self::Approval => p.review,
+            Self::Waiting | Self::Ready => p.muted,
             Self::Stage(stage) => crate::views::stage_color(stage, cx),
-            _ => p.secondary,
         }
     }
 }
@@ -297,6 +268,18 @@ impl Store {
             if !self.goal_execution_approved(id) {
                 return Approval;
             }
+            let goal_state = self.goal_execution_state(id);
+            if goal_state.is_paused()
+                || pending.is_some_and(|b| matches!(b.state, BatchState::Paused(_)))
+            {
+                return Paused;
+            }
+            if goal_state.is_attention() {
+                return Blocked;
+            }
+            if goal_state.is_active() && !self.goal_is_active_topic_head(id) {
+                return Queued;
+            }
             let queued = pending.is_some_and(|batch| {
                 batch.contains_pending(id)
                     && batch.pending_topics(self).first() != Some(&self.execution_topic(id))
@@ -316,7 +299,11 @@ impl Store {
                 .ready_research_tasks(id)
                 .is_ok_and(|ids| !ids.is_empty())
             {
-                if pending.is_some() { Queued } else { Ready }
+                if pending.is_some() || goal_state.is_active() {
+                    Queued
+                } else {
+                    Ready
+                }
             } else {
                 Waiting
             };
@@ -325,7 +312,10 @@ impl Store {
             if self.step_state(id) == StepState::Blocked {
                 return Blocked;
             }
-            if pending.is_some_and(|batch| matches!(batch.state, BatchState::Paused(_))) {
+            let goal_state = self.goal_execution_state(goal);
+            if goal_state.is_paused()
+                || pending.is_some_and(|batch| matches!(batch.state, BatchState::Paused(_)))
+            {
                 return Paused;
             }
             if self.research_pending_approval(id) {
@@ -345,7 +335,9 @@ impl Store {
             {
                 return Waiting;
             }
-            return if pending.is_some_and(|batch| batch.contains_pending(goal)) {
+            return if goal_state.is_active()
+                || pending.is_some_and(|batch| batch.contains_pending(goal))
+            {
                 Queued
             } else {
                 Ready

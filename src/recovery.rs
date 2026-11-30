@@ -123,18 +123,71 @@ fn parse_transcript(value: &Value, prompt: &str) -> Result<SessionCheck, String>
     Ok(SessionCheck::Complete(output))
 }
 fn inspect(executable: &Path, run: &AgentRun) -> SessionCheck {
+    inspect_in(executable, run, None, None)
+}
+
+pub(crate) fn inspect_in(
+    executable: &Path,
+    run: &AgentRun,
+    lease_dir: Option<&Path>,
+    event_dir: Option<&Path>,
+) -> SessionCheck {
     if run.agent == "Codex" {
-        return inspect_codex(run);
+        return inspect_codex_in(run, lease_dir);
     }
     let Some(session) = &run.session_id else {
         return SessionCheck::Stopped;
     };
-    // Queued work has no admitted prompt to reconcile.
-    if run.started_at.is_empty() {
+    let has_runtime_meta = event_dir
+        .and_then(|dir| opencode::read_run_meta(dir, run.id))
+        .is_some();
+    // Queued work has no admitted prompt to reconcile unless a detached process
+    // already wrote runtime metadata before the crash.
+    if run.started_at.is_empty() && !has_runtime_meta {
         return SessionCheck::Stopped;
     }
     let directory = Path::new(&run.directory);
     let result = (|| -> Result<SessionCheck, String> {
+        let canonical = directory.canonicalize().map_err(|e| e.to_string())?;
+        let request = opencode::Request {
+            agent: None,
+            browser_executable: None,
+            gateway_url: None,
+            executable: executable.into(),
+            directory: canonical,
+            model: String::new(),
+            prompt: String::new(),
+            title: String::new(),
+            files: vec![],
+            session_id: Some(session.clone()),
+        };
+        // Check both the workspace lease and the legacy /tmp lease first.
+        // The child inherits the lease even when its original UI process crashes.
+        #[cfg(unix)]
+        let mut _leases = Vec::new();
+        #[cfg(unix)]
+        for dir in [lease_dir, None] {
+            if dir.is_none() && lease_dir.is_none() {
+                // Avoid double-checking None when lease_dir is None.
+                if !_leases.is_empty() {
+                    continue;
+                }
+            }
+            match opencode::lock_session_in(&request, dir) {
+                Ok(lease) => _leases.push(lease),
+                Err(error) if error.starts_with("This OpenCode session is still running") => {
+                    return Ok(SessionCheck::Running);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // Fast path: if the detached child finished writing a complete direct
+        // file-backed event log, import it directly without calling the CLI.
+        if let Some(output) =
+            event_dir.and_then(|dir| opencode::parse_event_log_output(dir, run.id, false))
+        {
+            return Ok(SessionCheck::Complete(output));
+        }
         let active: Value = serde_json::from_str(&opencode::capture(
             executable,
             directory,
@@ -147,26 +200,6 @@ fn inspect(executable: &Path, run: &AgentRun) -> SessionCheck {
         if active.contains_key(session) {
             return Ok(SessionCheck::Running);
         }
-        let request = opencode::Request {
-            agent: None,
-            browser_executable: None,
-            gateway_url: None,
-            executable: executable.into(),
-            directory: directory.canonicalize().map_err(|e| e.to_string())?,
-            model: String::new(),
-            prompt: String::new(),
-            title: String::new(),
-            files: vec![],
-            session_id: Some(session.clone()),
-        };
-        // The child inherits this lease, including when its original UI process crashes.
-        let _lease = match opencode::lock_session(&request) {
-            Ok(lease) => lease,
-            Err(error) if error.starts_with("This OpenCode session is still running") => {
-                return Ok(SessionCheck::Running);
-            }
-            Err(error) => return Err(error),
-        };
         let raw = opencode::capture(executable, directory, &["session", "export", session])?;
         let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         parse_transcript(&value, &run.prompt)
@@ -177,6 +210,10 @@ fn inspect(executable: &Path, run: &AgentRun) -> SessionCheck {
 // Recovery deliberately avoids reading Codex's private rollout schema. Once stopped,
 // the saved thread ID can be resumed explicitly by the normal dispatcher.
 pub(crate) fn inspect_codex(run: &AgentRun) -> SessionCheck {
+    inspect_codex_in(run, None)
+}
+
+pub(crate) fn inspect_codex_in(run: &AgentRun, lease_dir: Option<&Path>) -> SessionCheck {
     if run.started_at.is_empty() {
         return SessionCheck::Stopped;
     }
@@ -200,10 +237,26 @@ pub(crate) fn inspect_codex(run: &AgentRun) -> SessionCheck {
         files: vec![],
         session_id: run.session_id.clone(),
     };
-    match crate::codex::lock_attempt(&request) {
-        Ok(_lease) => SessionCheck::Stopped,
-        Err(error) if error.contains("session is still running") => SessionCheck::Running,
-        Err(error) => SessionCheck::Unknown(error),
+    #[cfg(unix)]
+    {
+        for dir in [lease_dir, None] {
+            match crate::codex::lock_attempt_in(&request, dir) {
+                Ok(_lease) => {}
+                Err(error) if error.contains("session is still running") => {
+                    return SessionCheck::Running;
+                }
+                Err(error) => return SessionCheck::Unknown(error),
+            }
+            if lease_dir.is_none() {
+                break;
+            }
+        }
+        SessionCheck::Stopped
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (request, lease_dir);
+        SessionCheck::Stopped
     }
 }
 
@@ -364,6 +417,8 @@ impl TaskApp {
             .iter()
             .map(|run| self.store.agent_path(&run.agent).to_owned())
             .collect();
+        let lease_dir = self.session_lease_dir();
+        let event_dir = self.run_event_dir();
         let (tx, rx) = mpsc::channel();
         for run in &runs {
             self.recovery.checks.insert(run.id, SessionCheck::Checking);
@@ -372,7 +427,12 @@ impl TaskApp {
         self.recovery.next_check = None;
         std::thread::spawn(move || {
             for (run, executable) in runs.into_iter().zip(executables) {
-                let check = inspect(Path::new(&executable), &run);
+                let check = inspect_in(
+                    Path::new(&executable),
+                    &run,
+                    lease_dir.as_deref(),
+                    event_dir.as_deref(),
+                );
                 if tx.send((run.id, check)).is_err() {
                     break;
                 }
@@ -479,6 +539,10 @@ impl TaskApp {
                 self.finalize_research_run(id, cx);
                 self.publishing_scan_requested = true;
                 self.persist_if_changed(true);
+                if self.storage_error.is_empty() {
+                    self.cleanup_run_event_files(id);
+                }
+                self.auto_open_completed_task_result(id, cx);
             }
             if !matches!(check, SessionCheck::Complete(_)) {
                 let run = self.store.run_mut(id).unwrap();
@@ -750,16 +814,37 @@ impl TaskApp {
             self.cancel_run_id(id, cx);
         }
         for id in recovering {
+            if let Some(recovering_run) = self
+                .store
+                .runs()
+                .iter()
+                .find(|r| r.id == id && r.status == "Recovering")
+                .cloned()
+            {
+                let executable = std::path::PathBuf::from(self.store.agent_path(&recovering_run.agent));
+                let lease_dir = self.session_lease_dir();
+                let event_dir = self.run_event_dir();
+                std::thread::spawn(move || {
+                    let _ = opencode::terminate_detached_session(
+                        &executable,
+                        &recovering_run,
+                        lease_dir.as_deref(),
+                        event_dir.as_deref(),
+                    );
+                });
+            }
             if let Some(run) = self.store.run_mut(id) {
                 run.status = "Cancelled".into();
                 run.ended_at = Some(opencode::timestamp());
                 run.logs.push(
-                    "[run] Stop requested for a recovered session; the external process may finish separately."
+                    "[run] Stop requested for a recovered session; terminating the detached process group."
                         .into(),
                 );
             }
             self.recovery.checks.remove(&id);
         }
+        self.store
+            .set_goal_execution_state(goal, crate::research::GoalExecutionState::Idle);
         let command =
             crate::domain_command::Command::Edit(crate::domain_command::EditCommand::TaskStage {
                 id: goal,
@@ -1380,5 +1465,90 @@ mod tests {
             orphaned_running_ids(&s, &[first], &[second]),
             Vec::<u64>::new()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_lease_and_file_backed_event_log_drive_detached_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "task-manager-recovery-file-{}",
+            crate::opencode::new_session_id()
+        ));
+        let lease_dir = dir.join("session-leases");
+        let event_dir = dir.join("run-events");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        let canonical = dir.canonicalize().unwrap();
+
+        let mut store = Store::empty();
+        store.project_at_mut(0).unwrap().directory = canonical.to_string_lossy().into_owned();
+        store.set_default_model("test/model".into());
+        let goal = store
+            .create_research_goal("Detached recovery".into(), "Scope".into(), 1)
+            .unwrap();
+        let mut run = store.prepare_run(goal).unwrap();
+        run.agent = "OpenCode".into();
+        run.directory = canonical.to_string_lossy().into_owned();
+        run.session_id = Some(crate::opencode::new_session_id());
+        // Even if the app crashed before persisting started_at, meta.json proves launch.
+        run.started_at.clear();
+        let meta = crate::opencode::RunMeta {
+            run_id: run.id,
+            session_id: run.session_id.clone(),
+            pid: std::process::id(),
+            process_started_at: chrono::Utc::now().timestamp(),
+            directory: run.directory.clone(),
+        };
+        std::fs::write(
+            crate::opencode::meta_path(&event_dir, run.id),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let probe = crate::opencode::Request {
+            agent: None,
+            browser_executable: None,
+            gateway_url: None,
+            executable: Default::default(),
+            directory: canonical.clone(),
+            model: run.model.clone(),
+            prompt: run.prompt.clone(),
+            title: run.task_title.clone(),
+            files: vec![],
+            session_id: run.session_id.clone(),
+        };
+        let lease = crate::opencode::lock_session_in(&probe, Some(&lease_dir)).unwrap();
+        let nonexistent = std::path::Path::new("/nonexistent/opencode-must-not-run");
+
+        // While the detached child holds the workspace lease, inspect_in must report Running.
+        assert_eq!(
+            super::inspect_in(nonexistent, &run, Some(&lease_dir), Some(&event_dir)),
+            SessionCheck::Running
+        );
+
+        // Simulate the detached child finishing its JSONL event log and exiting.
+        std::fs::write(
+            crate::opencode::event_log_path(&event_dir, run.id),
+            "{\"type\":\"text\",\"part\":{\"text\":\"recovered from file\"}}\n{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}\n",
+        )
+        .unwrap();
+        drop(lease);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match super::inspect_in(nonexistent, &run, Some(&lease_dir), Some(&event_dir)) {
+                SessionCheck::Complete(text) => {
+                    assert_eq!(text, "recovered from file");
+                    break;
+                }
+                other => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "expected Complete from event log, got {other:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

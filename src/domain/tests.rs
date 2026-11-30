@@ -211,6 +211,7 @@ fn topic_membership_is_required_and_inherited_by_research_steps() {
         goal_id: goal,
         depends_on: vec![],
         space_name: String::new(),
+        goal_execution: crate::research::GoalExecutionState::Idle,
     });
     assert_eq!(store.task_topic(goal).unwrap().name, "Earnings");
     let signature = store.research_signature(step);
@@ -489,6 +490,7 @@ fn research_step_identifiers_include_goal_and_keep_previous_alias() {
         goal_id: goal,
         depends_on: vec![],
         space_name: String::new(),
+        goal_execution: crate::research::GoalExecutionState::Idle,
     });
     let task = store.task(step).unwrap();
     assert_eq!(store.identifier(task), format!("{key}-G{goal}-E{step}"));
@@ -521,6 +523,7 @@ fn research_identifiers_distinguish_types_and_keep_legacy_search() {
             goal_id: id,
             depends_on: vec![],
             space_name: String::new(),
+            goal_execution: crate::research::GoalExecutionState::Idle,
         });
         let expected = format!("{key}-{code}{id}");
         assert_eq!(store.identifier(store.task(id).unwrap()), expected);

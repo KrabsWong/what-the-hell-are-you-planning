@@ -527,6 +527,12 @@ impl Render for TaskApp {
                     cx.stop_propagation();
                 } else if event.keystroke.modifiers.platform
                     && event.keystroke.key == "["
+                    && this.task_detail_modal.is_some()
+                {
+                    this.close_task_detail_modal(w, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.platform
+                    && event.keystroke.key == "["
                     && this.technical_details_modal.is_some()
                 {
                     this.close_technical_details(w, cx);
@@ -630,6 +636,81 @@ impl Render for TaskApp {
             .child(self.retained_footer(cx));
         if self.editing() {
             root = root.child(self.editor_overlay(cx));
+        }
+        if let Some(modal_task_id) = self.task_detail_modal {
+            let is_modal_goal = self
+                .store
+                .task(modal_task_id)
+                .and_then(|t| t.research.as_ref())
+                .is_some_and(|r| r.kind == crate::research::ResearchKind::Goal);
+            let modal_heading = if is_modal_goal {
+                "Original goal"
+            } else {
+                "Original task"
+            };
+            let modal_colors = crate::appearance::palette(cx);
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x000000a0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_task_detail_modal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        col()
+                            .id("task-detail-modal")
+                            .w(px(960.))
+                            .max_w(relative(0.92))
+                            .h(relative(0.88))
+                            .max_h_full()
+                            .overflow_hidden()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .map(|d| crate::appearance::floating_surface(d, cx))
+                            .child(
+                                row()
+                                    .px_6()
+                                    .py_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(rgb(modal_colors.line))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(selectable(crate::i18n::tr(modal_heading))),
+                                    )
+                                    .child(
+                                        tool_icon(
+                                            "close-task-detail-modal",
+                                            assets::IconName::Close,
+                                            "Close",
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_task_detail_modal(window, cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .w_full()
+                                    .child(self.detail(modal_task_id, cx)),
+                            ),
+                    ),
+            );
         }
         if self.technical_details_modal.is_some() {
             root = root.child(self.technical_details_modal(window, cx));

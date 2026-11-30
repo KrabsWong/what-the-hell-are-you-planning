@@ -868,7 +868,14 @@ pub fn goal_actions() {
         w.render_frame(cx);
         w.click("run-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(1usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("View original goal")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         assert_eq!(app.read(cx).selected(), Some(goal));
         assert_eq!(app.read(cx).task_result_context(), None);
         w.render_frame(cx);
@@ -877,7 +884,14 @@ pub fn goal_actions() {
         w.render_frame(cx);
         w.click("run-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(1usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("View original task")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         assert_eq!(app.read(cx).selected(), Some(report));
         // An old successful report is insufficient when the latest attempt failed.
         app.update(cx, |a, cx| {

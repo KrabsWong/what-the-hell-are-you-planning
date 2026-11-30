@@ -1685,6 +1685,7 @@ impl TaskApp {
         self.live_command_applying = false;
         self.deferred_ui.clear();
         self.dispatch_admission = None;
+        self.dispatch_inflight.clear();
         self.dispatch_awaiting = None;
         self.dispatch_awaiting_files = None;
         self.dispatch_ack_pending = None;

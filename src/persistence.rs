@@ -2,12 +2,19 @@
 use crate::domain::Store;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: u32 = 5;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn parse_lock_pid(raw: &str, self_pid: u32) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0 && *pid != self_pid)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -128,7 +135,7 @@ impl Storage {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options
+        let mut file = options
             .open(&path)
             .map_err(|error| format!("Cannot open workspace lock {}: {error}", path.display()))?;
         file.try_lock().map_err(|error| {
@@ -137,7 +144,26 @@ impl Storage {
                 path.display()
             )
         })?;
+        // Record the lock holder's PID while holding the flock so a second launch
+        // can bring the existing window to the foreground instead of hitting an error.
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = write!(file, "{}", std::process::id());
+        let _ = file.flush();
         Ok(file)
+    }
+
+    /// Return the PID of another instance currently holding `workspace.lock`,
+    /// or `None` if no lock exists or no external instance holds it.
+    pub fn active_lock_holder_pid(&self) -> Option<u32> {
+        let path = self.path.parent()?.join("workspace.lock");
+        let mut file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        if file.try_lock().is_ok() {
+            return None;
+        }
+        let mut raw = String::new();
+        let _ = file.read_to_string(&mut raw);
+        parse_lock_pid(&raw, std::process::id())
     }
 
     /// A missing file is a new workspace; invalid files are never treated as empty data.
@@ -829,9 +855,20 @@ mod tests {
         let first = directory.storage();
         let second = directory.storage();
         let lock = first.acquire_lock().unwrap();
+        let lock_path = first.path().parent().unwrap().join("workspace.lock");
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        assert_eq!(parse_lock_pid("4242\n", std::process::id()), Some(4242));
+        assert_eq!(
+            parse_lock_pid(&std::process::id().to_string(), std::process::id()),
+            None
+        );
         let error = second.acquire_lock().unwrap_err();
         assert!(error.contains("Another app instance"));
         drop(lock);
+        assert_eq!(second.active_lock_holder_pid(), None);
         // Concurrent process tests may briefly inherit descriptors between fork and exec.
         // The close-on-exec descriptor is released before the spawned program runs.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);

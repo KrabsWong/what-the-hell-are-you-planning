@@ -224,14 +224,7 @@ impl TaskApp {
         let automation_owned = run.automation_occurrence_id.is_some();
         let active = self.active_runs.iter().any(|a| a.id == run.id)
             || self.queued_runs.iter().any(|(id, _)| *id == run.id);
-        let admission_pending = self
-            .dispatch_awaiting
-            .as_ref()
-            .is_some_and(|id| id.run_id == run.id)
-            || self
-                .dispatch_claim_pending
-                .as_ref()
-                .is_some_and(|(id, parts)| id.run_id == run.id && parts.run.id == run.id)
+        let admission_pending = self.has_inflight_admission(run.id)
             || self
                 .pending_dispatch_reserved
                 .as_ref()
@@ -445,10 +438,13 @@ impl TaskApp {
                     })),
             );
         }
-        if run.research_kind == Some(ResearchKind::Advise)
+        let is_final_report = run.research_kind == Some(ResearchKind::Advise)
             && run.status == "Succeeded"
-            && !self.store.task_is_archived(run.task_id)
-        {
+            && !self.store.task_is_archived(run.task_id);
+        let result_topic = (!planning && run.automation_occurrence_id.is_none())
+            .then(|| self.store.task_topic(run.task_id).map(|t| t.id))
+            .flatten();
+        if is_final_report {
             let source_id = run.id;
             let regeneration_notice =
                 crate::research::report_regeneration_input_notice(&self.store, source_id);
@@ -456,7 +452,8 @@ impl TaskApp {
                 "Rewrite this report using existing evidence and analysis".into()
             });
             actions = actions.child(
-                primary_button("regenerate-report", "Regenerate")
+                quiet_button("regenerate-report", "Regenerate")
+                    .h(px(32.))
                     .disabled(self.task_running(id))
                     .tooltip(crate::i18n::tr(regeneration_tooltip))
                     .on_click(cx.listener(move |a, _, w, cx| {
@@ -473,6 +470,9 @@ impl TaskApp {
                         cx.notify();
                     })),
             );
+            if let Some(topic_id) = result_topic {
+                actions = actions.child(self.topic_publish_button(topic_id, cx));
+            }
         }
         if readable && !planning && self.store.task(context_task.unwrap_or(id)).is_some() {
             let navigation = self.store.task_navigation(context_task.unwrap_or(id));
@@ -546,6 +546,46 @@ impl TaskApp {
             let copy = result_presentation.reader_text();
             let details_entity = entity.clone();
             let details_run = run.id;
+            let origin_task_id = context_task.unwrap_or(id);
+            let version_task = if !planning && run.automation_occurrence_id.is_none() {
+                if !self.previous_version_entries(origin_task_id).is_empty() {
+                    Some(origin_task_id)
+                } else if origin_task_id != id && !self.previous_version_entries(id).is_empty() {
+                    Some(id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let can_replan = result_topic.is_some_and(|t| self.store.can_replan_topic(t));
+            let regenerate_request = result_topic.and_then(|topic_id| {
+                self.store
+                    .research_requests()
+                    .iter()
+                    .find(|r| {
+                        r.topic_id == Some(topic_id)
+                            && self.store.can_regenerate_request_plan(r.id)
+                    })
+                    .map(|r| r.id)
+            });
+            let plan_running = result_topic.is_some_and(|topic_id| {
+                self.store
+                    .research_requests()
+                    .iter()
+                    .filter(|r| r.topic_id == Some(topic_id))
+                    .any(|r| {
+                        r.planning_run_id.is_some_and(|rid| {
+                            self.store.runs().iter().any(|run| {
+                                run.id == rid
+                                    && matches!(
+                                        run.status.as_str(),
+                                        "Queued" | "Running" | "Cancelling"
+                                    )
+                            })
+                        })
+                    })
+            });
             actions = actions.child(
                 crate::controls::tool_icon(
                     "run-actions-menu",
@@ -559,45 +599,106 @@ impl TaskApp {
                     move |mut menu, _, _| {
                         let details_entity = details_entity.clone();
                         let entity = entity.clone();
-                        menu = menu.item(
-                            gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
-                                "Technical details",
-                            ))
-                            .on_click(move |_, w, cx| {
-                                let _ = details_entity.update(cx, |a, cx| {
-                                    a.open_technical_details_for_run(details_run, w, cx);
-                                    cx.notify();
-                                });
-                            }),
-                        );
-                        menu = menu.item(
+                        let has_copy = readable && !copy.is_empty();
+                        if has_copy || version_task.is_some() {
+                            menu = menu.label(crate::i18n::tr(if is_final_report {
+                                "Report"
+                            } else {
+                                "Result"
+                            }));
+                            if has_copy {
+                                let copy = copy.clone();
+                                menu = menu.item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Copy result",
+                                    ))
+                                    .icon(assets::IconName::Copy)
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ));
+                                    }),
+                                );
+                            }
+                            if let Some(v_task) = version_task {
+                                let versions_entity = entity.clone();
+                                menu = menu.item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Version history",
+                                    ))
+                                    .icon(assets::IconName::Clock)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = versions_entity.update(cx, |a, cx| {
+                                            a.open_previous_versions(v_task, w, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                            menu = menu.separator();
+                        }
+                        let origin_entity = entity.clone();
+                        menu = menu.label(crate::i18n::tr("Research")).item(
                             gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
                                 origin_label,
                             ))
+                            .icon(assets::IconName::FileText)
                             .disabled(!can_open)
                             .on_click(move |_, w, cx| {
-                                let _ = entity.update(cx, |a, cx| {
+                                let _ = origin_entity.update(cx, |a, cx| {
                                     if let Some(pid) = project_plan {
                                         a.structural_navigation();
                                         a.navigate(Scope::Project(pid), w, cx);
                                     } else {
-                                        a.record_origin();
-                                        a.open_task(context_task.unwrap_or(id), w, cx);
+                                        a.open_task_detail_modal(origin_task_id, w, cx);
                                     }
                                 });
                             }),
                         );
-                        if readable && !copy.is_empty() {
-                            let copy = copy.clone();
-                            menu = menu.separator().item(
+                        if let Some(topic_id) = result_topic {
+                            if can_replan {
+                                let replan_entity = entity.clone();
+                                menu = menu.item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(
+                                        crate::i18n::tr("Replan"),
+                                    )
+                                    .icon(assets::IconName::RefreshCw)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = replan_entity.update(cx, |a, cx| {
+                                            a.open_topic_replan(topic_id, w, cx);
+                                        });
+                                    }),
+                                );
+                            } else if let Some(req_id) = regenerate_request {
+                                let regen_entity = entity.clone();
+                                menu = menu.item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(
+                                        crate::i18n::tr("Regenerate plan"),
+                                    )
+                                    .icon(assets::IconName::RefreshCw)
+                                    .disabled(plan_running)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = regen_entity.update(cx, |a, cx| {
+                                            a.retry_research_request(req_id, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                        }
+                        menu = menu
+                            .separator()
+                            .label(crate::i18n::tr("Diagnostics"))
+                            .item(
                                 gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
-                                    "Copy result",
+                                    "Technical details",
                                 ))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                .icon(assets::IconName::Code)
+                                .on_click(move |_, w, cx| {
+                                    let _ = details_entity.update(cx, |a, cx| {
+                                        a.open_technical_details_for_run(details_run, w, cx);
+                                        cx.notify();
+                                    });
                                 }),
                             );
-                        }
                         menu
                     },
                 ),
@@ -917,11 +1018,11 @@ impl TaskApp {
                                     ),
                                 )
                                 .on_click(cx.listener(move |a, _, w, cx| {
-                                    a.record_origin();
                                     if let Some(run_id) = result_run {
+                                        a.record_origin();
                                         a.show_task_result(run_id, cx);
                                     } else {
-                                        a.open_task(task_id, w, cx);
+                                        a.open_task_detail_modal(task_id, w, cx);
                                     }
                                 })),
                         )
@@ -1025,8 +1126,7 @@ impl TaskApp {
                                     primary_button("run-resolve-task", "Open task & resolve")
                                         .self_start()
                                         .on_click(cx.listener(move |a, _, w, cx| {
-                                            a.record_origin();
-                                            a.open_task(id, w, cx);
+                                            a.open_task_detail_modal(id, w, cx);
                                         })),
                                 )
                             })

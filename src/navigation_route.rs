@@ -1931,12 +1931,6 @@ fn structural_parent(route: &Route, store: &Store) -> Option<Route> {
             {
                 return Some(Route::research_task(parent));
             }
-            if let Some(topic) = store.task_topic(task.id) {
-                return Some(Route::research_list(
-                    ResearchScope::Topic(topic.id),
-                    AllStatus::All,
-                ));
-            }
             if store
                 .projects()
                 .iter()
@@ -1950,9 +1944,47 @@ fn structural_parent(route: &Route, store: &Store) -> Option<Route> {
             Some(Route::research_list(ResearchScope::All, AllStatus::All))
         }
         Route::ResearchResult(page) => match page.owner() {
-            ResultOwner::Task(task)
-            | ResultOwner::Goal { goal: task }
-            | ResultOwner::AutomationTask { task, .. } => Some(Route::research_task(task)),
+            ResultOwner::Goal { goal: task } => Some(
+                store
+                    .task(task)
+                    .filter(|value| {
+                        store
+                            .projects()
+                            .iter()
+                            .any(|project| project.id == value.project_id)
+                    })
+                    .map(|value| {
+                        Route::research_list(
+                            ResearchScope::Project(value.project_id),
+                            AllStatus::All,
+                        )
+                    })
+                    .unwrap_or_else(|| Route::research_list(ResearchScope::All, AllStatus::All)),
+            ),
+            ResultOwner::Task(task) => Some(
+                store
+                    .task(task)
+                    .and_then(|value| {
+                        value
+                            .parent_id
+                            .filter(|parent| store.task(*parent).is_some())
+                            .map(Route::research_task)
+                            .or_else(|| {
+                                store
+                                    .projects()
+                                    .iter()
+                                    .any(|project| project.id == value.project_id)
+                                    .then(|| {
+                                        Route::research_list(
+                                            ResearchScope::Project(value.project_id),
+                                            AllStatus::All,
+                                        )
+                                    })
+                            })
+                    })
+                    .unwrap_or_else(|| Route::research_list(ResearchScope::All, AllStatus::All)),
+            ),
+            ResultOwner::AutomationTask { task, .. } => Some(Route::research_task(task)),
             ResultOwner::PlanningProgress { .. } => None,
         },
         Route::PausedProjects | Route::MarketResearch | Route::Settings(_) => None,
@@ -3280,6 +3312,49 @@ mod tests {
                 run: own_run,
                 from_settings: true
             }]
+        );
+    }
+
+    #[test]
+    fn goal_back_skips_deprecated_topic_and_goal_detail_pages() {
+        let mut store = base_store();
+        let topic = store.create_topic(1, "Market thesis").expect("topic");
+        let goal = store.create_task("Goal G1", 1, Stage::Done, None).expect("goal");
+        {
+            let task = store.task_mut(goal).expect("goal mut");
+            task.topic_id = Some(topic);
+            task.research = Some(crate::research::ResearchTask {
+                requires_approval: false,
+                kind: crate::research::ResearchKind::Goal,
+                goal_id: goal,
+                goal_execution: crate::research::GoalExecutionState::Idle,
+                depends_on: vec![],
+                space_name: String::new(),
+            });
+        }
+        let advise = store
+            .create_task("Final report", 1, Stage::Done, Some(goal))
+            .expect("advise step");
+        let report = run(&mut store, advise, "Succeeded", "Final report body");
+
+        let mut goal_task_nav = NavState::new(&store, Route::research_task(goal)).unwrap();
+        assert!(goal_task_nav.back(&store).is_ok());
+        assert_eq!(
+            goal_task_nav.route(),
+            &Route::research_list(ResearchScope::Project(1), AllStatus::All),
+            "Goal detail Back must go straight to its Project, not the deprecated Topic page"
+        );
+
+        let mut goal_result_nav = NavState::new(
+            &store,
+            Route::research_result(ResultOwner::Goal { goal }, Some(report)),
+        )
+        .unwrap();
+        assert!(goal_result_nav.back(&store).is_ok());
+        assert_eq!(
+            goal_result_nav.route(),
+            &Route::research_list(ResearchScope::Project(1), AllStatus::All),
+            "Goal result Back must go straight to its Project, skipping standalone Goal/Topic pages"
         );
     }
 }

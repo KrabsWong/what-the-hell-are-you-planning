@@ -127,8 +127,59 @@ pub fn new_session_id() -> String {
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct RunRuntimePaths {
+    pub run_id: u64,
+    pub lease_dir: PathBuf,
+    pub event_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RunMeta {
+    pub run_id: u64,
+    pub session_id: Option<String>,
+    pub pid: u32,
+    pub process_started_at: i64,
+    pub directory: String,
+}
+
+pub(crate) fn event_log_path(event_dir: &Path, run_id: u64) -> PathBuf {
+    event_dir.join(format!("{run_id}.jsonl"))
+}
+
+pub(crate) fn stderr_log_path(event_dir: &Path, run_id: u64) -> PathBuf {
+    event_dir.join(format!("{run_id}.stderr.log"))
+}
+
+pub(crate) fn meta_path(event_dir: &Path, run_id: u64) -> PathBuf {
+    event_dir.join(format!("{run_id}.meta.json"))
+}
+
+pub(crate) fn read_run_meta(event_dir: &Path, run_id: u64) -> Option<RunMeta> {
+    let raw = std::fs::read_to_string(meta_path(event_dir, run_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub(crate) fn cleanup_run_event_files(event_dir: &Path, run_id: u64) {
+    for path in [
+        event_log_path(event_dir, run_id),
+        stderr_log_path(event_dir, run_id),
+        meta_path(event_dir, run_id),
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn lock_session(request: &Request) -> Result<Option<std::fs::File>, String> {
+    lock_session_in(request, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn lock_session_in(
+    request: &Request,
+    lease_dir: Option<&Path>,
+) -> Result<Option<std::fs::File>, String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
     let Some(session) = &request.session_id else {
@@ -138,8 +189,14 @@ pub(crate) fn lock_session(request: &Request) -> Result<Option<std::fs::File>, S
     hash.update(request.directory.as_os_str().as_encoded_bytes());
     hash.update([0]);
     hash.update(session.as_bytes());
-    let path =
-        std::env::temp_dir().join(format!("task-manager-session-{:x}.lock", hash.finalize()));
+    let digest = format!("{:x}", hash.finalize());
+    let path = if let Some(dir) = lease_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Cannot create session lease directory: {e}"))?;
+        dir.join(format!("session-{digest}.lock"))
+    } else {
+        std::env::temp_dir().join(format!("task-manager-session-{digest}.lock"))
+    };
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -156,14 +213,26 @@ pub(crate) fn lock_session(request: &Request) -> Result<Option<std::fs::File>, S
 }
 
 pub fn start(request: Request) -> Result<Running, String> {
-    start_adapter(request, false)
+    start_adapter(request, false, None)
 }
 
 pub(crate) fn start_codex(request: Request) -> Result<Running, String> {
-    start_adapter(request, true)
+    start_adapter(request, true, None)
 }
 
-fn start_adapter(mut request: Request, codex: bool) -> Result<Running, String> {
+pub(crate) fn start_with_runtime(
+    request: Request,
+    codex: bool,
+    runtime: Option<RunRuntimePaths>,
+) -> Result<Running, String> {
+    start_adapter(request, codex, runtime)
+}
+
+fn start_adapter(
+    mut request: Request,
+    codex: bool,
+    runtime: Option<RunRuntimePaths>,
+) -> Result<Running, String> {
     if !request.directory.is_absolute() || !request.directory.is_dir() {
         return Err("Choose an existing absolute project folder before running.".into());
     }
@@ -179,10 +248,12 @@ fn start_adapter(mut request: Request, codex: bool) -> Result<Running, String> {
         return Err("Choose a valid model for the selected agent.".into());
     }
     #[cfg(unix)]
+    let lease_dir = runtime.as_ref().map(|paths| paths.lease_dir.as_path());
+    #[cfg(unix)]
     let session_lock = if codex {
-        crate::codex::lock_attempt(&request)?
+        crate::codex::lock_attempt_in(&request, lease_dir)?
     } else {
-        lock_session(&request)?
+        lock_session_in(&request, lease_dir)?
     };
     let (tx, rx) = mpsc::sync_channel(128);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -196,6 +267,7 @@ fn start_adapter(mut request: Request, codex: bool) -> Result<Running, String> {
             run_worker(
                 request,
                 codex,
+                runtime,
                 worker_cancel,
                 worker_pid,
                 tx,
@@ -265,9 +337,32 @@ fn inherit_session_lock(cmd: &mut Command, file: &std::fs::File) {
     }
 }
 
+fn create_private_stream_file(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| format!("Cannot create run stream file {}: {e}", path.display()))
+}
+
+fn write_run_meta(event_dir: &Path, meta: &RunMeta) {
+    let target = meta_path(event_dir, meta.run_id);
+    let tmp = event_dir.join(format!("{}.meta.json.tmp", meta.run_id));
+    if let Ok(json) = serde_json::to_vec_pretty(meta)
+        && std::fs::write(&tmp, json).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &target);
+    }
+}
+
 fn run_worker(
     request: Request,
     codex: bool,
+    runtime: Option<RunRuntimePaths>,
     cancel: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
     tx: SyncSender<Event>,
@@ -336,6 +431,48 @@ fn run_worker(
     } else {
         None
     };
+    let file_streams = if let Some(paths) = &runtime {
+        if let Err(e) = std::fs::create_dir_all(&paths.event_dir) {
+            let _ = tx.send(Event::Finished {
+                code: None,
+                cancelled: false,
+                error: Some(format!("Cannot create run event directory: {e}")),
+            });
+            return;
+        }
+        let out_path = event_log_path(&paths.event_dir, paths.run_id);
+        let err_path = stderr_log_path(&paths.event_dir, paths.run_id);
+        let out_file = match create_private_stream_file(&out_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = tx.send(Event::Finished {
+                    code: None,
+                    cancelled: false,
+                    error: Some(error),
+                });
+                return;
+            }
+        };
+        let err_file = match create_private_stream_file(&err_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = tx.send(Event::Finished {
+                    code: None,
+                    cancelled: false,
+                    error: Some(error),
+                });
+                return;
+            }
+        };
+        // Redirecting directly to regular files guarantees the child never receives
+        // SIGPIPE if the app exits unexpectedly, and preserves the full event log
+        // on disk for crash recovery.
+        cmd.stdout(Stdio::from(out_file));
+        cmd.stderr(Stdio::from(err_file));
+        Some((paths.event_dir.clone(), paths.run_id, out_path, err_path))
+    } else {
+        None
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -347,7 +484,20 @@ fn run_worker(
             return;
         }
     };
-    pid.store(child.id(), Ordering::SeqCst);
+    let child_pid = child.id();
+    pid.store(child_pid, Ordering::SeqCst);
+    if let Some((event_dir, run_id, _, _)) = &file_streams {
+        write_run_meta(
+            event_dir,
+            &RunMeta {
+                run_id: *run_id,
+                session_id: request.session_id.clone(),
+                pid: child_pid,
+                process_started_at: chrono::Utc::now().timestamp(),
+                directory: request.directory.to_string_lossy().into_owned(),
+            },
+        );
+    }
     let prompt_writer = if codex {
         let mut stdin = child.stdin.take().unwrap();
         let prompt = crate::codex::input_prompt(&request);
@@ -358,22 +508,46 @@ fn run_worker(
     let failed = Arc::new(AtomicBool::new(false));
     let out_failed = failed.clone();
     let err_failed = failed.clone();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let out_tx = tx.clone();
-    let err_tx = tx.clone();
-    let out_cancel = cancel.clone();
-    let out_pid = pid.clone();
-    let out = thread::spawn(move || {
-        read_events(
-            stdout, false, out_tx, out_cancel, out_pid, codex, out_failed,
-        )
-    });
-    let err_cancel = cancel.clone();
-    let err_pid = pid.clone();
-    let err = thread::spawn(move || {
-        read_events(stderr, true, err_tx, err_cancel, err_pid, codex, err_failed)
-    });
+    let child_exited = Arc::new(AtomicBool::new(false));
+    let (out, err) = if let Some((_, _, out_path, err_path)) = file_streams {
+        let out_tx = tx.clone();
+        let err_tx = tx.clone();
+        let out_cancel = cancel.clone();
+        let out_pid = pid.clone();
+        let out_done = child_exited.clone();
+        let out = thread::spawn(move || {
+            tail_events_file(
+                &out_path, false, out_tx, out_cancel, out_pid, codex, out_failed, out_done,
+            )
+        });
+        let err_cancel = cancel.clone();
+        let err_pid = pid.clone();
+        let err_done = child_exited.clone();
+        let err = thread::spawn(move || {
+            tail_events_file(
+                &err_path, true, err_tx, err_cancel, err_pid, codex, err_failed, err_done,
+            )
+        });
+        (out, err)
+    } else {
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let out_tx = tx.clone();
+        let err_tx = tx.clone();
+        let out_cancel = cancel.clone();
+        let out_pid = pid.clone();
+        let out = thread::spawn(move || {
+            read_events(
+                stdout, false, out_tx, out_cancel, out_pid, codex, out_failed,
+            )
+        });
+        let err_cancel = cancel.clone();
+        let err_pid = pid.clone();
+        let err = thread::spawn(move || {
+            read_events(stderr, true, err_tx, err_cancel, err_pid, codex, err_failed)
+        });
+        (out, err)
+    };
     let (status, cancelled) = loop {
         if cancel.load(Ordering::SeqCst) {
             terminate(&mut child);
@@ -392,6 +566,7 @@ fn run_worker(
     // A tool can leave descendants holding pipes after the CLI exits. Clean this owned group
     // and bound stream teardown so neither normal completion nor cancellation can hang the UI.
     kill_group(child.id());
+    child_exited.store(true, Ordering::SeqCst);
     let streams_closed = finish_reader(out).is_some() & finish_reader(err).is_some();
     pid.store(0, Ordering::SeqCst);
     let (code, mut error) = match status {
@@ -431,6 +606,51 @@ fn run_worker(
         error,
     });
 }
+fn dispatch_event_line(
+    line: &str,
+    stderr: bool,
+    tx: &SyncSender<Event>,
+    cancel: &Arc<AtomicBool>,
+    pid: &Arc<AtomicU32>,
+    codex: bool,
+    failed: &Arc<AtomicBool>,
+) -> bool {
+    if stderr {
+        if !line.trim().is_empty()
+            && tx
+                .send(Event::Log(format!("[stderr] {}", clip(line.trim(), 8000))))
+                .is_err()
+        {
+            return false;
+        }
+        return true;
+    }
+    let events = if codex {
+        if crate::codex::is_failure(line) {
+            failed.store(true, Ordering::SeqCst);
+        }
+        crate::codex::parse_event(line)
+    } else {
+        parse_event(line)
+    };
+    if events.iter().any(|e| matches!(e, Event::BrowserBlocked(_))) {
+        // Stop before waiting for the UI to drain its event queue.
+        cancel.store(true, Ordering::SeqCst);
+        kill_group(pid.load(Ordering::SeqCst));
+    }
+    for event in events {
+        // Codex may emit commentary agent messages. Only --output-last-message
+        // supplies the final structured response consumed by the workflow.
+        if codex && matches!(event, Event::Text(_)) {
+            continue;
+        }
+        if tx.send(event).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 fn read_events(
     input: impl Read,
     stderr: bool,
@@ -452,37 +672,67 @@ fn read_events(
             Ok(0) => break,
             Ok(_) => {
                 let line = String::from_utf8_lossy(&bytes);
-                if stderr {
-                    if !line.trim().is_empty()
-                        && tx
-                            .send(Event::Log(format!("[stderr] {}", clip(line.trim(), 8000))))
-                            .is_err()
-                    {
+                if !dispatch_event_line(&line, stderr, &tx, &cancel, &pid, codex, &failed) {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Event::Log(format!("[stream error] {e}")));
+                break;
+            }
+        }
+    }
+}
+
+fn tail_events_file(
+    path: &Path,
+    stderr: bool,
+    tx: SyncSender<Event>,
+    cancel: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+    codex: bool,
+    failed: Arc<AtomicBool>,
+    child_exited: Arc<AtomicBool>,
+) {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = tx.send(Event::Log(format!("[stream error] {e}")));
+            return;
+        }
+    };
+    let mut reader = BufReader::new(file);
+    let mut pending = Vec::new();
+    let mut offset: u64 = 0;
+    loop {
+        let mut chunk = Vec::new();
+        match reader
+            .by_ref()
+            .take(1024 * 1024)
+            .read_until(b'\n', &mut chunk)
+        {
+            Ok(0) => {
+                if child_exited.load(Ordering::SeqCst) {
+                    if !pending.is_empty() {
+                        let line = String::from_utf8_lossy(&pending);
+                        let _ = dispatch_event_line(&line, stderr, &tx, &cancel, &pid, codex, &failed);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+                let _ = reader.seek(SeekFrom::Start(offset));
+            }
+            Ok(n) => {
+                offset = offset.saturating_add(n as u64);
+                let ends_newline = chunk.ends_with(b"\n");
+                pending.extend_from_slice(&chunk);
+                if ends_newline || pending.len() >= 1024 * 1024 {
+                    let line = String::from_utf8_lossy(&pending);
+                    let keep_going =
+                        dispatch_event_line(&line, stderr, &tx, &cancel, &pid, codex, &failed);
+                    pending.clear();
+                    if !keep_going {
                         break;
-                    }
-                } else {
-                    let events = if codex {
-                        if crate::codex::is_failure(&line) {
-                            failed.store(true, Ordering::SeqCst);
-                        }
-                        crate::codex::parse_event(&line)
-                    } else {
-                        parse_event(&line)
-                    };
-                    if events.iter().any(|e| matches!(e, Event::BrowserBlocked(_))) {
-                        // Stop before waiting for the UI to drain its event queue.
-                        cancel.store(true, Ordering::SeqCst);
-                        kill_group(pid.load(Ordering::SeqCst));
-                    }
-                    for event in events {
-                        // Codex may emit commentary agent messages. Only --output-last-message
-                        // supplies the final structured response consumed by the workflow.
-                        if codex && matches!(event, Event::Text(_)) {
-                            continue;
-                        }
-                        if tx.send(event).is_err() {
-                            return;
-                        }
                     }
                 }
             }
@@ -491,6 +741,69 @@ fn read_events(
                 break;
             }
         }
+    }
+}
+
+/// Extract completed OpenCode output from a direct file-backed event log when the
+/// stream contains a clean terminal finish marker and non-empty assistant text.
+/// Returns `None` if the file is missing, incomplete, or recorded an error so
+/// recovery can fall back to `opencode session export` or report `Stopped`.
+pub(crate) fn parse_event_log_output(
+    event_dir: &Path,
+    run_id: u64,
+    codex: bool,
+) -> Option<String> {
+    if codex {
+        return None;
+    }
+    const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+    let path = event_log_path(event_dir, run_id);
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_LOG_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let mut output = String::new();
+    let mut clean_finish = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "error" {
+            return None;
+        }
+        if kind == "step_finish" {
+            let reason = value["part"]["reason"].as_str().unwrap_or("");
+            if matches!(reason, "stop" | "end_turn" | "finished" | "completed") {
+                clean_finish = true;
+            } else if matches!(reason, "tool-calls" | "tool_calls") {
+                clean_finish = false;
+            } else if matches!(reason, "error" | "cancelled" | "aborted") {
+                return None;
+            }
+        }
+        for event in parse_event(trimmed) {
+            match event {
+                Event::BrowserBlocked(_) => return None,
+                Event::Text(text) => {
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    output.push_str(&text);
+                }
+                _ => {}
+            }
+        }
+    }
+    if clean_finish && !output.trim().is_empty() {
+        Some(output)
+    } else {
+        None
     }
 }
 pub fn parse_event(line: &str) -> Vec<Event> {
@@ -1087,6 +1400,147 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
     fn truncation_preserves_unicode() {
         assert_eq!(clip("测试完成", 2), "测试\n… [truncated]");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_backed_runtime_streams_live_and_recovers_detached_completion() {
+        let (dir, executable) = fake_script(
+            r#"printf '%s\n' '{"type":"text","sessionID":"ses_file_1","part":{"text":"partial chunk"}}'
+printf '%s\n' '{"type":"step_finish","part":{"reason":"stop"}}'
+exit 0"#,
+        );
+        let lease_dir = dir.join("session-leases");
+        let event_dir = dir.join("run-events");
+        let runtime = RunRuntimePaths {
+            run_id: 42,
+            lease_dir: lease_dir.clone(),
+            event_dir: event_dir.clone(),
+        };
+        let running = start_with_runtime(
+            Request {
+                agent: None,
+                browser_executable: None,
+                gateway_url: None,
+                executable,
+                directory: dir.clone(),
+                model: "test/model".into(),
+                prompt: "test".into(),
+                title: "Test".into(),
+                files: vec![],
+                session_id: Some("ses_file_1".into()),
+            },
+            false,
+            Some(runtime),
+        )
+        .unwrap();
+        let mut saw_text = false;
+        let mut finished_code = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match running
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::Text(text) if text == "partial chunk" => saw_text = true,
+                Event::Finished { code, cancelled, .. } => {
+                    assert!(!cancelled);
+                    finished_code = code;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_text, "expected live Event::Text from file-backed tailer");
+        assert_eq!(finished_code, Some(0));
+        let meta = read_run_meta(&event_dir, 42).expect("meta.json written");
+        assert_eq!(meta.run_id, 42);
+        assert_eq!(meta.session_id.as_deref(), Some("ses_file_1"));
+        assert!(meta.pid > 0);
+        assert_eq!(
+            parse_event_log_output(&event_dir, 42, false).as_deref(),
+            Some("partial chunk")
+        );
+        cleanup_run_event_files(&event_dir, 42);
+        assert!(read_run_meta(&event_dir, 42).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_detached_session_stops_live_process_group_holding_workspace_lease() {
+        let (dir, executable) = fake_script("sleep 30");
+        let lease_dir = dir.join("session-leases");
+        let event_dir = dir.join("run-events");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        let session_id = new_session_id();
+        let request = Request {
+            agent: None,
+            browser_executable: None,
+            gateway_url: None,
+            executable: executable.clone(),
+            directory: dir.canonicalize().unwrap(),
+            model: "test/model".into(),
+            prompt: "test".into(),
+            title: "Test".into(),
+            files: vec![],
+            session_id: Some(session_id.clone()),
+        };
+        let lease = lock_session_in(&request, Some(&lease_dir))
+            .unwrap()
+            .unwrap();
+        let mut cmd = command(&executable);
+        inherit_session_lock(&mut cmd, &lease);
+        let mut child = cmd.spawn().unwrap();
+        let child_pid = child.id();
+        drop(lease);
+        write_run_meta(
+            &event_dir,
+            &RunMeta {
+                run_id: 77,
+                session_id: Some(session_id.clone()),
+                pid: child_pid,
+                process_started_at: chrono::Utc::now().timestamp(),
+                directory: request.directory.to_string_lossy().into_owned(),
+            },
+        );
+        // Confirm lease is currently held by the detached child.
+        assert!(lock_session_in(&request, Some(&lease_dir)).is_err());
+
+        let mut store = crate::domain::Store::empty();
+        store.project_at_mut(0).unwrap().directory =
+            request.directory.to_string_lossy().into_owned();
+        store.set_default_model("test/model".into());
+        let goal = store
+            .create_research_goal("Detached".into(), "Scope".into(), 1)
+            .unwrap();
+        let mut run = store.prepare_run(goal).unwrap();
+        run.id = 77;
+        run.agent = "OpenCode".into();
+        run.directory = request.directory.to_string_lossy().into_owned();
+        run.session_id = Some(session_id);
+
+        terminate_detached_session(
+            Path::new("/nonexistent/opencode"),
+            &run,
+            Some(&lease_dir),
+            Some(&event_dir),
+        )
+        .unwrap();
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if lock_session_in(&request, Some(&lease_dir)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached session lease was not released after terminate_detached_session"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Stop only the associated session, including work surviving the app process.
@@ -1130,6 +1584,69 @@ pub(crate) fn interrupt_session(
             session_id: Some(session.clone()),
         };
         let _lease = lock_session(&request)?;
+    }
+    Ok(())
+}
+
+/// Stop a detached OpenCode or Codex session that survived an earlier app exit.
+/// First requests a graceful session interrupt for OpenCode; if the session lease
+/// is still held, sends SIGTERM then SIGKILL to the recorded process group.
+pub(crate) fn terminate_detached_session(
+    executable: &Path,
+    run: &crate::domain::AgentRun,
+    lease_dir: Option<&Path>,
+    event_dir: Option<&Path>,
+) -> Result<(), String> {
+    if run.agent == "OpenCode" && run.session_id.is_some() {
+        let _ = interrupt_session(executable, run);
+    }
+    #[cfg(unix)]
+    {
+        let canonical_dir = Path::new(&run.directory)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&run.directory));
+        let probe = Request {
+            agent: None,
+            browser_executable: None,
+            gateway_url: None,
+            executable: executable.into(),
+            directory: canonical_dir,
+            model: run.model.clone(),
+            prompt: run.prompt.clone(),
+            title: run.task_title.clone(),
+            files: vec![],
+            session_id: run.session_id.clone(),
+        };
+        let lease_held = |dir: Option<&Path>| -> bool {
+            let res = if run.agent == "Codex" {
+                crate::codex::lock_attempt_in(&probe, dir)
+            } else {
+                lock_session_in(&probe, dir)
+            };
+            matches!(res, Err(ref e) if e.contains("session is still running"))
+        };
+        let is_held = || lease_dir.is_some_and(|d| lease_held(Some(d))) || lease_held(None);
+        if !is_held() {
+            return Ok(());
+        }
+        if let Some(meta) = event_dir.and_then(|dir| read_run_meta(dir, run.id))
+            && meta.run_id == run.id
+            && meta.pid > 0
+        {
+            unsafe {
+                libc::kill(-(meta.pid as i32), libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if !is_held() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            unsafe {
+                libc::kill(-(meta.pid as i32), libc::SIGKILL);
+            }
+        }
     }
     Ok(())
 }

@@ -70,6 +70,7 @@ mod intake_views;
 mod live_performance_qa;
 #[cfg(feature = "qa")]
 mod live_persistence_qa;
+mod legacy_execution_migration;
 mod live_save_app;
 mod material_app;
 #[cfg(feature = "qa")]
@@ -548,6 +549,9 @@ fn main() {
         );
         std::process::exit(2);
     }
+    if focus_existing_instance_if_running() {
+        return;
+    }
     let application = application().with_assets(ui_assets::AppAssets);
     let retained_app = std::rc::Rc::new(std::cell::RefCell::new(None::<Entity<app::TaskApp>>));
     let reopen_entity = retained_app.clone();
@@ -684,6 +688,32 @@ fn reopen_application(cx: &mut App) {
     for handle in cx.windows() {
         let _ = handle.update(cx, |_, window, _| window.activate_window());
     }
+}
+
+fn focus_existing_instance_if_running() -> bool {
+    let Ok(Some(root)) = workspace::configured() else {
+        return false;
+    };
+    let storage = persistence::Storage::new(root.join("workspace/workspace.sqlite3"));
+    let Some(pid) = storage.active_lock_holder_pid() else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
+            let app: *mut AnyObject =
+                msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
+            if !app.is_null() {
+                // NSApplicationActivateAllWindows (1 << 0) | NSApplicationActivateIgnoringOtherApps (1 << 1)
+                let _: bool = msg_send![app, activateWithOptions: 3usize];
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+    true
 }
 
 /// Keep the macOS workspace and its window-bound inputs available for Dock reopen.

@@ -518,6 +518,7 @@ fn comment_footer_retry_new_impact(root: &Path) {
                     goal_id: goal,
                     depends_on: vec![],
                     space_name: String::new(),
+                    goal_execution: crate::research::GoalExecutionState::Idle,
                 });
             }
             app.store
@@ -1293,6 +1294,7 @@ fn material_completed_confirm_failed_undo_and_retry(root: &Path) {
                     goal_id: goal,
                     depends_on: vec![],
                     space_name: String::new(),
+                    goal_execution: crate::research::GoalExecutionState::Idle,
                 });
             }
             app.store

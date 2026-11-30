@@ -140,6 +140,7 @@ impl TaskApp {
             self.selected(),
         ) {
             Ok(mode) => {
+                self.task_detail_modal = None;
                 self.begin_planning(mode, w, cx);
                 self.project_brief
                     .update(cx, |s, cx| s.set_value(input.clone(), w, cx));
@@ -403,10 +404,7 @@ impl TaskApp {
                     cx,
                 );
                 if (self.store.runs().iter().any(|r| r.id == run_id)
-                    || self
-                        .dispatch_awaiting
-                        .as_ref()
-                        .is_some_and(|pending| pending.run_id == run_id))
+                    || self.has_inflight_admission(run_id))
                     && let Some(automation) = self
                         .store
                         .research_requests()

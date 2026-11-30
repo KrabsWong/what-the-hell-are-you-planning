@@ -107,8 +107,6 @@ impl TaskApp {
             .child(div().id("research-brief").child(Textarea::new(&self.research_brief)).map(observed))
             .child(label("PROJECT", cx))
             .child(row().flex_wrap().children(self.store.visible_projects().map(|p|{let id=p.id;select_button(format!("research-project-{id}"),p.name.clone(),self.research_project==id,cx).on_click(cx.listener(move|this,_,_,cx|{this.research_project=id;this.research_topic=None;cx.notify();}))})))
-            .child(label("TOPIC", cx))
-            .child(self.topic_picker(None, self.research_project, cx))
             .child(
                 row().flex_wrap()
                     .child(button("research-folder", "Set working folder…").on_click(cx.listener(|this, _, w, cx| this.open_directory(this.research_project, w, cx))))

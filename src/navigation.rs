@@ -583,6 +583,8 @@ impl TaskApp {
         self.save_feedback = None;
         self.draft = None;
         self.technical_details_modal = None;
+        self.task_detail_modal = None;
+        self.task_detail_modal_opener = None;
         let _ = self.close_task_editor_overlay();
         self.navigation.task_edit_baseline = None;
         self.new_project = None;
@@ -635,7 +637,16 @@ impl TaskApp {
         if let Some((_, _, target)) = parents.last() {
             match target {
                 CrumbTarget::View(scope) => self.navigate(scope.clone(), w, cx),
-                CrumbTarget::Task(id) => self.open_task(*id, w, cx),
+                CrumbTarget::Task(id) => {
+                    if !self.task_running(*id)
+                        && !self.goal_busy(*id)
+                        && self.store.completed_sidebar_result(*id).is_some()
+                    {
+                        self.view_task_result(*id, cx);
+                    } else {
+                        self.open_task(*id, w, cx);
+                    }
+                }
                 CrumbTarget::Automation(id) => self.reopen_automation_settings(*id, w, cx),
                 CrumbTarget::AutomationDetail(id) => self.open_automation(*id, w, cx),
                 CrumbTarget::AutomationResult {
@@ -1301,6 +1312,7 @@ mod tests {
             goal_id: 1,
             depends_on: vec![],
             space_name: String::new(),
+            goal_execution: crate::research::GoalExecutionState::Idle,
         });
         // The goal context resolves its child step's report.
         assert_eq!(

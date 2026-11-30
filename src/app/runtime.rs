@@ -1,6 +1,29 @@
 use super::*;
 
 impl TaskApp {
+    pub(crate) fn session_lease_dir(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .as_ref()
+            .map(|root| root.join("session-leases"))
+    }
+    pub(crate) fn run_event_dir(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .as_ref()
+            .map(|root| root.join("run-events"))
+    }
+    pub(crate) fn run_runtime_paths(&self, run_id: u64) -> Option<opencode::RunRuntimePaths> {
+        let root = self.workspace_root.as_ref()?;
+        Some(opencode::RunRuntimePaths {
+            run_id,
+            lease_dir: root.join("session-leases"),
+            event_dir: root.join("run-events"),
+        })
+    }
+    pub(crate) fn cleanup_run_event_files(&self, run_id: u64) {
+        if let Some(dir) = self.run_event_dir() {
+            opencode::cleanup_run_event_files(&dir, run_id);
+        }
+    }
     pub fn discovering_codex_models(&self) -> bool {
         self.codex_discovery.is_some()
     }
@@ -97,7 +120,11 @@ impl TaskApp {
         navigate: bool,
         cx: &mut Context<Self>,
     ) -> RunSubmission {
-        let awaiting_before = self.dispatch_awaiting.as_ref().map(|id| id.run_id);
+        let inflight_before: std::collections::BTreeSet<u64> = self
+            .dispatch_inflight
+            .values()
+            .map(|entry| entry.id.run_id)
+            .collect();
         if self.route_automation_task(id, cx) {
             return RunSubmission::Rejected;
         }
@@ -124,6 +151,24 @@ impl TaskApp {
             cx.notify();
             return RunSubmission::Rejected;
         }
+        // A live admission was accepted into the multi-entry inflight map but
+        // has not written the run record yet.
+        if let Some(accepted) = self
+            .dispatch_inflight
+            .values()
+            .find(|entry| !inflight_before.contains(&entry.id.run_id))
+        {
+            let submission = RunSubmission::PendingAdmission {
+                run_id: accepted.id.run_id,
+                automation_owned: self
+                    .store
+                    .task(id)
+                    .and_then(|task| task.automation_id)
+                    .is_some(),
+            };
+            cx.notify();
+            return submission;
+        }
         // A retained intent is not a failed task. Keep the caller waiting so a
         // topic queue does not pause and no "could not start" warning is shown.
         if self.dispatch_waiting.is_some() {
@@ -144,21 +189,6 @@ impl TaskApp {
                 cx.notify();
                 return submission;
             }
-        }
-        // A live admission was accepted but has not written the run record yet.
-        if let Some(awaiting) = self.dispatch_awaiting.as_ref()
-            && Some(awaiting.run_id) != awaiting_before
-        {
-            let submission = RunSubmission::PendingAdmission {
-                run_id: awaiting.run_id,
-                automation_owned: self
-                    .store
-                    .task(id)
-                    .and_then(|task| task.automation_id)
-                    .is_some(),
-            };
-            cx.notify();
-            return submission;
         }
         cx.notify();
         RunSubmission::Rejected
@@ -262,6 +292,14 @@ impl TaskApp {
             cx.notify();
             return None;
         }
+        let request_id = run.planning_owner.as_ref().map(|owner| owner.request_id);
+        if self.dispatch_inflight.values().any(|entry| {
+            entry.task_id == run.task_id
+                && entry.project_plan == run.project_plan
+                && (run.project_plan.is_none() || entry.request_id == request_id)
+        }) {
+            return None;
+        }
         if self.store.runs().iter().any(|r| {
             r.task_id == run.task_id
                 && r.project_plan == run.project_plan
@@ -271,6 +309,15 @@ impl TaskApp {
                 && matches!(r.status.as_str(), "Queued" | "Running" | "Cancelling")
         }) {
             return None;
+        }
+        let inflight_max = self
+            .dispatch_inflight
+            .values()
+            .map(|entry| entry.id.run_id)
+            .max()
+            .unwrap_or(0);
+        if run.id <= inflight_max {
+            run.id = inflight_max.saturating_add(1);
         }
         if run.project_plan.is_none() {
             run.workspace_source = match self.store.workspace_source(run.task_id) {
@@ -600,46 +647,47 @@ impl TaskApp {
                 } else if research_full {
                     return false;
                 }
-                // Research topic FIFO never counts automation periods: their
-                // own periods are isolated and gated only by the automation pool.
+                // Research pool policy: cross-Topic concurrency with intra-Topic FIFO
+                // for standalone persisted Active goals (not scheduled by TodoBatch).
+                // Independent steps inside the same Goal may fan out concurrently.
                 if candidate.project_plan.is_none() && !automation_owned {
-                    let topic = self.store.execution_topic(candidate.task_id);
-                    if self
-                        .active_runs
-                        .iter()
-                        .filter_map(|active| {
-                            self.store.runs().iter().find(|run| run.id == active.id)
-                        })
-                        .chain(self.store.runs().iter().filter(|run| {
-                            run.status == "Recovering" && self.store.is_recovery_candidate(run)
-                        }))
-                        .filter(|run| run.automation_occurrence_id.is_none())
-                        .any(|run| {
-                            run.project_plan.is_none()
-                                && self.store.execution_topic(run.task_id) != topic
-                        })
+                    let candidate_goal = self
+                        .store
+                        .owning_research_goal(candidate.task_id)
+                        .unwrap_or(candidate.task_id);
+                    let owned_by_batch = self.todo_batch.as_ref().is_some_and(|batch| {
+                        batch.state != crate::batch::BatchState::Finished
+                            && batch.contains_pending(candidate_goal)
+                    });
+                    if !owned_by_batch
+                        && self.store.goal_execution_state(candidate_goal).is_active()
                     {
-                        return false;
-                    }
-                    let front = self
-                        .todo_batch
-                        .as_ref()
-                        .and_then(|batch| batch.pending_topics(&self.store).first().copied())
-                        .or_else(|| {
-                            self.queued_runs
+                        let topic = self.store.execution_topic(candidate.task_id);
+                        if !self.store.goal_is_active_topic_head(candidate_goal)
+                            || self
+                                .active_runs
                                 .iter()
-                                .filter_map(|(id, _)| {
-                                    self.store.runs().iter().find(|run| {
-                                        run.id == *id
-                                            && run.project_plan.is_none()
-                                            && run.automation_occurrence_id.is_none()
-                                    })
+                                .filter_map(|active| {
+                                    self.store.runs().iter().find(|run| run.id == active.id)
                                 })
-                                .next()
-                                .map(|run| self.store.execution_topic(run.task_id))
-                        });
-                    if front.is_some_and(|front| front != topic) {
-                        return false;
+                                .chain(self.store.runs().iter().filter(|run| {
+                                    run.status == "Recovering"
+                                        && self.store.is_recovery_candidate(run)
+                                }))
+                                .filter(|run| run.automation_occurrence_id.is_none())
+                                .any(|run| {
+                                    let run_goal = self
+                                        .store
+                                        .owning_research_goal(run.task_id)
+                                        .unwrap_or(run.task_id);
+                                    run.project_plan.is_none()
+                                        && self.store.execution_topic(run.task_id) == topic
+                                        && run_goal != candidate_goal
+                                        && self.store.goal_execution_state(run_goal).is_active()
+                                })
+                        {
+                            return false;
+                        }
                     }
                 }
                 if candidate.auto_retry_attempt > 0 {
@@ -909,9 +957,10 @@ impl TaskApp {
                 self.queued_runs.insert(0, (id, request.files));
                 break;
             }
+            let runtime = self.run_runtime_paths(id);
             let started = match self.store.runs()[index].agent.as_str() {
-                "Codex" => crate::codex::start(request),
-                "OpenCode" => opencode::start(request),
+                "Codex" => crate::codex::start_with_runtime(request, runtime),
+                "OpenCode" => opencode::start_with_runtime(request, false, runtime),
                 agent => Err(format!("Unsupported agent: {agent}")),
             };
             match started {
@@ -962,18 +1011,29 @@ impl TaskApp {
                 run.status = "Cancelling".into();
                 run.logs.push("[run] Cancellation requested".into());
             }
-        } else if self
+        } else if let Some(recovering_run) = self
             .store
             .runs()
             .iter()
-            .find(|run| run.id == id)
-            .is_some_and(|run| run.status == "Recovering")
+            .find(|run| run.id == id && run.status == "Recovering")
+            .cloned()
         {
+            let executable = PathBuf::from(self.store.agent_path(&recovering_run.agent));
+            let lease_dir = self.session_lease_dir();
+            let event_dir = self.run_event_dir();
+            std::thread::spawn(move || {
+                let _ = opencode::terminate_detached_session(
+                    &executable,
+                    &recovering_run,
+                    lease_dir.as_deref(),
+                    event_dir.as_deref(),
+                );
+            });
             if let Some(run) = self.store.run_mut(id) {
                 run.status = "Cancelled".into();
                 run.ended_at = Some(opencode::timestamp());
                 run.logs.push(
-                    "[run] Stop requested for a recovered session; the external process may finish separately."
+                    "[run] Stop requested for a recovered session; terminating the detached process group."
                         .into(),
                 );
             }
@@ -1101,6 +1161,7 @@ impl TaskApp {
             self.complete_research_run(id, cx);
         }
         self.advance_todo_batch(cx);
+        self.advance_active_goals(cx);
         self.dispatch_runs(cx);
         self.poll_report_publishing(cx);
         self.poll_notifications(cx);

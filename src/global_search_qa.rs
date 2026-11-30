@@ -191,6 +191,7 @@ fn automation_period(store: &mut Store, automation: u64) -> (u64, u64) {
         goal_id: goal,
         depends_on: vec![],
         space_name: "qa".into(),
+        goal_execution: crate::research::GoalExecutionState::Idle,
     });
     let mut run = store.prepare_run(task).unwrap();
     run.automation_occurrence_id = Some(41);

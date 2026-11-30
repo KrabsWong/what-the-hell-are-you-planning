@@ -1,5 +1,5 @@
 use crate::{
-    app::{Scope, TaskApp},
+    app::TaskApp,
     batch::{BatchState, TodoBatch},
     controls::*,
     research::ResearchKind,
@@ -122,6 +122,15 @@ impl TaskApp {
         let batch = self.todo_batch.as_mut().unwrap();
         let mut added = 0;
         for id in items {
+            // Persist per-goal Active control intent with monotonic queue_seq
+            // so execution survives independent pause/resume across topics.
+            if !self.store.goal_execution_state(id).is_active() {
+                let seq = self.store.next_goal_queue_seq();
+                self.store.set_goal_execution_state(
+                    id,
+                    crate::research::GoalExecutionState::Active { queue_seq: seq },
+                );
+            }
             if batch.contains_pending(id) {
                 continue;
             }
@@ -192,11 +201,78 @@ impl TaskApp {
         self.stop_recovery_queue();
         if let Some(batch) = &mut self.todo_batch {
             if batch.state == BatchState::Running {
+                let pending_goals: Vec<u64> = batch
+                    .items
+                    .iter()
+                    .copied()
+                    .filter(|id| batch.contains_pending(*id))
+                    .collect();
                 batch.state = BatchState::Paused(
                     "Paused. Already submitted tasks will finish; no new steps will start.".into(),
                 );
+                for goal in pending_goals {
+                    self.store.set_goal_execution_state(
+                        goal,
+                        crate::research::GoalExecutionState::Paused {
+                            reason: crate::research::GoalPauseReason::User,
+                        },
+                    );
+                }
             }
         }
+        cx.notify();
+    }
+
+    /// Gracefully pause a single research goal without affecting other
+    /// concurrent topics or goals. Running steps finish and keep their results.
+    pub fn pause_goal(&mut self, goal: u64, cx: &mut Context<Self>) {
+        if self.store.task(goal).is_none() || self.store.task_is_archived(goal) {
+            return;
+        }
+        self.store.set_goal_execution_state(
+            goal,
+            crate::research::GoalExecutionState::Paused {
+                reason: crate::research::GoalPauseReason::User,
+            },
+        );
+        self.toast = "Goal paused · running steps will finish; no new steps will start".into();
+        self.persist_if_changed(true);
+        cx.notify();
+    }
+
+    /// Stop a single research goal by cancelling its active, queued, inflight,
+    /// and recovering runs while leaving unrelated concurrent goals untouched.
+    pub fn stop_goal(&mut self, goal: u64, cx: &mut Context<Self>) {
+        let children = self.store.research_children(goal);
+        let run_ids: Vec<u64> = self
+            .store
+            .runs()
+            .iter()
+            .filter(|run| {
+                run.project_plan.is_none()
+                    && (run.task_id == goal || children.contains(&run.task_id))
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .map(|run| run.id)
+            .collect();
+        let inflight_ids: Vec<u64> = self
+            .dispatch_inflight
+            .values()
+            .filter(|entry| {
+                entry.project_plan.is_none()
+                    && (entry.task_id == goal || children.contains(&entry.task_id))
+            })
+            .map(|entry| entry.id.run_id)
+            .collect();
+        self.store
+            .set_goal_execution_state(goal, crate::research::GoalExecutionState::Idle);
+        for id in run_ids.into_iter().chain(inflight_ids) {
+            self.cancel_run_id(id, cx);
+        }
+        self.persist_if_changed(true);
         cx.notify();
     }
     pub fn resume_todo_batch(&mut self, cx: &mut Context<Self>) {
@@ -254,9 +330,25 @@ impl TaskApp {
             if !matches!(batch.state, BatchState::Paused(_)) {
                 return;
             }
+            let pending_goals: Vec<u64> = batch
+                .items
+                .iter()
+                .copied()
+                .filter(|id| batch.contains_pending(*id))
+                .collect();
             batch.state = BatchState::Running;
+            for goal in pending_goals {
+                if !self.store.goal_execution_state(goal).is_active() {
+                    let seq = self.store.next_goal_queue_seq();
+                    self.store.set_goal_execution_state(
+                        goal,
+                        crate::research::GoalExecutionState::Active { queue_seq: seq },
+                    );
+                }
+            }
         }
         self.advance_todo_batch(cx);
+        self.advance_active_goals(cx);
         self.start_pump(cx);
     }
     pub fn cancel_todo_batch(&mut self, cx: &mut Context<Self>) {
@@ -279,6 +371,12 @@ impl TaskApp {
             .filter(|id| self.active_runs.iter().any(|active| active.id == *id))
             .collect();
         if let Some(batch) = self.todo_batch.take() {
+            for goal in &batch.items {
+                if self.store.goal_execution_state(*goal).is_active() {
+                    self.store
+                        .set_goal_execution_state(*goal, crate::research::GoalExecutionState::Idle);
+                }
+            }
             for id in batch.run_ids.keys() {
                 self.cancel_run_id(*id, cx);
             }
@@ -391,9 +489,14 @@ impl TaskApp {
                 };
                 if self.store.goal_tasks_complete(item) {
                     self.store.sync_goal_progress(item);
+                    self.store
+                        .set_goal_execution_state(item, crate::research::GoalExecutionState::Idle);
                     let batch = self.todo_batch.as_mut().unwrap();
                     batch.done_items.push(item);
                     batch.completed = batch.done_items.len();
+                    continue;
+                }
+                if self.store.goal_execution_state(item).is_paused() {
                     continue;
                 }
                 if stage == crate::domain::Stage::InProgress {
@@ -576,7 +679,101 @@ impl TaskApp {
             batch.failed_tasks.push(run.task_id);
         }
         self.advance_todo_batch(cx);
+        self.advance_active_goals(cx);
         true
+    }
+
+    /// Persisted per-goal scheduler: drives all `Active` Topic Heads
+    /// concurrently across Topics (FIFO within each Topic), enforces Option A
+    /// steady failure isolation (drain running siblings before entering
+    /// `Attention`), and isolates errors to the owning goal without pausing
+    /// unrelated concurrent goals.
+    pub(crate) fn advance_active_goals(&mut self, cx: &mut Context<Self>) {
+        if !self.storage_error.is_empty() {
+            return;
+        }
+        let heads = self.store.active_goal_topic_heads();
+        for goal in heads {
+            // If `todo_batch` is actively driving this exact goal right now,
+            // let `advance_todo_batch` handle its submission to avoid duplicate
+            // tracking, while still driving all other concurrent Topic Heads.
+            let owned_by_batch = self.todo_batch.as_ref().is_some_and(|batch| {
+                batch.state != BatchState::Finished && batch.contains_pending(goal)
+            });
+            if self.store.goal_tasks_complete(goal) {
+                self.store.sync_goal_progress(goal);
+                self.store
+                    .set_goal_execution_state(goal, crate::research::GoalExecutionState::Idle);
+                continue;
+            }
+            // Option A steady failure isolation: if any step failed terminally,
+            // stop admitting new steps for this goal; once running siblings
+            // drain, transition this goal to Attention.
+            if let Some((failed_step, reason)) = self.store.goal_has_terminal_failure(goal) {
+                let has_inflight_sibling = self.dispatch_inflight.values().any(|entry| {
+                    entry.project_plan.is_none()
+                        && self.store.owning_research_goal(entry.task_id) == Some(goal)
+                });
+                if !self.goal_busy(goal) && !has_inflight_sibling {
+                    self.store.set_goal_execution_state(
+                        goal,
+                        crate::research::GoalExecutionState::Attention {
+                            failed_step: Some(failed_step),
+                            reason,
+                        },
+                    );
+                }
+                continue;
+            }
+            if owned_by_batch {
+                continue;
+            }
+            // Hydrate lazy dependency bodies before strict admission checks.
+            let pending_bodies: Vec<u64> = self
+                .store
+                .research_children(goal)
+                .into_iter()
+                .filter_map(|step| self.store.research_result_body_pending(step))
+                .collect();
+            if !pending_bodies.is_empty() {
+                for run_id in pending_bodies {
+                    let _ = self.request_run_body(run_id);
+                }
+                continue;
+            }
+            let Ok(candidates) = self.store.ready_research_tasks(goal) else {
+                continue;
+            };
+            for step_id in candidates {
+                let already_inflight = self.dispatch_inflight.values().any(|entry| {
+                    entry.project_plan.is_none() && entry.task_id == step_id
+                });
+                if self.task_running(step_id) || already_inflight {
+                    continue;
+                }
+                match self.start_run_background_submission(step_id, cx) {
+                    crate::app::RunSubmission::Dispatched(_)
+                    | crate::app::RunSubmission::PendingAdmission { .. } => {}
+                    crate::app::RunSubmission::Rejected => {
+                        let reason = if self.error.is_empty() {
+                            "The step could not be queued. Review this step and continue."
+                                .to_string()
+                        } else {
+                            self.error.clone()
+                        };
+                        // Pause only this goal, never unrelated concurrent goals.
+                        self.store.set_goal_execution_state(
+                            goal,
+                            crate::research::GoalExecutionState::Paused {
+                                reason: crate::research::GoalPauseReason::Storage(reason.clone()),
+                            },
+                        );
+                        self.task_start_feedback = Some((step_id, reason));
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     pub fn todo_batch_action(&self, project: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -637,13 +834,6 @@ impl TaskApp {
                 )
             }
             BatchState::Finished => {}
-        }
-        if project.is_some() {
-            actions = actions.child(
-                quiet_button("view-todo-batch", "Progress")
-                    .icon(assets::IconName::ArrowRight)
-                    .on_click(cx.listener(|this, _, w, cx| this.navigate(Scope::All, w, cx))),
-            );
         }
         actions = actions.child(
             if batch.state == BatchState::Finished {

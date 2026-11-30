@@ -236,9 +236,7 @@ fn history_dialog(root: &Path, mode: Appearance, width: f32, height: f32) {
         cx.notify();
     });
     cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("previous-versions-open", cx);
-        w.render_frame(cx);
+        open_version_history_from_menu(w, cx);
         w.find("previous-versions");
         assert_eq!(app.read(cx).previous_version_entries(goal).len(), 4);
         let sibling = w
@@ -324,9 +322,7 @@ fn archived_history_dialog(root: &Path) {
         cx.notify();
     });
     cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("previous-versions-open", cx);
-        w.render_frame(cx);
+        open_version_history_from_menu(w, cx);
         w.find("previous-versions");
         let entries = app.read(cx).previous_version_entries(goal);
         assert_eq!(entries.len(), steps.len());
@@ -399,9 +395,7 @@ fn archived_changed_history_dialog(root: &Path) {
         cx.notify();
     });
     cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("previous-versions-open", cx);
-        w.render_frame(cx);
+        open_version_history_from_menu(w, cx);
         click_in(
             w,
             cx,
@@ -529,9 +523,7 @@ fn long_history_dialog(root: &Path, mode: Appearance, width: f32, height: f32) {
         cx.notify();
     });
     cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("previous-versions-open", cx);
-        w.render_frame(cx);
+        open_version_history_from_menu(w, cx);
         w.find("previous-versions");
         assert_eq!(app.read(cx).previous_version_entries(goal).len(), 6);
 
@@ -724,6 +716,21 @@ fn long_history_dialog(root: &Path, mode: Appearance, width: f32, height: f32) {
         .unwrap();
 }
 
+fn open_version_history_from_menu(w: &mut Window, cx: &mut App) {
+    w.render_frame(cx);
+    w.click("task-actions-menu", cx);
+    w.render_frame(cx);
+    let item = w
+        .within("popup-menu")
+        .find_by_label("Version history")
+        .path()
+        .last()
+        .cloned()
+        .unwrap();
+    w.within("popup-menu").click(item, cx);
+    w.render_frame(cx);
+}
+
 fn focus_inside(w: &mut Window, scope: &'static str) -> bool {
     w.within(scope)
         .elements()
@@ -805,7 +812,7 @@ fn keyboard_dialogs(root: &Path) {
         app.update(cx, |app, cx| app.open_task(goal, w, cx));
         w.render_frame(cx);
         let opener = w.focused(cx);
-        w.click("previous-versions-open", cx);
+        app.update(cx, |app, cx| app.open_previous_versions(goal, w, cx));
         w.render_frame(cx);
         let modal = app.read(cx).dialog_first_focus.clone();
         assert_eq!(
@@ -821,7 +828,7 @@ fn keyboard_dialogs(root: &Path) {
         );
         assert_eq!(w.focused(cx), opener, "Enter Close returns the opener");
         assert_eq!(app.read(cx).selected(), Some(goal));
-        w.click("previous-versions-open", cx);
+        app.update(cx, |app, cx| app.open_previous_versions(goal, w, cx));
         w.render_frame(cx);
         assert_eq!(
             w.focused(cx),

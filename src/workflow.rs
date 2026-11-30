@@ -99,7 +99,8 @@ impl Store {
             })
             .and_then(|_| self.automation_execution_eligibility(id));
         let automation_step = eligibility.is_some();
-        let ordinary_submitted = batch.is_some_and(|b| b.contains_pending(goal))
+        let ordinary_submitted = self.goal_execution_state(goal).is_active()
+            || batch.is_some_and(|b| b.contains_pending(goal))
             || self.runs().iter().any(|r| {
                 r.project_plan.is_none()
                     && matches!(
@@ -219,9 +220,31 @@ impl Store {
                     )
                 })
                 .unwrap_or_else(|| execution.hint().into())
+        } else if execution == Paused {
+            match self.goal_execution_state(goal) {
+                crate::research::GoalExecutionState::Paused {
+                    reason: crate::research::GoalPauseReason::Restarted,
+                } => "Paused after app restart. Resume when ready; completed results are kept."
+                    .into(),
+                crate::research::GoalExecutionState::Paused {
+                    reason: crate::research::GoalPauseReason::User,
+                } => "Paused by user. Resume when ready; completed results are kept.".into(),
+                crate::research::GoalExecutionState::Paused {
+                    reason: crate::research::GoalPauseReason::Storage(detail),
+                } => format!("Paused after a local storage error: {detail}"),
+                _ => execution.hint().into(),
+            }
         } else if execution == Blocked {
-            self.step_block_reason(id)
-                .unwrap_or_else(|| execution.hint().into())
+            if let crate::research::GoalExecutionState::Attention { reason, .. } =
+                self.goal_execution_state(goal)
+                && goal == id
+                && !reason.trim().is_empty()
+            {
+                reason
+            } else {
+                self.step_block_reason(id)
+                    .unwrap_or_else(|| execution.hint().into())
+            }
         } else if execution == Stage(crate::domain::Stage::InProgress) {
             "No active run. Open the task to submit execution or review its result.".into()
         } else if execution == Stage(crate::domain::Stage::Review) {

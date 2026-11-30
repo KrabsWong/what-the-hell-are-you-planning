@@ -478,15 +478,21 @@ impl TaskApp {
             } else {
                 None
             });
+        let format_topic_label = |t: &crate::domain::Topic| {
+            let prefix = if t.replanned_from.is_some() {
+                "Copy · "
+            } else {
+                ""
+            };
+            format!(
+                "{prefix}{}{}",
+                t.display_name(),
+                if t.archived { " (archived)" } else { "" }
+            )
+        };
         let title = selected
             .and_then(|id| self.store.topics().iter().find(|t| t.id == id))
-            .map(|t| {
-                format!(
-                    "{}{}",
-                    t.display_name(),
-                    if t.archived { " (archived)" } else { "" }
-                )
-            })
+            .map(format_topic_label)
             .unwrap_or(if goal.is_some() {
                 "Choose a topic".into()
             } else {
@@ -497,8 +503,18 @@ impl TaskApp {
             .topics()
             .iter()
             .filter(|t| t.project_id == project && !t.archived && t.automation_id.is_none())
-            .map(|t| (Some(t.id), t.display_name()))
+            .map(|t| (Some(t.id), format_topic_label(t)))
             .collect();
+        let goal_locked_by_run = goal.is_some_and(|id| {
+            self.goal_busy(id) || self.store.goal_execution_state(id).is_active()
+        });
+        let goal_archived =
+            goal.is_some_and(|id| self.store.task(id).is_some_and(|t| t.archived));
+        let tooltip_text = if goal_locked_by_run {
+            "Pause or finish this goal before moving it to another topic.".to_string()
+        } else {
+            title.clone()
+        };
         let entity = cx.entity().downgrade();
         quiet_button(
             if goal.is_some() {
@@ -512,9 +528,9 @@ impl TaskApp {
         .h(px(28.))
         .max_w(px(164.))
         .min_w_0()
-        .tooltip(crate::i18n::tr(title.clone()))
+        .tooltip(crate::i18n::tr(tooltip_text))
         .accessibility_label(crate::i18n::tr(title.clone()))
-        .disabled(goal.is_some_and(|id| self.store.task(id).is_some_and(|t| t.archived)))
+        .disabled(goal_archived || goal_locked_by_run)
         .dropdown_menu(move |mut menu, _, _| {
             for (id, name) in (if goal.is_none() {
                 vec![(None, "Propose a new topic".to_string())]
@@ -525,32 +541,34 @@ impl TaskApp {
             .chain(topics.clone())
             {
                 let entity = entity.clone();
-                menu = menu.item(PopupMenuItem::new(crate::i18n::tr(name)).on_click(
-                    move |_, _, cx| {
-                        let _ = entity.update(cx, |a, cx| {
-                            if let Some(goal) = goal {
-                                a.apply_domain_command_undoable(
-                                    crate::scoped_domain::DomainCommand::GoalTopic {
-                                        goal,
-                                        topic: id,
-                                    },
-                                    "Topic updated",
-                                    cx,
-                                );
-                            } else {
-                                a.research_topic = id;
-                                cx.notify();
-                            }
-                        });
-                    },
-                ));
+                menu = menu.item(
+                    PopupMenuItem::new(crate::i18n::tr(name))
+                        .checked(selected == id)
+                        .on_click(move |_, _, cx| {
+                            let _ = entity.update(cx, |a, cx| {
+                                if let Some(goal) = goal {
+                                    a.apply_domain_command_undoable(
+                                        crate::scoped_domain::DomainCommand::GoalTopic {
+                                            goal,
+                                            topic: id,
+                                        },
+                                        "Topic updated",
+                                        cx,
+                                    );
+                                } else {
+                                    a.research_topic = id;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
             }
             menu
         })
         .into_any_element()
     }
 
-    fn topic_plan_action(&self, topic: u64, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn topic_plan_action(&self, topic: u64, cx: &mut Context<Self>) -> AnyElement {
         if self.store.can_replan_topic(topic) {
             return button("replan-topic", "Replan")
                 .on_click(cx.listener(move |a, _, w, cx| a.open_topic_replan(topic, w, cx)))
@@ -607,6 +625,17 @@ impl TaskApp {
 
     pub(crate) fn topic_sidebar_row(&self, topic: &Topic, cx: &mut Context<Self>) -> AnyElement {
         let id = topic.id;
+        let single_goal = {
+            let mut roots = self.store.tasks().iter().filter(|t| {
+                t.parent_id.is_none()
+                    && !self.store.task_is_archived(t.id)
+                    && t.topic_id == Some(id)
+            });
+            match (roots.next(), roots.next()) {
+                (Some(goal), None) => Some(goal.id),
+                _ => None,
+            }
+        };
         let active = self.scope() == Scope::Topic(id)
             || self
                 .selected()
@@ -614,6 +643,7 @@ impl TaskApp {
                 .and_then(|id| self.store.task_topic(id))
                 .is_some_and(|t| t.id == id);
         let status = self.store.topic_intake_status(id);
+        let goal_execution = single_goal.map(|gid| self.display_task_status(gid).execution);
         let description = format!(
             "{}{}{}",
             if topic.replanned_from.is_some() {
@@ -647,6 +677,14 @@ impl TaskApp {
                             .w_full()
                             .min_w_0()
                             .gap_1()
+                            .when_some(
+                                goal_execution.filter(|exec| exec.shows_dot()),
+                                |d, exec| {
+                                    d.child(
+                                        exec.compact_icon_view(format!("topic-state-icon-{id}"), cx),
+                                    )
+                                },
+                            )
                             .when(topic.replanned_from.is_some(), |d| {
                                 d.child(topic_copy_tag(format!("topic-copy-{id}"), cx))
                             })
@@ -663,7 +701,13 @@ impl TaskApp {
                                     .map(observed),
                             ),
                     )
-                    .on_click(cx.listener(move |a, _, w, cx| a.navigate(Scope::Topic(id), w, cx))),
+                    .on_click(cx.listener(move |a, _, w, cx| {
+                        if let Some(goal_id) = single_goal {
+                            a.request_task_result_first(goal_id, w, cx);
+                        } else {
+                            a.navigate(Scope::Topic(id), w, cx);
+                        }
+                    })),
             )
             .child(
                 tool_icon(

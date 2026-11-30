@@ -301,7 +301,14 @@ fn open_task_editor(w: &mut Window, cx: &mut App, id: u64) {
     w.render_frame(cx);
     w.click("task-actions-menu", cx);
     w.render_frame(cx);
-    w.within("popup-menu").click(0usize, cx);
+    let item = w
+        .within("popup-menu")
+        .find_by_label("Edit task")
+        .path()
+        .last()
+        .cloned()
+        .unwrap();
+    w.within("popup-menu").click(item, cx);
     w.render_frame(cx);
 }
 
@@ -482,7 +489,14 @@ pub fn run() {
         w.render_frame(cx);
         w.click("task-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(0usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Edit task")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         w.click("draft-title", cx);
         w.input(" changed", cx);
@@ -517,7 +531,14 @@ pub fn run() {
         w.render_frame(cx);
         w.click("task-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(0usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Edit task")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         w.click("draft-title", cx);
         w.input(" saved", cx);
@@ -1155,7 +1176,14 @@ fn size_theme_pass(
         w.render_frame(cx);
         w.click("task-actions-menu", cx);
         w.render_frame(cx);
-        w.within("popup-menu").click(0usize, cx);
+        let item = w
+            .within("popup-menu")
+            .find_by_label("Edit task")
+            .path()
+            .last()
+            .cloned()
+            .unwrap();
+        w.within("popup-menu").click(item, cx);
         w.render_frame(cx);
         w.click("draft-title", cx);
         w.input(" narrow", cx);

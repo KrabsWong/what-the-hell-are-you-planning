@@ -1569,6 +1569,10 @@ fn seed_metadata(transaction: &rusqlite::Transaction<'_>, store: &Store) -> Resu
             serde_json::to_value(store.automation_schema_version()),
         ),
         (
+            crate::legacy_execution_migration::EXECUTION_STATE_VERSION_META_KEY,
+            serde_json::to_value(crate::legacy_execution_migration::CURRENT_EXECUTION_STATE_VERSION),
+        ),
+        (
             "report_publishing",
             serde_json::to_value(&store.report_publishing()),
         ),

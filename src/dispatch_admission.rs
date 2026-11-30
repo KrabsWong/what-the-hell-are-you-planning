@@ -1087,6 +1087,7 @@ impl DispatchAdmissionAdapter {
         if changes.is_empty() && metadata.is_empty() {
             return Err("live save group is empty".into());
         }
+        self.retry_live_group();
         if let Some((_, pending_epoch)) = &self.live_retained {
             return Err(format!(
                 "a previous live save group is retained (epoch {pending_epoch})"

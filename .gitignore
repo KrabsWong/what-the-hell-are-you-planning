@@ -6,6 +6,8 @@
 .DS_Store
 .wrangler/
 services/remote-sync/.wrangler/
+__pycache__/
+*.py[cod]
 
 # Local credentials and workspace data
 .env

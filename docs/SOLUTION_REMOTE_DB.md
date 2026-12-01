@@ -23,7 +23,7 @@ A read-only inspection of the live production workspace (`workspace/workspace.sq
 Three findings drive this design:
 
 1. **Verbose streaming logs dominate database size**: `src/opencode.rs` and `src/codex.rs` emit `Event::Log` for every `tool_use` input/output (clipped at 8,000 chars), `reasoning` trace, duplicate `text` output, and `step_start`/`step_finish` marker, and `src/app/mod.rs::record_events` retains up to 2,000 log lines per `AgentRun`. As a result, `runs` consumes 50.92 MiB (85.8% of the entire database) and its largest row (678.9 KiB) already approaches Cloudflare D1's 1 MB row/parameter ceiling.
-2. **Core domain state is manageable**: At design time, excluding streaming logs, the structured workspace—including 279 lazy-loaded report bodies in `run_bodies`—was estimated at roughly **7–8 MiB**. The migrated production snapshot actually totals **20.5 MB** of table payload, still under 5% of Cloudflare D1's 500 MB free single-database limit.
+2. **Core domain state is manageable**: At design time, excluding streaming logs, the structured workspace—including 279 lazy-loaded report bodies in `run_bodies`—was estimated at roughly **7–8 MiB**. After merging the secondary Mac workspace and compacting terminal/superseded run prompts, the live production D1 `database_size` is **32,296,960 bytes (~30.8 MiB)** (with `runs` payload at 10,022,391 bytes), still well under Cloudflare D1's 500 MB free single-database limit.
 3. **Direct cloud-primary fits the operator's workflow**: Rather than maintaining two diverging SQLite databases with offline conflict-resolution/CRDT sync (Local-First), the operator wants **Cloudflare D1 + R2 to be the single remote source of truth**, seeded via a one-time migration of existing local data. Because Cloudflare D1 exposes no raw TCP database port and is accessed exclusively over HTTPS through Cloudflare Workers, routing the Worker API behind **Tencent Cloud EdgeOne** provides low-latency dynamic acceleration for mainland China clients without custom TCP tunneling.
 
 ## Goals / Non-goals
@@ -145,7 +145,13 @@ Code inspection across `src/` shows that `AgentRun.logs` mixes 99% verbose strea
 3. **Browser handoff coordination** (`src/research.rs:895-908`): checks `run.logs` for `research::BROWSER_HANDOFF_LOG` so queued steps under the same Goal do not reopen the browser.
 4. **Historical report regeneration** (`src/research.rs:1452-1456`): checks `[research] Regenerating report from run #`.
 
-Log slimming preserves all four domain signals but does not make `runs` small enough by itself: the original production `runs` payload was 15,478,139 bytes, dominated by `prompt` (12,844,181), `input_signature` (1,157,513) and `sources` (816,939); retained logs were only 123,070 bytes. Prompt compaction addresses the remaining dominant field while retaining the states that still need the exact agent input.
+Log slimming preserves all four domain signals but does not make `runs` small enough by itself: the pre-merge production `runs` payload was 15,478,139 bytes, dominated by `prompt` (12,844,181), `input_signature` (1,157,513) and `sources` (816,939), while retained logs were only 123,070 bytes. Prompt compaction addresses the remaining dominant field while retaining the states that still need the exact agent input (reducing total prompt bytes in the merged production snapshot to 5,175,130 bytes and `runs` payload to 10,022,391 bytes).
+
+#### Run log slimming
+
+- **Adapter filtering (`src/opencode.rs`, `src/codex.rs`)**: Stop emitting `Event::Log` for `tool_use` / `tool` payloads, `reasoning` traces, `step_start` / `step_finish` markers, and raw `text` blocks (already carried in `Event::Text`).
+- **Retention cap (`src/app/mod.rs::record_events`)**: Retain at most **16 log entries per run**, each clipped to **500 Unicode characters** (so the UTF-8 worst case exceeds 8 KiB; typical logs stay under 1 KiB). Accept only lifecycle, error and handoff prefixes: `[error]`, `[stream error]`, `[stderr]`, `[retry]`, `[fallback]`, `[browser]`, `[browser-handoff]`, `[research]`, `[automation]`, `[process]`, `[interrupted]`, `[recovery]`, `[workspace]`, `[run]`.
+- **Deep local diagnostics (optional)**: Raw CLI transcripts remain owned by `opencode` / `codex` under `run.session_id` on the device that ran the step.
 
 #### Run prompt retention policy
 
@@ -175,10 +181,6 @@ Implementation:
 - `script/migrate_remote_db.py` applies the same predicate, including the per-task latest-attempt lookup, so re-migration cannot reintroduce terminal or superseded prompts.
 - Regression coverage lives in `src/domain/tests.rs`, `src/sqlite_v4.rs`, `src/remote_storage.rs` and `script/test_migrate_remote_db.py`, covering retained latest Failed/Interrupted/Queued/Running/Advise prompts and cleared terminal or superseded prompts.
 
-- **Adapter filtering (`src/opencode.rs`, `src/codex.rs`)**: Stop emitting `Event::Log` for `tool_use` / `tool` payloads, `reasoning` traces, `step_start` / `step_finish` markers, and raw `text` blocks (already carried in `Event::Text`).
-- **Retention cap (`src/app/mod.rs::record_events`)**: Retain at most **16 log entries per run**, each clipped to **500 Unicode characters** (so the UTF-8 worst case exceeds 8 KiB; typical logs stay under 1 KiB). Accept only lifecycle, error and handoff prefixes: `[error]`, `[stream error]`, `[stderr]`, `[retry]`, `[fallback]`, `[browser]`, `[browser-handoff]`, `[research]`, `[automation]`, `[process]`, `[interrupted]`, `[recovery]`, `[workspace]`, `[run]`.
-- **Deep local diagnostics (optional)**: Raw CLI transcripts remain owned by `opencode` / `codex` under `run.session_id` on the device that ran the step.
-
 ### 3. Removal of the Technical details UI
 
 Removing **Technical details** simplifies the interface in line with `PRODUCT.md` ("Default pages foreground tasks, progress, results and the next step"):
@@ -200,7 +202,7 @@ Removing **Technical details** simplifies the interface in line with `PRODUCT.md
 - **Automation period deduplication & non-blocking UI**: Before starting a scheduled period, a device acquires a D1 lease via `POST /v1/leases/acquire` on a background executor thread (never blocking GPUI UI frames), renews active leases every 600 seconds while tracked (even if no future schedule is due), and releases leases when an occurrence finishes, is interrupted, or disappears. When another device already holds the lease, the peer skips local execution without writing a conflicting `automation` mutation to D1. A conditional `INSERT ... ON CONFLICT ... WHERE expires_at <= now OR device_id = self` guarantees a single holder, so two open laptops never execute the same scheduled occurrence twice.
 - **Non-blocking attachment caching**: `upload_imported_attachment` checks `HEAD /v1/attachments/:sha256` before `PUT`, and `ensure_remote_attachment` checks both `attachments/<name>` and the content-addressed `cache/attachments/{sha256}.{ext}` cache before hitting R2. UI attachment preview rendering uses local-only disk/cache resolution (`resolve_local`) and spawns deduplicated background fetches with backoff when remote images are not yet cached locally.
 - **Scaling past 500 MB (Cloudflare D1 Free Tier headroom)**:
-  - The migrated production snapshot is 20,521,189 bytes (~19.6 MiB) of table payload, leaving more than 470 MB of headroom in one database.
+  - After merging the secondary Mac workspace and compacting terminal/superseded run prompts, the live production D1 `database_size` is 32,296,960 bytes (~30.8 MiB), leaving more than 465 MB of headroom in one database.
   - If a single D1 database ever approaches ~400 MB, Cloudflare's Free tier permits **10 D1 databases (5 GB total)**. Workers can bind a secondary archive DB (`DB_ARCHIVE_1`) for older `run_bodies` and `server_commits` transparently behind `GET /v1/runs/:id/body`, or the operator can upgrade to Workers Paid ($5/month) for 10 GB per database with zero code changes.
 
 ## Interface contract
@@ -391,9 +393,9 @@ All endpoints require `Authorization: Bearer <API_TOKEN>` (except `/v1/health` r
 
 1. **Read-only local input**: Open `workspace/workspace.sqlite3` in read-only mode (refuse if an active app lock exists) and walk `attachments/`. Never modify or delete local files during migration.
 2. **Attachment migration (R2 first)**: For every referenced attachment, read bytes, compute/verify `content_sha256`, call `HEAD /v1/attachments/:sha256`, and upload missing blobs via `PUT /v1/attachments/:sha256`.
-3. **Payload sanitization & log slimming**:
+3. **Payload sanitization, log slimming & prompt compaction**:
    - Strip machine-local settings (`opencode_path`, `last_active_project`, `appearance`, `liquid_glass`, `interface_language`) from `meta`.
-   - Keep `run_bodies` intact; trim each `AgentRun.logs` in `runs` to the retained diagnostic/lifecycle prefixes (capped at 16 entries × 500 chars).
+   - Keep `run_bodies` intact; trim each `AgentRun.logs` in `runs` to the retained diagnostic/lifecycle prefixes (capped at 16 entries × 500 chars), and clear `runs.payload.prompt` for terminal or superseded runs per the retention policy.
    - Ensure attachment paths remain workspace-relative (`attachments/...`) and resolve by `content_sha256` in R2.
 4. **Chunked upload & verification**: Send records in dependency order (`meta` → `projects` → `topics` → `research_requests` → `tasks` → `policies` → `automations` → `occurrence_snapshots` → `automation_occurrences` → `runs` → `run_bodies` → `publications`) via `POST /v1/migrate/batch` in chunks under 400 KiB. Call `GET /v1/migrate/verify` for row and payload-byte totals, then have the CLI re-read `/v1/bootstrap`, run bodies and attachments and assert byte-for-byte equality before marking migration complete.
 
@@ -442,9 +444,9 @@ Use a single shared blocking `reqwest` client with connection pooling and gzip r
 
 `script/migrate_remote_db.py` is read-only by default. It reads `api_base_url`
 and `auth_token` from the private `remote-config.json`, accepts schema v3 or v4,
-strips machine-local paths and metadata, slims run logs, moves run output into
-`run_bodies`, fills attachment content hashes from local bytes, and applies the
-chunked migration contract.
+strips machine-local paths and metadata, slims run logs, compacts terminal and
+superseded run prompts, moves run output into `run_bodies`, fills attachment
+content hashes from local bytes, and applies the chunked migration contract.
 
 ```bash
 python3 script/migrate_remote_db.py \
@@ -487,7 +489,7 @@ verification without writing.
 - **Concurrent ID allocation**: Remote mode (`device_id > 0`) uses a 52-bit JS-safe device-scoped allocator (`(elapsed_sec_32 << 20) | (device_id_10 << 10) | seq_10`, strictly `< 2^53 - 1`), seeded above existing same-device IDs on bootstrap and refresh. Remaining ID limits are standard operational bounds: at most 1,023 registered device slots, ~136 years of elapsed-second range from `2026-01-01`, and 1,024 IDs per second sustained per device before advancing the second field.
 - **Migration with a running app**: The migration CLI now takes a non-blocking `flock` on `workspace.lock` and refuses to plan or apply while the desktop app holds it. The lock is held for the whole apply/verify run so the app cannot start mid-upload.
 - **Cloudflare D1 Free Tier limits**:
-  - **500 MB / DB**: the live `/v1/migrate/verify` response reports 20,521,189 bytes (about 19.6 MiB) of table payload, leaving more than 470 MB of headroom. The largest run row is 167,968 bytes (about 164 KiB) and the largest body is 37,542 bytes. Long-term overflow is handled by sharding older `run_bodies` into additional free D1 databases (up to 10 DBs / 5 GB) or upgrading to Workers Paid ($5/month for 10 GB/DB).
+  - **500 MB / DB**: after the workspace merge and prompt compaction, the live production D1 `database_size` is 32,296,960 bytes (~30.8 MiB, with `runs` payload at 10,022,391 bytes), leaving more than 465 MB of headroom. Long-term overflow is handled by sharding older `run_bodies` into additional free D1 databases (up to 10 DBs / 5 GB) or upgrading to Workers Paid ($5/month for 10 GB/DB).
   - **100,000 row writes/day & 5,000,000 row reads/day**: Batching commits, lazy-loading `run_bodies`, polling `/v1/changes` incrementally (every 30s + focus), and indexing all lookup columns keeps personal multi-device traffic orders of magnitude below daily caps.
   - **1 MB bound parameter/row limit**: Slimming `run.logs` eliminates 678 KiB+ rows; `run_bodies` exceeding 900 KiB can be spilled to R2 if ever encountered.
 - **Cloudflare R2 billing setup**: While R2 offers a permanent free tier (10 GB-month storage, 1M Class A ops, 10M Class B ops, zero egress fees), Cloudflare requires a payment method (credit card or PayPal) on file to activate R2 on an account.

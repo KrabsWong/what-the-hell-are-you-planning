@@ -240,44 +240,97 @@ impl HistoryReader {
                         }
                     },
                     Backend::Remote(api) => {
-                        for request in request_rx {
-                            match request {
-                                ReaderRequest::Page {
-                                    request_id,
-                                    automation,
-                                    cursor,
-                                    watermark,
-                                    limit,
-                                } => {
-                                    let result =
-                                        remote_page(&api, automation, cursor, watermark, limit);
-                                    if response_tx
-                                        .send(ReaderResponse::Page {
-                                            request_id,
-                                            automation,
-                                            result,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                ReaderRequest::Body { request_id, run_id } => {
-                                    let result = remote_body(&api, run_id);
-                                    if response_tx
-                                        .send(ReaderResponse::Body {
-                                            request_id,
-                                            run_id,
-                                            result,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                ReaderRequest::Shutdown => return,
-                            }
+                        use std::collections::VecDeque;
+                        use std::sync::{Arc, Condvar, Mutex};
+
+                        struct RemoteQueue {
+                            items: VecDeque<ReaderRequest>,
+                            closed: bool,
                         }
+
+                        let shared = Arc::new((
+                            Mutex::new(RemoteQueue {
+                                items: VecDeque::new(),
+                                closed: false,
+                            }),
+                            Condvar::new(),
+                        ));
+                        std::thread::scope(|scope| {
+                            for worker_idx in 0..4 {
+                                let shared = Arc::clone(&shared);
+                                let api = api.clone();
+                                let response_tx = response_tx.clone();
+                                let _ = thread::Builder::new()
+                                    .name(format!("t15-history-remote-{worker_idx}"))
+                                    .spawn_scoped(scope, move || loop {
+                                        let request = {
+                                            let (lock, cvar) = &*shared;
+                                            let mut guard = lock.lock().unwrap();
+                                            while guard.items.is_empty() && !guard.closed {
+                                                guard = cvar.wait(guard).unwrap();
+                                            }
+                                            // LIFO prioritizes the user's most recent navigation.
+                                            match guard.items.pop_back() {
+                                                Some(req) => req,
+                                                None => return,
+                                            }
+                                        };
+                                        match request {
+                                            ReaderRequest::Page {
+                                                request_id,
+                                                automation,
+                                                cursor,
+                                                watermark,
+                                                limit,
+                                            } => {
+                                                let result = remote_page(
+                                                    &api, automation, cursor, watermark, limit,
+                                                );
+                                                if response_tx
+                                                    .send(ReaderResponse::Page {
+                                                        request_id,
+                                                        automation,
+                                                        result,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                            ReaderRequest::Body { request_id, run_id } => {
+                                                let result = remote_body(&api, run_id);
+                                                if response_tx
+                                                    .send(ReaderResponse::Body {
+                                                        request_id,
+                                                        run_id,
+                                                        result,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                            ReaderRequest::Shutdown => return,
+                                        }
+                                    });
+                            }
+
+                            for request in request_rx {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap();
+                                if matches!(request, ReaderRequest::Shutdown) {
+                                    guard.closed = true;
+                                    cvar.notify_all();
+                                    break;
+                                }
+                                guard.items.push_back(request);
+                                cvar.notify_one();
+                            }
+                            let (lock, cvar) = &*shared;
+                            let mut guard = lock.lock().unwrap();
+                            guard.closed = true;
+                            cvar.notify_all();
+                        });
                     }
                 }
             })

@@ -935,7 +935,7 @@ impl TaskApp {
         children.sort_by(crate::display_order::siblings_in_display_order);
         let show_children = is_goal || t.research.is_none() || !children.is_empty();
         let mut body = col()
-            .flex_1()
+            .flex_shrink_0()
             .min_w_0()
             .w_full()
             .gap_3()
@@ -1114,7 +1114,13 @@ impl TaskApp {
             );
         }
         body = body.when(show_children, |d| d.child(subtask_list));
-        let mut properties = col().id("detail-properties").w_full().min_w_0().gap_2();
+        let mut properties = col()
+            .id("detail-properties")
+            .w_full()
+            .min_w_0()
+            .px_6()
+            .pb_4()
+            .gap_2();
         let archived = self.store.task_is_archived(id);
         let has_result = t
             .research

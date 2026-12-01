@@ -612,6 +612,20 @@ impl TaskApp {
                 self.last_save = std::time::Instant::now();
                 true
             }
+            Err(error) if error.contains("not ready") => {
+                // Startup is still opening the worker. Defer as a pending
+                // follow-up so the pump retries once the journal is ready
+                // without surfacing a transient setup error.
+                self.live_pending_reason =
+                    Some("Saving will start when persistence is ready.".into());
+                self.live_followups.push_back(LiveGroup {
+                    generation: 0,
+                    epoch: delta.epoch,
+                    workspace: self.live_workspace.unwrap_or(0),
+                    completions: Vec::new(),
+                });
+                false
+            }
             Err(error) => {
                 self.storage_error = error;
                 false

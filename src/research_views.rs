@@ -879,8 +879,14 @@ impl TaskApp {
             crate::result_presentation::split_report_appendix(&presentation.reader_markdown);
         let output = body.to_string();
         let appendix = appendix.map(str::to_string);
+        let body_loading = matches!(
+            self.run_body_state.get(&run.id),
+            Some(crate::history_reader::BodyLoad::Loading { .. })
+        );
         let body_unavailable = self.report_body_error(run).is_some();
-        let reader_placeholder = if body_unavailable {
+        let reader_placeholder = if body_loading {
+            "Loading report…"
+        } else if body_unavailable {
             "The saved report could not be loaded. Retry loading this report."
         } else {
             presentation.reader_placeholder()
@@ -943,25 +949,62 @@ impl TaskApp {
                         .p_4()
                         .bg(rgb(colors.panel))
                         .rounded(px(crate::appearance::SURFACE_RADIUS))
-                        .child(
-                            gpui_kit::base::text::TextView::markdown(
-                                format!("result-{}", run.id),
-                                if output.is_empty() {
-                                    reader_placeholder.into()
-                                } else {
-                                    output
-                                },
+                        .when(body_loading && output.is_empty(), |d| {
+                            d.child(
+                                col()
+                                    .id("report-loading-state")
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h(px(240.))
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_3()
+                                    .child(
+                                        gpui_kit::component::Icon::new(assets::IconName::Loader)
+                                            .size(px(22.))
+                                            .text_color(rgb(colors.muted))
+                                            .with_animation(
+                                                "report-loading-spin",
+                                                Animation::new(std::time::Duration::from_millis(
+                                                    1000,
+                                                ))
+                                                .repeat(),
+                                                |icon, phase| {
+                                                    icon.rotate(radians(
+                                                        phase * std::f32::consts::TAU,
+                                                    ))
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(colors.muted))
+                                            .child(crate::i18n::tr("Loading report…")),
+                                    ),
                             )
-                            .markdown_extensions(crate::rich_markdown::extensions())
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .on_link_click(|url, _, _, cx| {
-                                if url.starts_with("https://") || url.starts_with("http://") {
-                                    cx.open_url(url);
-                                }
-                            }),
-                        )
+                        })
+                        .when(!(body_loading && output.is_empty()), |d| {
+                            d.child(
+                                gpui_kit::base::text::TextView::markdown(
+                                    format!("result-{}", run.id),
+                                    if output.is_empty() {
+                                        reader_placeholder.into()
+                                    } else {
+                                        output
+                                    },
+                                )
+                                .markdown_extensions(crate::rich_markdown::extensions())
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .on_link_click(|url, _, _, cx| {
+                                    if url.starts_with("https://") || url.starts_with("http://") {
+                                        cx.open_url(url);
+                                    }
+                                }),
+                            )
+                        })
                         .when(body_unavailable, |d| d.child(
                             quiet_button("retry-result-body", "Retry loading report")
                                 .self_start()

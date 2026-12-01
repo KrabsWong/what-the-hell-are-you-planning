@@ -421,6 +421,14 @@ impl TaskApp {
         {
             return false;
         }
+        if self.remote_attach.is_some() {
+            // Remote body reads cross the network; switch to the task/result
+            // immediately with a loading placeholder instead of freezing the UI.
+            self.request_run_body(run_id);
+            self.start_pump(cx);
+            cx.notify();
+            return false;
+        }
         self.pending_result_navigation = Some(PendingResultNavigation {
             run_id,
             context,

@@ -15,6 +15,7 @@ from migrate_remote_db import (
     build_plan,
     canonical_snapshot_hash,
     compact_json,
+    retains_run_prompt,
     slim_logs,
     split_batches,
     upload_attachments,
@@ -342,6 +343,58 @@ class MigrationPlanTests(unittest.TestCase):
         lines.extend(f"[retry] {index}" for index in range(20))
         result = slim_logs(lines)
         self.assertIn(lines[0], result)
+
+    def test_run_prompt_retention_policy_matches_runtime_needs(self) -> None:
+        cases = [
+            ({"id": 1, "status": "Succeeded", "research_kind": "analyze"}, 1, False),
+            ({"id": 1, "status": "Succeeded", "research_kind": "collect"}, 1, False),
+            ({"id": 1, "status": "Succeeded", "research_kind": "goal"}, 1, False),
+            ({"id": 1, "status": "Succeeded", "research_kind": "advise"}, 1, True),
+            ({"id": 1, "status": "Succeeded"}, 1, False),
+            (
+                {"id": 1, "status": "Failed", "research_kind": "analyze"},
+                1,
+                True,
+            ),
+            (
+                {"id": 1, "status": "Failed", "research_kind": "analyze"},
+                2,
+                False,
+            ),
+            (
+                {
+                    "id": 1,
+                    "status": "Failed",
+                    "research_kind": "analyze",
+                    "auto_retry_attempt": 3,
+                },
+                1,
+                False,
+            ),
+            (
+                {
+                    "id": 1,
+                    "status": "Failed",
+                    "research_kind": "analyze",
+                    "project_plan": 7,
+                },
+                1,
+                False,
+            ),
+            ({"id": 1, "status": "Interrupted", "research_kind": "collect"}, 1, True),
+            ({"id": 1, "status": "Queued", "research_kind": "goal"}, 1, True),
+            ({"id": 1, "status": "Running", "research_kind": "advise"}, 1, True),
+            ({"id": 1, "status": "Cancelled", "research_kind": "collect"}, 1, False),
+            ({"id": 1, "status": "Stale", "research_kind": "analyze"}, 1, False),
+            ({"id": 1, "status": "Blocked", "research_kind": "collect"}, 1, False),
+            ({"id": 1, "status": "Simulated", "research_kind": "advise"}, 1, False),
+            ({"id": 1, "status": "Pending", "research_kind": "analyze"}, 1, True),
+        ]
+        for payload, latest_run_id, expected in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    retains_run_prompt(payload, latest_run_id), expected
+                )
 
     def test_batches_respect_row_and_byte_limits(self) -> None:
         rows = [{"id": index, "payload": "x" * 80} for index in range(20)]

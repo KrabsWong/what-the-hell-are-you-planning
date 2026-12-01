@@ -679,7 +679,7 @@ fn push_upsert(
             changes.push(research_request_row(request)?);
         }
         EntityPayload::Run(run) => {
-            let mut value = serde_json::to_value(run).map_err(|error| error.to_string())?;
+            let mut value = run.storage_value()?;
             let output = value
                 .as_object_mut()
                 .and_then(|object| object.remove("output"))
@@ -1447,6 +1447,50 @@ mod tests {
         assert!(changes.iter().all(|change| change["table"] != "run_bodies"));
         assert!(deletions.iter().any(|deletion| {
             deletion["table"] == "run_bodies" && deletion["key"] == serde_json::json!(run.id)
+        }));
+    }
+
+    #[test]
+    fn group_payload_compacts_terminal_non_advise_prompts() {
+        let mut store = Store::mock();
+        store.simulate_run(1).expect("fixture run");
+        let mut analyze = store.runs().first().cloned().expect("fixture run");
+        analyze.status = "Succeeded".into();
+        analyze.research_kind = Some(crate::research::ResearchKind::Analyze);
+        analyze.prompt = "full analyze prompt".into();
+        analyze.output = "analysis body".into();
+        let mut advise = analyze.clone();
+        advise.id += 1_000;
+        advise.research_kind = Some(crate::research::ResearchKind::Advise);
+        advise.prompt = "full report prompt".into();
+        advise.output = "report body".into();
+
+        let mut journal = ChangeJournal::resume(7, 0);
+        let group = journal
+            .stage(vec![
+                EntityChange::Upsert(EntityPayload::Run(analyze.clone())),
+                EntityChange::Upsert(EntityPayload::Run(advise.clone())),
+            ])
+            .unwrap();
+        let mut meta = BTreeMap::new();
+        let (changes, _, _) =
+            group_payload(&group, Path::new("/tmp/workspace"), &mut meta, 12).unwrap();
+        let row = |id: u64| {
+            changes
+                .iter()
+                .find(|change| change["table"] == "runs" && change["row"]["id"] == id)
+                .expect("run row")
+        };
+        let analyze_payload: serde_json::Value =
+            serde_json::from_str(row(analyze.id)["row"]["payload"].as_str().unwrap()).unwrap();
+        let advise_payload: serde_json::Value =
+            serde_json::from_str(row(advise.id)["row"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(analyze_payload["prompt"], "");
+        assert_eq!(advise_payload["prompt"], "full report prompt");
+        assert!(changes.iter().any(|change| {
+            change["table"] == "run_bodies"
+                && change["row"]["run_id"] == analyze.id
+                && change["row"]["body"] == "analysis body"
         }));
     }
 

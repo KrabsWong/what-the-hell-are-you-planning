@@ -40,6 +40,8 @@ TABLES = (
     "run_bodies",
     "publications",
 )
+# Keep in sync with src/retries.rs::MAX_AUTO_RETRIES.
+MAX_AUTO_RETRIES = 3
 PRIMARY_KEYS = {
     "meta": "key",
     "projects": "id",
@@ -335,6 +337,25 @@ def slim_logs(lines: Any) -> list[str]:
             )
             result.pop(evict)
     return result
+
+
+def retains_run_prompt(
+    payload: dict[str, Any], latest_run_id: int | None = None
+) -> bool:
+    """Match AgentRun::retains_prompt: keep only prompts still needed at runtime."""
+    status = str(payload.get("status") or "")
+    if status == "Succeeded":
+        kind = payload.get("research_kind")
+        if isinstance(kind, dict):
+            kind = next(iter(kind), None)
+        return str(kind or "").lower() == "advise"
+    if status == "Failed":
+        if payload.get("project_plan") is not None:
+            return False
+        attempt = payload.get("auto_retry_attempt")
+        attempt = attempt if isinstance(attempt, int) else 0
+        return attempt < MAX_AUTO_RETRIES and payload.get("id") == latest_run_id
+    return status not in {"Cancelled", "Stale", "Blocked", "Simulated"}
 
 
 def canonical_snapshot_hash(snapshot: Any) -> str:
@@ -706,10 +727,24 @@ def build_plan(
             }
         )
 
+    latest_run_by_task: dict[int, tuple[int, int]] = {}
+    for item in objects["runs"]:
+        payload = item["payload"]
+        if payload.get("project_plan") is not None:
+            continue
+        task_id = int(payload.get("task_id") or 0)
+        candidate = (int(item["position"]), int(payload.get("id") or 0))
+        if candidate > latest_run_by_task.get(task_id, (-1, -1)):
+            latest_run_by_task[task_id] = candidate
+
     run_rows = []
     for item in objects["runs"]:
         payload = item["payload"]
         payload["logs"] = slim_logs(payload.get("logs"))
+        task_id = int(payload.get("task_id") or 0)
+        latest_run_id = latest_run_by_task.get(task_id, (0, 0))[1]
+        if not retains_run_prompt(payload, latest_run_id):
+            payload.pop("prompt", None)
         payload.pop("output", None)
         research_kind = payload.get("research_kind")
         if isinstance(research_kind, dict):

@@ -32,7 +32,7 @@ Three findings drive this design:
 
 - **Cloud-primary structured storage on Cloudflare D1**: Use Cloudflare D1 (Free tier: 500 MB per database, up to 10 databases / 5 GB total, 5M row reads/day, 100k row writes/day) as the sole persisted source of truth for all ordinary Research data (`projects`, `topics`, `tasks`, `research_requests`, `runs`, `run_bodies`, `policies`, `publications`) and Automations data (`automations`, `automation_occurrences`, `occurrence_snapshots`, period outputs), plus shared workspace settings.
 - **Attachment storage on Cloudflare R2**: Store all PDF, PNG, JPEG, and WebP attachments (`attachments/`, up to 25 MiB each) in Cloudflare R2 under content-addressed `content_sha256` object keys, with an on-demand local read cache for previewing and local agent execution.
-- **Run log slimming**: Strip noisy execution traces (`tool_use`, `reasoning`, duplicate `text`, `step_*`) from `AgentRun.logs`, keeping only compact lifecycle and failure diagnostics while preserving all four existing domain signals (`src/goal_steps.rs`, `src/retries.rs`, and `src/research.rs`).
+- **Run storage slimming (logs + prompts)**: Strip noisy execution traces (`tool_use`, `reasoning`, duplicate `text`, `step_*`) from `AgentRun.logs`, keeping only compact lifecycle and failure diagnostics while preserving all four existing domain signals (`src/goal_steps.rs`, `src/retries.rs`, and `src/research.rs`). Keep the full agent prompt only while a run can still be dispatched, retried, resumed or used for report regeneration; terminal historical prompts are stored empty without removing run output, sources or input signatures.
 - **Remove the Technical details UI**: Remove the **Technical details** button, menu item, modal section, and raw log viewer from the application UI (`src/controls.rs`, `src/run_views.rs`, `src/automation_views/render.rs`, `src/views/content.rs`, `src/run_errors.rs`, `src/archive_app.rs`, i18n catalogs, and related docs), leaving concise human-readable diagnostics on failed or blocked steps.
 - **EdgeOne acceleration proxy**: Route desktop HTTPS API requests through Tencent Cloud EdgeOne to the Cloudflare Worker origin with strict cache bypass and tuned WAF/payload rules.
 - **One-time verified migration**: Provide a safe, idempotent migration CLI that transforms local `workspace.sqlite3` (slimming logs and stripping machine-local paths) and uploads all database rows to D1 and all files in `attachments/` to R2, verifying row counts and byte-for-byte payloads while leaving the local directory untouched as a backup.
@@ -136,7 +136,7 @@ sequenceDiagram
 | `opencode_path`, UI preferences (`appearance`, `liquid_glass`, `interface_language`, `last_active_project`) | **Machine-local sidecar** | Stored only in `<workspace>/cache/machine-local.json` and merged over bootstrap metadata locally; never uploaded to D1. |
 | Agent working folders (`projects/project-*/`, `automations/`), running subprocesses, ego(lite) browser Spaces | **Machine-local disk** | Ephemeral per-device runtime folders created under the configured local working root; never synced. |
 
-### 2. Run log slimming (code + migration)
+### 2. Run storage slimming (logs + prompts)
 
 Code inspection across `src/` shows that `AgentRun.logs` mixes 99% verbose streaming output with 4 compact domain signals:
 
@@ -145,7 +145,35 @@ Code inspection across `src/` shows that `AgentRun.logs` mixes 99% verbose strea
 3. **Browser handoff coordination** (`src/research.rs:895-908`): checks `run.logs` for `research::BROWSER_HANDOFF_LOG` so queued steps under the same Goal do not reopen the browser.
 4. **Historical report regeneration** (`src/research.rs:1452-1456`): checks `[research] Regenerating report from run #`.
 
-To remove the log-dominated portion of `runs` while preserving 100% of this domain behavior. Log slimming alone does not make `runs` smaller than 1 MiB: the current production `runs` payload is 15,478,139 bytes, dominated by `prompt` (12,844,181), `input_signature` (1,157,513) and `sources` (816,939); retained logs are only 123,070 bytes.
+Log slimming preserves all four domain signals but does not make `runs` small enough by itself: the original production `runs` payload was 15,478,139 bytes, dominated by `prompt` (12,844,181), `input_signature` (1,157,513) and `sources` (816,939); retained logs were only 123,070 bytes. Prompt compaction addresses the remaining dominant field while retaining the states that still need the exact agent input.
+
+#### Run prompt retention policy
+
+A run prompt is the exact context sent to the agent. It is required at dispatch, automatic retry, recovery and final-report regeneration, but it is not rendered in the UI. Once an upstream step is complete, its validated `output`, `sources` and `input_signature` are stored separately, so keeping the full prompt duplicates prior reports that already exist in `run_bodies`.
+
+A `Failed` run is one execution attempt, not one task outcome. A task that fails repeatedly, or a step that later succeeds, leaves every attempt behind as history. Only the task's latest failed attempt can still be retried automatically; older attempts have no prompt reader.
+
+| Stored run state | Full prompt | Rationale |
+|---|---|---|
+| `Queued`, `Running`, `Recovering`, `Cancelling` | Kept | Needed to dispatch or resume the attempt across an app restart. |
+| `Failed`, latest non-planning attempt for its task, fewer than 3 automatic retries used | Kept | Auto-retry clones the failed attempt, prompt and session included, then appends validation feedback. |
+| `Failed`, superseded by a later step run or task rerun | Empty | `Failed` rows are individual attempts. Manual retry rebuilds the prompt with `prepare_run`; auto-retry rejects any run that is not the task's latest attempt. |
+| `Failed`, planning run or all 3 automatic retries used | Empty | Planning retries are manual and rebuild the prompt; an exhausted attempt can never auto-retry again. |
+| `Interrupted` | Kept | Recovery probes and manual resume may reuse the attempt. |
+| `Succeeded` + `Advise` | Kept | **Regenerate** rewrites the final report from the saved evidence snapshot in this prompt. |
+| `Succeeded` + `Collect` / `Analyze` / `Goal` | Empty | The validated output, sources and input signature remain; the prompt is not needed for viewing, new runs or downstream prompts. |
+| `Succeeded` with no research kind | Empty | Quick automation output is already stored separately. |
+| `Cancelled`, `Stale`, `Blocked`, `Simulated` | Empty | No automatic retry runs; a manual rerun rebuilds the prompt from current inputs. |
+
+Implementation:
+
+- `AgentRun::retains_prompt` is the state-based policy predicate; `AgentRun::storage_value` serializes the prompt as an empty string when the predicate is false.
+- `Store::push_run` clears the prompt of older `Failed` attempts for the same task as soon as a newer non-planning run is appended, marking those rows dirty for both local SQLite and D1. Dispatch, auto-retry and regeneration read the run before that point, so live behavior is unchanged.
+- `Store::storage_projection` additionally keeps only the latest retryable failed prompt, which corrects stores hydrated from older databases or remote snapshots rather than relying on write order alone.
+- Local SQLite (`upsert_run`) and remote D1 (`group_payload`) both use `AgentRun::storage_value`; neither writer has an independent prompt policy.
+- `Store::storage_projection` applies the same rule when seeding a v4 database or comparing the result of a v3-to-v4 migration install.
+- `script/migrate_remote_db.py` applies the same predicate, including the per-task latest-attempt lookup, so re-migration cannot reintroduce terminal or superseded prompts.
+- Regression coverage lives in `src/domain/tests.rs`, `src/sqlite_v4.rs`, `src/remote_storage.rs` and `script/test_migrate_remote_db.py`, covering retained latest Failed/Interrupted/Queued/Running/Advise prompts and cleared terminal or superseded prompts.
 
 - **Adapter filtering (`src/opencode.rs`, `src/codex.rs`)**: Stop emitting `Event::Log` for `tool_use` / `tool` payloads, `reasoning` traces, `step_start` / `step_finish` markers, and raw `text` blocks (already carried in `Event::Text`).
 - **Retention cap (`src/app/mod.rs::record_events`)**: Retain at most **16 log entries per run**, each clipped to **500 Unicode characters** (so the UTF-8 worst case exceeds 8 KiB; typical logs stay under 1 KiB). Accept only lifecycle, error and handoff prefixes: `[error]`, `[stream error]`, `[stderr]`, `[retry]`, `[fallback]`, `[browser]`, `[browser-handoff]`, `[research]`, `[automation]`, `[process]`, `[interrupted]`, `[recovery]`, `[workspace]`, `[run]`.
@@ -336,6 +364,8 @@ CREATE TABLE automation_leases (
 );
 ```
 
+`runs.payload.prompt` is optional and may be an empty string. Terminal runs that no longer need agent input store it empty; consumers must not treat an empty prompt as a missing or corrupt run. `status`, `output`/`run_bodies`, `sources` and `input_signature` remain authoritative for reading, retry eligibility and historical display.
+
 ### HTTP API contract (`/v1/*`)
 
 All endpoints require `Authorization: Bearer <API_TOKEN>` (except `/v1/health` returning minimal status) and respond with `Cache-Control: no-store`, except attachment downloads, which are content-addressed and return `private, max-age=31536000, immutable`.
@@ -464,6 +494,8 @@ verification without writing.
 - **EdgeOne proxy quirks**: Incorrectly cached `/v1/*` responses or aggressive WAF rules blocking Markdown/SQL payloads in research prompts are the primary operational risks; both are mitigated by explicit path rules and verified in Phase 2 smoke tests.
 - **EdgeOne origin reachability**: `*.workers.dev` is unreachable from mainland China, so EdgeOne now targets the Pages relay `wthayp-remote-relay.pages.dev`, which reaches the Worker through a service binding. A future custom Cloudflare zone could replace the relay, but the relay path is the supported configuration while this account has no active zone.
 - **Credential security**: `auth_token` grants full read/write access to the workspace. Never log it, store `remote-config.json` with `0600` permissions, and rotate `API_TOKEN` via `wrangler secret` immediately if a device is lost.
+- **Prompt compaction is one-way**: Cleared historical prompts are redundant agent input, not user-authored content, but they cannot be reconstructed from D1 after compaction. Rely on D1 Time Travel or a database export if forensic recovery is required. Retry, recovery and report-regeneration exceptions are covered by unit and migration tests.
+- **Mixed-version clients**: A desktop build predating this policy can re-send full prompts for terminal runs it later saves. Deploy the updated client before treating the corrected `database_size` as a permanent baseline, and rerun the same compaction predicate if an old client writes again.
 
 ## Update log
 
@@ -487,3 +519,5 @@ verification without writing.
   - Hardened `script/migrate_remote_db.py` (`520–526` EdgeOne retries) and `src/remote_api.rs` (`180s` bootstrap timeout, `120s` attachment timeout, transient EdgeOne `429`/`502–504`/`520–526` and stream-timeout retries) after measuring the merged `/v1/bootstrap` payload at 12.52 MB gzipped (~27.8s over EdgeOne).
   - Fixed `Store::normalize_topics()` (`src/domain/mod.rs`) to preserve deliberately topicless quick-automation root tasks (`automation_id.is_some() && topic_id.is_none()`), with unit test coverage (`src/domain/tests.rs`).
   - Verified live `live_remote_bootstrap_hydrates_the_production_workspace` (registered `device_id: 2`, exact table count match) and `live_remote_refresh_hydrates_the_production_workspace` (`rev 3 -> 3`), passed `cargo test --quiet` (855 unit + 2 integration tests passed, 5 ignored), and built & ad-hoc signed the release binary into `/Applications/Planning.app` while leaving the local `workspace.sqlite3` intact as a read-only backup.
+- **2026-12-01 (run prompt retention and production correction)**: Added a shared prompt storage projection for local SQLite and remote D1, documented in §2 as the **Run prompt retention policy**. Full prompts are retained only for Queued/Running/Failed/Interrupted attempts and Succeeded Advise reports needed by Regenerate; Succeeded Collect/Analyze/Goal, Cancelled, Stale, Blocked and Simulated prompts are stored empty. The migration CLI applies the same rule. Corrected the production D1 snapshot in place: 416 terminal rows lost their duplicated prompt, prompt payload fell from 30.8 MB to 15.1 MB, `database_size` fell from 55.7 MB to 40 MB, and all 585 run bodies and 132 Succeeded Advise prompts remained intact. `cargo test --quiet` passed 858 tests (5 ignored), migration tests passed 13, and the live remote bootstrap test passed against the corrected database.
+- **2026-12-01 (failed-attempt prompt compaction)**: Split `Failed` retention by attempt. A prompt is kept only for the task's latest non-planning failed attempt while automatic retries remain; superseded attempts, planning failures and exhausted retries are stored empty because manual retry rebuilds the prompt and auto-retry only accepts the latest attempt. `Store::push_run` clears superseded prompts at append time, `Store::storage_projection` corrects hydrated stores, and the migration CLI mirrors the per-task latest-attempt lookup. Corrected production D1 in place: 190 `Failed` rows lost 5,529,865 prompt bytes, the run payload fell from 15,665,154 to 10,022,391 bytes, total prompt bytes fell from 10,704,995 to 5,175,130 (132 Succeeded Advise plus 47 Interrupted), and `database_size` fell from 39,976,960 to 32,296,960 bytes. All 785 runs and 585 bodies remained intact. `cargo test --quiet` passed 860 tests (5 ignored) and migration tests passed 13.

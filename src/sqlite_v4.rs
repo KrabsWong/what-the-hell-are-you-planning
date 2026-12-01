@@ -302,9 +302,10 @@ impl SqliteV4 {
         incarnation: u64,
         store: &Store,
     ) -> Result<Self, String> {
+        let expected = store.storage_projection();
         let mut database = Self::create_new(path, root, incarnation)?;
-        database.seed_store(store)?;
-        if database.load_store()? != *store {
+        database.seed_store(&expected)?;
+        if database.load_store()? != expected {
             return Err("seeded v4 database did not round-trip its store".into());
         }
         Ok(database)
@@ -1423,7 +1424,7 @@ fn upsert_run(
     run: &AgentRun,
     root: &Path,
 ) -> Result<(), String> {
-    let mut value = serde_json::to_value(run).map_err(|error| error.to_string())?;
+    let mut value = run.storage_value()?;
     let output = value
         .as_object_mut()
         .and_then(|object| object.remove("output"))
@@ -2209,8 +2210,8 @@ fn migrate_inner(
             fsync_dir(parent)?;
         }
         let reopened = SqliteV4::open(path, root, incarnation)?;
-        if reopened.load_store()? != store {
-            return Err("installed v4 database did not round-trip the original state".into());
+        if reopened.load_store()? != store.storage_projection() {
+            return Err("installed v4 database did not round-trip the storage projection".into());
         }
         Ok(())
     })();
@@ -3057,6 +3058,31 @@ mod tests {
                 .unwrap()
                 .contains("Representative")
         );
+    }
+
+    #[test]
+    fn storage_projection_compacts_terminal_non_advise_prompts() {
+        let root = temp_root("prompt-projection");
+        let mut store = Store::mock();
+        store.clear_runs();
+
+        let mut analyze = make_run(1, 1, None, "analysis body");
+        analyze.research_kind = Some(ResearchKind::Analyze);
+        analyze.prompt = "full analyze prompt".into();
+        let advise = make_run(2, 1, None, "report body");
+
+        store.push_run(analyze);
+        store.push_run(advise);
+
+        let path = root.join("workspace.sqlite3");
+        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
+        let loaded = database.load_store().unwrap();
+        let analyze = loaded.runs().iter().find(|run| run.id == 1).unwrap();
+        assert_eq!(analyze.prompt, "");
+        assert_eq!(analyze.output, "analysis body");
+        let advise = loaded.runs().iter().find(|run| run.id == 2).unwrap();
+        assert_eq!(advise.prompt, "prompt");
+        assert_eq!(advise.output, "report body");
     }
 
     #[test]

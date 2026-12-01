@@ -271,6 +271,36 @@ pub struct AgentRun {
     #[serde(default)]
     pub input_signature: String,
 }
+impl AgentRun {
+    /// Prompt is the exact agent input, but only in-flight, retryable, resumable
+    /// and report-regeneration attempts need to carry it into storage.
+    pub(crate) fn retains_prompt(&self) -> bool {
+        match self.status.as_str() {
+            "Succeeded" => self.research_kind == Some(crate::research::ResearchKind::Advise),
+            // Auto-retry clones the failed run, prompt included, but only from
+            // the latest attempt and only while retries remain. Planning runs
+            // are retried manually, which rebuilds their prompt.
+            "Failed" => {
+                self.project_plan.is_none()
+                    && self.auto_retry_attempt < crate::retries::MAX_AUTO_RETRIES
+            }
+            "Cancelled" | "Stale" | "Blocked" | "Simulated" => false,
+            _ => true,
+        }
+    }
+
+    /// Storage projection shared by local SQLite and remote D1. The live
+    /// in-memory run keeps its prompt until it is no longer needed.
+    pub(crate) fn storage_value(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(self).map_err(|error| error.to_string())?;
+        if !self.retains_prompt()
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("prompt".into(), serde_json::Value::String(String::new()));
+        }
+        Ok(value)
+    }
+}
 #[path = "../domain_tracked.rs"]
 pub mod tracked;
 pub use tracked::{TrackedList, TrackedScalar, TrackedVec};
@@ -591,6 +621,37 @@ impl Store {
     }
     pub fn projects(&self) -> &[Project] {
         &self.projects
+    }
+    /// Storage projection used by seed/migration helpers. Live runs keep their
+    /// prompt; persisted terminal runs that no longer need it are compacted.
+    pub(crate) fn storage_projection(&self) -> Self {
+        let mut projected = self.clone();
+        let mut latest_runs = std::collections::BTreeMap::new();
+        for run in projected.runs() {
+            if run.project_plan.is_none() {
+                let latest = latest_runs.entry(run.task_id).or_insert(run.id);
+                *latest = (*latest).max(run.id);
+            }
+        }
+        let runs = projected
+            .runs()
+            .iter()
+            .map(|run| {
+                let mut run = run.clone();
+                // A manual retry rebuilds the prompt from the task, and
+                // auto-retry refuses anything but the latest attempt, so a
+                // superseded failure has no remaining prompt reader.
+                let superseded_failure = run.status == "Failed"
+                    && run.project_plan.is_none()
+                    && latest_runs.get(&run.task_id) != Some(&run.id);
+                if superseded_failure || !run.retains_prompt() {
+                    run.prompt.clear();
+                }
+                run
+            })
+            .collect();
+        projected.runs.replace_tracked(runs);
+        projected
     }
     pub fn topics(&self) -> &[Topic] {
         &self.topics
@@ -1447,6 +1508,29 @@ impl Store {
     }
 
     pub fn push_run(&mut self, run: AgentRun) {
+        // Retrying a failed attempt is only possible while it is the latest
+        // non-planning run for the task. Once a newer attempt exists, the old
+        // prompt has no reader: manual retries rebuild it and auto-retry
+        // rejects superseded runs.
+        if run.project_plan.is_none() {
+            let superseded: Vec<u64> = self
+                .runs
+                .iter()
+                .filter(|existing| {
+                    existing.task_id == run.task_id
+                        && existing.id < run.id
+                        && existing.project_plan.is_none()
+                        && existing.status == "Failed"
+                        && !existing.prompt.is_empty()
+                })
+                .map(|existing| existing.id)
+                .collect();
+            for id in superseded {
+                if let Some(existing) = self.run_mut(id) {
+                    existing.prompt.clear();
+                }
+            }
+        }
         self.runs.push_tracked(run);
     }
 

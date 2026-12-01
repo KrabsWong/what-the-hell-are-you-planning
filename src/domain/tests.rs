@@ -1025,6 +1025,115 @@ fn run_floor_survives_json_round_trip() {
 }
 
 #[test]
+fn run_storage_projection_retains_only_runtime_needed_prompts() {
+    use crate::research::ResearchKind;
+
+    let mut store = Store::mock();
+    store.simulate_run(1).unwrap();
+    let mut run = store.pop_run().unwrap();
+    run.prompt = "full agent prompt".into();
+
+    for (status, kind, retains) in [
+        ("Succeeded", Some(ResearchKind::Analyze), false),
+        ("Succeeded", Some(ResearchKind::Collect), false),
+        ("Succeeded", Some(ResearchKind::Goal), false),
+        ("Succeeded", Some(ResearchKind::Advise), true),
+        ("Succeeded", None, false),
+        ("Failed", Some(ResearchKind::Analyze), true),
+        ("Interrupted", Some(ResearchKind::Collect), true),
+        ("Queued", Some(ResearchKind::Goal), true),
+        ("Running", Some(ResearchKind::Advise), true),
+        ("Cancelled", Some(ResearchKind::Collect), false),
+        ("Stale", Some(ResearchKind::Analyze), false),
+        ("Blocked", Some(ResearchKind::Collect), false),
+        ("Simulated", Some(ResearchKind::Advise), false),
+        ("Pending", Some(ResearchKind::Analyze), true),
+    ] {
+        run.status = status.into();
+        run.research_kind = kind;
+        assert_eq!(run.retains_prompt(), retains, "{status} {kind:?}");
+        let stored = run.storage_value().unwrap();
+        assert_eq!(
+            stored["prompt"],
+            if retains {
+                serde_json::json!("full agent prompt")
+            } else {
+                serde_json::json!("")
+            },
+            "{status} {kind:?}"
+        );
+    }
+
+    for (attempt, plan, retains) in [(0, None, true), (2, None, true), (3, None, false), (0, Some(7), false)] {
+        run.status = "Failed".into();
+        run.research_kind = Some(ResearchKind::Analyze);
+        run.auto_retry_attempt = attempt;
+        run.project_plan = plan;
+        assert_eq!(run.retains_prompt(), retains, "Failed attempt {attempt}");
+    }
+}
+
+#[test]
+fn superseded_failed_runs_drop_their_prompts() {
+    use crate::research::ResearchKind;
+
+    let mut store = Store::mock();
+    store.simulate_run(1).unwrap();
+    let mut failed = store.pop_run().unwrap();
+    failed.status = "Failed".into();
+    failed.research_kind = Some(ResearchKind::Analyze);
+    failed.prompt = "failed prompt".into();
+    store.push_run(failed.clone());
+    assert_eq!(store.runs()[0].prompt, "failed prompt");
+
+    let mut retry = failed.clone();
+    retry.id += 1;
+    retry.status = "Queued".into();
+    retry.auto_retry_attempt = 1;
+    store.push_run(retry.clone());
+
+    assert_eq!(store.runs()[0].prompt, "");
+    assert_eq!(store.runs()[1].prompt, retry.prompt);
+}
+
+#[test]
+fn storage_projection_keeps_only_the_latest_retryable_failed_prompt() {
+    use crate::research::ResearchKind;
+
+    let mut store = Store::mock();
+    store.simulate_run(1).unwrap();
+    let mut first = store.pop_run().unwrap();
+    first.id = 10;
+    first.status = "Failed".into();
+    first.research_kind = Some(ResearchKind::Analyze);
+    first.prompt = "first failure".into();
+    let mut second = first.clone();
+    second.id = 11;
+    second.prompt = "second failure".into();
+    store.push_run(first);
+    store.push_run(second);
+
+    // Rebuild the superseded prompt to prove the projection also guards stores
+    // loaded from older databases or remote merges.
+    store.run_mut(10).unwrap().prompt = "first failure".into();
+    let projected = store.storage_projection();
+    let prompt = |id: u64| {
+        projected
+            .runs()
+            .iter()
+            .find(|run| run.id == id)
+            .map(|run| run.prompt.clone())
+            .unwrap()
+    };
+    assert_eq!(prompt(10), "");
+    assert_eq!(prompt(11), "second failure");
+
+    store.run_mut(11).unwrap().auto_retry_attempt = 3;
+    let projected = store.storage_projection();
+    assert!(projected.runs().iter().all(|run| run.prompt.is_empty()));
+}
+
+#[test]
 fn remote_id_allocator_produces_disjoint_monotonic_js_safe_ids_across_devices() {
     const JS_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
     let mut store_a = Store::empty();

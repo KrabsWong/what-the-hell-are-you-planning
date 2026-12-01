@@ -1,27 +1,10 @@
 use crate::app::Scope;
-use crate::{
-    app::*,
-    appearance::palette,
-    domain::AgentRun,
-    research::ResearchKind,
-    views::*,
-};
-use gpui_kit::base::FocusTrapElement;
+use crate::{app::*, appearance::palette, domain::AgentRun, research::ResearchKind, views::*};
 use gpui_kit::{
-    component::{Disableable, menu::DropdownMenu, switch::Switch},
+    component::{Disableable, menu::DropdownMenu},
     prelude::FluentBuilder,
     *,
 };
-
-pub(crate) struct TechnicalDetailsModal {
-    pub(crate) run_id: u64,
-    pub(crate) show_raw_output: bool,
-    pub(crate) opener_focus: Option<gpui_kit::FocusHandle>,
-    pub(crate) log_scroll: gpui_kit::ScrollHandle,
-    pub(crate) opener_route: crate::navigation_route::Route,
-    pub(crate) opener_result: bool,
-    pub(crate) opener_details: bool,
-}
 
 // Keep the Lucide status icon in fixed bounds while its opacity pulses.
 fn running_indicator(id: &'static str, color: u32) -> AnyElement {
@@ -143,20 +126,15 @@ impl TaskApp {
             .items_center()
             .justify_center()
             .gap_4()
-            .child(
-                div()
-                    .text_2xl()
-                    .child(selectable("No result selected")),
-            )
+            .child(div().text_2xl().child(selectable("No result selected")))
             .child(muted(
                 "Open a task or goal result from its details page.",
                 cx,
             ))
             .child(
-                primary_button("empty-result-to-tasks", "Go to tasks")
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Scope::All, window, cx)
-                    })),
+                primary_button("empty-result-to-tasks", "Go to tasks").on_click(
+                    cx.listener(|app, _, window, cx| app.navigate(Scope::All, window, cx)),
+                ),
             )
             .into_any_element()
     }
@@ -167,8 +145,7 @@ impl TaskApp {
         } else {
             &run.started_at
         });
-        // Earlier attempts are reachable from Technical details; the result
-        // header only states when this report was produced.
+        // The result header only states when this report was produced.
         label(caption, cx).into_any_element()
     }
 
@@ -265,7 +242,7 @@ impl TaskApp {
             ),
             _ => (
                 "This attempt did not finish",
-                "Open the task to check its setup and try again. Technical details contain the error and saved output.",
+                "Open the task to check its setup and try again.",
             ),
         };
         let headline = if run.status == "Queued" && run.auto_retry_attempt > 0 {
@@ -363,12 +340,8 @@ impl TaskApp {
             explanation.to_string()
         };
         let context_task = self.task_result_context();
-        let inline_task_actions = ongoing
-            && !readable
-            && !self.show_run_details
-            && !planning
-            && run_goal.is_some()
-            && run.research_kind.is_some();
+        let inline_task_actions =
+            ongoing && !readable && !planning && run_goal.is_some() && run.research_kind.is_some();
         let origin_label = if project_plan.is_some() {
             "Project details"
         } else if context_task
@@ -381,17 +354,6 @@ impl TaskApp {
             "View original task"
         };
         let mut actions = row().flex_shrink_0().gap_2();
-        if self.show_run_details {
-            actions = actions.child(
-                quiet_button("show-result", "Back to result")
-                    .icon(assets::IconName::ArrowLeft)
-                    .on_click(cx.listener(|a, _, _, cx| {
-                        a.show_run_details = false;
-                        a.show_run_result = true;
-                        cx.notify();
-                    })),
-            );
-        }
         let is_final_report = run.research_kind == Some(ResearchKind::Advise)
             && run.status == "Succeeded"
             && !self.store.task_is_archived(run.task_id);
@@ -498,8 +460,6 @@ impl TaskApp {
         if !inline_task_actions {
             let entity = cx.entity().downgrade();
             let copy = result_presentation.reader_text();
-            let details_entity = entity.clone();
-            let details_run = run.id;
             let origin_task_id = context_task.unwrap_or(id);
             let version_task = if !planning && run.automation_occurrence_id.is_none() {
                 if !self.previous_version_entries(origin_task_id).is_empty() {
@@ -518,8 +478,7 @@ impl TaskApp {
                     .research_requests()
                     .iter()
                     .find(|r| {
-                        r.topic_id == Some(topic_id)
-                            && self.store.can_regenerate_request_plan(r.id)
+                        r.topic_id == Some(topic_id) && self.store.can_regenerate_request_plan(r.id)
                     })
                     .map(|r| r.id)
             });
@@ -551,7 +510,6 @@ impl TaskApp {
                 .dropdown_menu_with_anchor(
                     Anchor::TopRight,
                     move |mut menu, _, _| {
-                        let details_entity = details_entity.clone();
                         let entity = entity.clone();
                         let has_copy = readable && !copy.is_empty();
                         if has_copy || version_task.is_some() {
@@ -567,11 +525,13 @@ impl TaskApp {
                                         "Copy result",
                                     ))
                                     .icon(assets::IconName::Copy)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ));
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy.clone(),
+                                            ));
+                                        },
+                                    ),
                                 );
                             }
                             if let Some(v_task) = version_task {
@@ -581,11 +541,13 @@ impl TaskApp {
                                         "Version history",
                                     ))
                                     .icon(assets::IconName::Clock)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = versions_entity.update(cx, |a, cx| {
-                                            a.open_previous_versions(v_task, w, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = versions_entity.update(cx, |a, cx| {
+                                                a.open_previous_versions(v_task, w, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                             menu = menu.separator();
@@ -612,47 +574,36 @@ impl TaskApp {
                             if can_replan {
                                 let replan_entity = entity.clone();
                                 menu = menu.item(
-                                    gpui_kit::component::menu::PopupMenuItem::new(
-                                        crate::i18n::tr("Replan"),
-                                    )
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Replan",
+                                    ))
                                     .icon(assets::IconName::RefreshCw)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = replan_entity.update(cx, |a, cx| {
-                                            a.open_topic_replan(topic_id, w, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = replan_entity.update(cx, |a, cx| {
+                                                a.open_topic_replan(topic_id, w, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             } else if let Some(req_id) = regenerate_request {
                                 let regen_entity = entity.clone();
                                 menu = menu.item(
-                                    gpui_kit::component::menu::PopupMenuItem::new(
-                                        crate::i18n::tr("Regenerate plan"),
-                                    )
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Regenerate plan",
+                                    ))
                                     .icon(assets::IconName::RefreshCw)
                                     .disabled(plan_running)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = regen_entity.update(cx, |a, cx| {
-                                            a.retry_research_request(req_id, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = regen_entity.update(cx, |a, cx| {
+                                                a.retry_research_request(req_id, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                         }
-                        menu = menu
-                            .separator()
-                            .label(crate::i18n::tr("Diagnostics"))
-                            .item(
-                                gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
-                                    "Technical details",
-                                ))
-                                .icon(assets::IconName::Code)
-                                .on_click(move |_, w, cx| {
-                                    let _ = details_entity.update(cx, |a, cx| {
-                                        a.open_technical_details_for_run(details_run, w, cx);
-                                        cx.notify();
-                                    });
-                                }),
-                            );
                         menu
                     },
                 ),
@@ -737,7 +688,7 @@ impl TaskApp {
                         cx,
                     ))
                     .child(self.run_version_picker(run, cx))
-                    .when(!self.show_run_details && readable, |d| {
+                    .when(readable, |d| {
                         d.child(label(
                             format!(
                                 "{} sources · {} materials",
@@ -749,10 +700,9 @@ impl TaskApp {
                     })
                     .map(observed),
             )
-            .when(
-                (run.status != "Succeeded" || planning) && (readable || self.show_run_details),
-                |d| d.child(label(queue_explanation.clone(), cx)),
-            )
+            .when((run.status != "Succeeded" || planning) && readable, |d| {
+                d.child(label(queue_explanation.clone(), cx))
+            })
             .map(observed);
         let understanding_review = self
             .store
@@ -903,13 +853,6 @@ impl TaskApp {
                 let status_label = crate::i18n::tr_string(status.label());
                 let row_label = format!("{} · {status_label}", task.title);
                 let row_tooltip = format!("{}\n{}", task.title, status_label);
-                let latest_run = self
-                    .store
-                    .runs()
-                    .iter()
-                    .rev()
-                    .find(|r| r.task_id == task_id && r.project_plan.is_none())
-                    .map(|r| r.id);
                 entries = entries.child(
                     row()
                         .id(format!("progress-task-{task_id}"))
@@ -980,22 +923,6 @@ impl TaskApp {
                                     }
                                 })),
                         )
-                        .child(row().gap_0p5().flex_shrink_0().when_some(
-                            latest_run,
-                            |actions, run_id| {
-                                actions.child(
-                                    crate::controls::technical_details_button(format!(
-                                        "progress-technical-details-{task_id}"
-                                    ))
-                                    .on_click(cx.listener(
-                                        move |a, _, w, cx| {
-                                            a.open_technical_details_for_run(run_id, w, cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            },
-                        ))
                         .map(observed),
                 );
             }
@@ -1007,23 +934,14 @@ impl TaskApp {
             .w_full()
             .min_w_0()
             .h_full()
-            .when(understanding_review && !self.show_run_details, |d| {
-                d.min_h_0().overflow_y_scroll()
-            })
+            .when(understanding_review, |d| d.min_h_0().overflow_y_scroll())
             .gap_1()
             .px_4()
             .py_2()
             .child(progress)
-            .when(self.show_run_details, |d| {
-                d.child(self.run_technical_panel(run, cx))
-            })
-            .when(!self.show_run_details && readable, |d| {
-                d.child(self.run_result_panel(run, cx))
-            })
+            .when(readable, |d| d.child(self.run_result_panel(run, cx)))
             .when(
-                !self.show_run_details
-                    && !readable
-                    && !(understanding_review && run.status == "Succeeded"),
+                !readable && !(understanding_review && run.status == "Succeeded"),
                 |d| {
                     d.child(
                         col()
@@ -1096,469 +1014,5 @@ impl TaskApp {
                 },
             )
             .map(observed)
-    }
-
-    fn run_technical_panel(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {
-        let colors = palette(cx);
-        let logs = run.logs.join("\n\n");
-        let output = run.output.clone();
-        col()
-            .id("run-technical-panel")
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .child(
-                col()
-                    .id("run-metadata")
-                    .max_h(px(140.))
-                    .overflow_y_scroll()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .text_xs()
-                    .child(execution_metadata(
-                        format!(
-                            "Run {} · {}",
-                            run.id,
-                            crate::i18n::tr_string(run.stage.label())
-                        ),
-                        run.agent.to_string(),
-                        if run.model.is_empty() {
-                            "Not recorded"
-                        } else {
-                            run.model.as_str()
-                        },
-                        cx,
-                    ))
-                    .when_some(self.store.task(run.task_id), |details, task| {
-                        details.child(label(format!("Task: {}", self.store.identifier(task)), cx))
-                    })
-                    .child(label(format!("Folder: {}", run.directory), cx))
-                    .child(label(
-                        format!(
-                            "Queued: {} · Started: {} · Finished: {}",
-                            crate::time_display::timestamp(if run.queued_at.is_empty() {
-                                "Not recorded"
-                            } else {
-                                &run.queued_at
-                            }),
-                            crate::time_display::timestamp(
-                                if run.status == "Queued" || run.started_at.is_empty() {
-                                    "Not started"
-                                } else {
-                                    &run.started_at
-                                }
-                            ),
-                            crate::time_display::timestamp(run.ended_at.as_deref().unwrap_or(
-                                if run.status == "Queued" {
-                                    "—"
-                                } else if run.status == "Running" {
-                                    "In progress"
-                                } else {
-                                    "Not recorded"
-                                }
-                            ))
-                        ),
-                        cx,
-                    ))
-                    .child(label(
-                        format!(
-                            "Session: {} · Exit: {:?}",
-                            run.session_id.as_deref().unwrap_or("Not available"),
-                            run.exit_code
-                        ),
-                        cx,
-                    ))
-                    .map(observed),
-            )
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(
-                        select_button("show-logs", "Live logs", !self.show_run_result, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_run_result = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        select_button("show-raw-output", "Saved output", self.show_run_result, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_run_result = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(button("copy-logs", "Copy logs").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(logs.clone()))
-                    }))
-                    .child(
-                        button("copy-raw-output", "Copy output")
-                            .disabled(output.is_empty())
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(output.clone()))
-                            }),
-                    ),
-            )
-            .when(!self.show_run_result, |d| {
-                d.child(
-                    Switch::new("follow-logs")
-                        .label(crate::i18n::tr("Follow output"))
-                        .checked(self.follow_logs)
-                        .on_click(cx.listener(|this, value, _, cx| {
-                            this.follow_logs = *value;
-                            if *value {
-                                this.log_scroll.scroll_to_bottom();
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(self.show_run_result, |d| {
-                d.child(
-                    col()
-                        .id("run-original-output")
-                        .overflow_y_scroll()
-                        .flex_1()
-                        .min_h_0()
-                        .p_4()
-                        .bg(rgb(colors.side))
-                        .rounded(px(crate::appearance::GROUP_RADIUS))
-                        .font_family("Menlo")
-                        .text_xs()
-                        .child(selectable_raw(run.output.clone()))
-                        .map(observed),
-                )
-            })
-            .when(!self.show_run_result, |d| {
-                d.child(
-                    col()
-                        .id("run-log-panel")
-                        .track_scroll(&self.log_scroll)
-                        .overflow_y_scroll()
-                        .flex_1()
-                        .min_h_0()
-                        .p_4()
-                        .gap_3()
-                        .bg(rgb(colors.side))
-                        .rounded(px(crate::appearance::GROUP_RADIUS))
-                        .font_family("Menlo")
-                        .text_xs()
-                        .children(run.logs.iter().map(|line| {
-                            div()
-                                .text_color(rgb(if line.starts_with("[error]") {
-                                    colors.danger
-                                } else {
-                                    colors.secondary
-                                }))
-                                .child(selectable(line.clone()))
-                        }))
-                        .map(observed),
-                )
-            })
-            .map(observed)
-    }
-}
-
-impl TaskApp {
-    pub(crate) fn open_technical_details(
-        &mut self,
-        task: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(run) = self
-            .store
-            .runs()
-            .iter()
-            .rev()
-            .find(|run| run.task_id == task && run.project_plan.is_none())
-        else {
-            return;
-        };
-        self.open_technical_details_for_run(run.id, window, cx);
-    }
-
-    pub(crate) fn open_technical_details_for_run(
-        &mut self,
-        run_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.store.runs().iter().any(|run| run.id == run_id) {
-            return;
-        }
-        self.technical_details_modal = Some(TechnicalDetailsModal {
-            run_id,
-            show_raw_output: true,
-            opener_focus: window.focused(cx),
-            log_scroll: gpui_kit::ScrollHandle::new(),
-            opener_route: self.nav.route().clone(),
-            opener_result: self.show_run_result,
-            opener_details: self.show_run_details,
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn open_automation_technical_details(
-        &mut self,
-        run_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_technical_details_for_run(run_id, window, cx);
-    }
-
-    pub(crate) fn close_technical_details(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let modal = self.technical_details_modal.take();
-        if let Some(modal) = &modal {
-            if self.nav.route() != &modal.opener_route {
-                let _ = self.nav.replace_route(&self.store, modal.opener_route.clone());
-            }
-            self.show_run_result = modal.opener_result;
-            self.show_run_details = modal.opener_details;
-        }
-        let opener = modal.and_then(|modal| modal.opener_focus);
-        if let Some(opener) = opener {
-            window.focus(&opener, cx);
-        } else {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn technical_details_modal(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(modal) = &self.technical_details_modal else {
-            return div().into_any_element();
-        };
-        let Some(run) = self.store.runs().iter().find(|run| run.id == modal.run_id) else {
-            return div().into_any_element();
-        };
-        let entity = cx.entity().downgrade();
-        let logs_entity = entity.clone();
-        let output_entity = entity.clone();
-        let logs = run.logs.join("\n\n");
-        let output = run.output.clone();
-        let show_raw_output = modal.show_raw_output;
-        let log_scroll = modal.log_scroll.clone();
-        let copy_output = output.clone();
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x000000a0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_technical_details(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                col()
-                    .id("technical-details-modal")
-                    .w(px(860.))
-                    .max_w_full()
-                    .h(relative(0.9))
-                    .max_h_full()
-                    .p_6()
-                    .gap_4()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        |_, _, cx| cx.stop_propagation(),
-                    )
-                    .map(|d| crate::appearance::floating_surface(d, cx))
-                    .child(
-                        row()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(selectable(crate::i18n::tr("Technical details"))),
-                            )
-                            .child(
-                                button("technical-details-close", "Close")
-                                    .icon(assets::IconName::Close)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_technical_details(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .id("technical-details-metadata")
-                            .max_h(px(140.))
-                            .overflow_y_scroll()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .text_xs()
-                            .child(crate::views::execution_metadata(
-                                format!("Run {} · {}", run.id, crate::i18n::tr_string(run.stage.label())),
-                                run.agent.to_string(),
-                                if run.model.is_empty() {
-                                    "Not recorded"
-                                } else {
-                                    run.model.as_str()
-                                },
-                                cx,
-                            ))
-                            .when_some(self.store.task(run.task_id), |details, task| {
-                                details.child(label(format!("Task: {}", self.store.identifier(task)), cx))
-                            })
-                            .child(label(format!("Folder: {}", run.directory), cx))
-                            .child(label(
-                                format!(
-                                    "Queued: {} · Started: {} · Finished: {}",
-                                    crate::time_display::timestamp(if run.queued_at.is_empty() {
-                                        "Not recorded"
-                                    } else {
-                                        &run.queued_at
-                                    }),
-                                    crate::time_display::timestamp(
-                                        if run.status == "Queued" || run.started_at.is_empty() {
-                                            "Not started"
-                                        } else {
-                                            &run.started_at
-                                        }
-                                    ),
-                                    crate::time_display::timestamp(run.ended_at.as_deref().unwrap_or(
-                                        if run.status == "Queued" {
-                                            "—"
-                                        } else if run.status == "Running" {
-                                            "In progress"
-                                        } else {
-                                            "Not recorded"
-                                        }
-                                    ))
-                                ),
-                                cx,
-                            ))
-                            .child(label(
-                                format!(
-                                    "Session: {} · Exit: {:?}",
-                                    run.session_id.as_deref().unwrap_or("Not available"),
-                                    run.exit_code
-                                ),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(
-                                crate::controls::select_button(
-                                    "technical-details-show-logs",
-                                    "Live logs",
-                                    !show_raw_output,
-                                    cx,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = logs_entity.update(cx, |app, cx| {
-                                        if let Some(modal) = app.technical_details_modal.as_mut() {
-                                            modal.show_raw_output = false;
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(
-                                crate::controls::select_button(
-                                    "technical-details-show-output",
-                                    "Saved output",
-                                    show_raw_output,
-                                    cx,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = output_entity.update(cx, |app, cx| {
-                                        if let Some(modal) = app.technical_details_modal.as_mut() {
-                                            modal.show_raw_output = true;
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(
-                                button("technical-details-copy-logs", "Copy logs").on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            logs.clone(),
-                                        ))
-                                    },
-                                ),
-                            )
-                            .child(
-                                button("technical-details-copy-output", "Copy output")
-                                    .disabled(copy_output.is_empty())
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_output.clone(),
-                                        ))
-                                    }),
-                            ),
-                    )
-                    .when(show_raw_output, |d| {
-                        d.child(
-                            col()
-                                .id("technical-details-output")
-                                .overflow_y_scroll()
-                                .flex_1()
-                                .min_h_0()
-                                .p_4()
-                                .bg(rgb(palette(cx).side))
-                                .rounded(px(crate::appearance::GROUP_RADIUS))
-                                .font_family("Menlo")
-                                .text_xs()
-                                .child(selectable_raw(output.clone()))
-                                .map(observed),
-                        )
-                    })
-                    .when(!show_raw_output, |d| {
-                        d.child(
-                            col()
-                                .id("technical-details-logs")
-                                .track_scroll(&log_scroll)
-                                .overflow_y_scroll()
-                                .flex_1()
-                                .min_h_0()
-                                .p_4()
-                                .gap_3()
-                                .bg(rgb(palette(cx).side))
-                                .rounded(px(crate::appearance::GROUP_RADIUS))
-                                .font_family("Menlo")
-                                .text_xs()
-                                .children(run.logs.iter().map(|line| {
-                                    div()
-                                        .text_color(rgb(if line.starts_with("[error]") {
-                                            palette(cx).danger
-                                        } else {
-                                            palette(cx).secondary
-                                        }))
-                                        .child(selectable(line.clone()))
-                                }))
-                                .map(observed),
-                        )
-                    }),
-            )
-            .track_focus(&self.modal_focus)
-            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    app.close_technical_details(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .focus_trap("technical-details-focus", &self.modal_focus)
-            .into_any_element()
     }
 }

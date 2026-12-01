@@ -66,11 +66,11 @@ mod i18n_catalog_export;
 #[cfg(feature = "qa")]
 mod intake_qa;
 mod intake_views;
+mod legacy_execution_migration;
 #[cfg(feature = "qa")]
 mod live_performance_qa;
 #[cfg(feature = "qa")]
 mod live_persistence_qa;
-mod legacy_execution_migration;
 mod live_save_app;
 mod material_app;
 #[cfg(feature = "qa")]
@@ -108,6 +108,10 @@ mod qa;
 mod recovery;
 #[cfg(feature = "qa")]
 mod recovery_qa;
+mod remote_api;
+mod remote_config;
+mod remote_refresh;
+mod remote_storage;
 #[cfg(feature = "qa")]
 mod render_qa;
 mod report_git;

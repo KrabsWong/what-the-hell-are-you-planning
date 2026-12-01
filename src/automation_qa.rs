@@ -1946,9 +1946,7 @@ struct DispatchUiState {
     result_dialog: Option<u64>,
     settings_dialog: bool,
     objective: String,
-    follow_logs: bool,
     show_run_result: bool,
-    show_run_details: bool,
     detail_scroll: gpui_kit::Point<gpui_kit::Pixels>,
     result_scroll: gpui_kit::Point<gpui_kit::Pixels>,
     automation_scroll: gpui_kit::Point<gpui_kit::Pixels>,
@@ -1967,9 +1965,7 @@ fn dispatch_ui_state(cx: &mut HeadlessAppContext, app: &Entity<TaskApp>) -> Disp
             result_dialog: a.period_overlay(),
             settings_dialog: a.settings_overlay(),
             objective: a.automation_ui.objective.read(cx).value().to_string(),
-            follow_logs: a.follow_logs,
             show_run_result: a.show_run_result,
-            show_run_details: a.show_run_details,
             detail_scroll: a.detail_scroll.offset(),
             result_scroll: a.result_scroll.offset(),
             automation_scroll: a.automation_ui.scroll.offset(),
@@ -2080,7 +2076,6 @@ print(json.dumps({'type':'text','part':{'text':json.dumps({'status':'complete','
                         a.fixture_select_task(None);
                         a.note_selected_run(Some(report_run_id));
                         a.show_run_result = true;
-                        a.show_run_details = false;
                     }
                     "dirty-form" => {
                         a.set_scope_identity(Scope::Automations);
@@ -2947,13 +2942,11 @@ fn completion_boundary_check(root: &Path) {
                             a.set_scope_identity(Scope::All);
                             a.note_selected_run(Some(run_id));
                             a.show_run_result = true;
-                            a.show_run_details = false;
                             a.detail_scroll.set_offset(point(px(0.), px(-110.)));
                             a.result_scroll.set_offset(point(px(0.), px(-130.)));
                         } else {
                             a.set_scope_identity(Scope::Settings);
                             a.show_run_result = false;
-                            a.show_run_details = true;
                         }
                         assert!(a.storage_error.is_empty(), "{}", a.storage_error);
                         cx.notify();
@@ -6207,16 +6200,13 @@ fn ui_interaction(root: &Path) -> PathBuf {
             a.set_result_selection(Some(automation_task), a.selected_run());
             a.set_scope_identity(Scope::All);
             a.note_selected_run(Some(automation_run));
-            a.show_run_details = false;
             a.show_run_result = false;
             cx.notify();
         });
         w.render_frame(cx);
     })
     .unwrap();
-    cx.update_window(handle, |_, _w, _| {
-    })
-    .unwrap();
+    cx.update_window(handle, |_, _w, _| {}).unwrap();
     screenshot(&mut cx, handle, &directory, "06-results-blank-column.png");
 
     // Automation results are a separate sidebar section from research results.

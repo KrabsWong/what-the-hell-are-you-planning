@@ -172,13 +172,18 @@ pub fn import_bytes(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachm
     File::open(&root)
         .and_then(|folder| folder.sync_all())
         .map_err(|e| format!("Cannot sync attachment folder: {e}"))?;
-    Ok(Attachment {
+    let attachment = Attachment {
         name: name.into(),
         relative_path: format!("attachments/{filename}"),
         media_type: media_type.into(),
         size: bytes.len() as u64,
         content_sha256: format!("{:x}", Sha256::digest(&bytes)),
-    })
+    };
+    if let Err(error) = crate::remote_storage::upload_imported_attachment(&attachment, &bytes) {
+        let _ = fs::remove_file(&destination);
+        return Err(error);
+    }
+    Ok(attachment)
 }
 
 pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
@@ -190,6 +195,10 @@ pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, Stri
         || attachment.relative_path.contains('\\')
     {
         return Err("Invalid managed attachment path.".into());
+    }
+    let expected = data_dir.join(relative);
+    if !expected.is_file() {
+        let _ = crate::remote_storage::ensure_remote_attachment(data_dir, attachment);
     }
     let root = data_dir.join("attachments");
     if fs::symlink_metadata(&root)

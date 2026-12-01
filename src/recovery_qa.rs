@@ -5,7 +5,7 @@ use crate::{
     persistence::Storage,
     recovery::SessionCheck,
 };
-use gpui_kit::{test::{TestQueryExt, TestWindowExt}, *};
+use gpui_kit::{test::TestWindowExt, *};
 use std::{
     path::Path,
     sync::Arc,
@@ -241,21 +241,11 @@ print(json.dumps({'type':'text','part':{'text':json.dumps(result)}}),flush=True)
         w.render_frame(cx);
         assert_eq!(app.read(cx).selected(), Some(goals[1].1[0]));
         w.click("task-actions-menu", cx);
-        assert!(w.find_by_label("Technical details").visible());
-        let item = w
-            .within("popup-menu")
-            .find_by_label("Technical details")
-            .path()
-            .last()
-            .cloned()
-            .unwrap();
-        w.within("popup-menu").click(item, cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).technical_details_modal.is_some());
-        assert!(w.find("technical-details-modal").visible());
-        assert!(w.try_find("step-execution-panel").is_some());
-        w.click("technical-details-close", cx);
-        assert!(app.read(cx).technical_details_modal.is_none());
+        assert!(
+            w.within("popup-menu")
+                .try_find_by_label("Technical details")
+                .is_none()
+        );
         assert!(w.try_find("step-execution-panel").is_some());
 
     })
@@ -342,7 +332,6 @@ print(json.dumps({'type':'text','part':{'text':json.dumps(result)}}),flush=True)
         app.update(cx, |a, _| {
             a.note_selected_run(Some(4));
             a.show_run_result = true;
-            a.show_run_details = false;
         });
         w.render_frame(cx);
         assert!(

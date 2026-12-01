@@ -11,6 +11,7 @@ use crate::persistence_journal::{
     Ack, AckOutcome, CommitCoordinator, CommitSink, DurableReceipt, EnqueueError, EnqueueRejection,
     StagedGroup, StepOutcome,
 };
+use crate::remote_storage::RemoteStorage;
 use crate::sqlite_v4::{Fault, SqliteV4};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -448,26 +449,50 @@ enum WorkerRequest {
     SetFault(Fault),
 }
 
-struct WorkerSink {
-    database: SqliteV4,
-    #[cfg(any(test, feature = "qa"))]
-    fault: Option<Fault>,
+enum WorkerSink {
+    Local {
+        database: SqliteV4,
+        #[cfg(any(test, feature = "qa"))]
+        fault: Option<Fault>,
+    },
+    Remote(RemoteStorage),
 }
 
 impl CommitSink for WorkerSink {
     fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
         #[cfg(any(test, feature = "qa"))]
-        if let Some(fault) = self.fault {
-            return self
-                .database
-                .commit_group_with_fault(group, fault)
-                .map(|_| ())
-                .map_err(|error| format!("{error:?}"));
+        let fault = if let Self::Local { fault, .. } = self {
+            *fault
+        } else {
+            None
+        };
+        #[cfg(not(any(test, feature = "qa")))]
+        let fault: Option<Fault> = None;
+        match self {
+            Self::Local { database, .. } => {
+                #[cfg(any(test, feature = "qa"))]
+                if let Some(fault) = fault {
+                    return database
+                        .commit_group_with_fault(group, fault)
+                        .map(|_| ())
+                        .map_err(|error| format!("{error:?}"));
+                }
+                database
+                    .commit_group(group)
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:?}"))
+            }
+            Self::Remote(storage) => storage.commit(group),
         }
-        self.database
-            .commit_group(group)
-            .map(|_| ())
-            .map_err(|error| format!("{error:?}"))
+    }
+}
+
+impl WorkerSink {
+    #[cfg(any(test, feature = "qa"))]
+    fn set_fault(&mut self, fault: Option<Fault>) {
+        if let Self::Local { fault: slot, .. } = self {
+            *slot = fault;
+        }
     }
 }
 
@@ -515,6 +540,61 @@ impl PersistenceWorker {
             None,
             Some(intent_path),
         )
+    }
+
+    /// Start the same ordered worker against cloud storage. Local generations
+    /// still start at zero; the sink owns the independent D1 `server_rev`.
+    pub(crate) fn start_remote(
+        session: &crate::remote_storage::RemoteRuntime,
+        options: WorkerOptions,
+        intent_path: PathBuf,
+    ) -> Result<Self, String> {
+        let workspace = session.workspace;
+        let (submit_tx, submit_rx) = sync_channel(options.channel_capacity.max(1));
+        let (event_tx, event_rx) = sync_channel(options.event_capacity.max(1));
+        let budget = Arc::new(Mutex::new(Budget {
+            max_groups: options.max_retained_groups.max(1),
+            max_bytes: options.max_retained_bytes.max(1),
+            ..Budget::default()
+        }));
+        let hold = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_budget = budget.clone();
+        let worker_hold = hold.clone();
+        let worker_shutdown = shutdown.clone();
+        let sink = RemoteStorage::new(session);
+        let join = thread::Builder::new()
+            .name("t14-persistence-remote".into())
+            .spawn(move || {
+                worker_main(
+                    None,
+                    Some(sink),
+                    workspace,
+                    options,
+                    Duration::ZERO,
+                    None,
+                    Some(intent_path),
+                    submit_rx,
+                    event_tx,
+                    worker_budget,
+                    worker_hold,
+                    worker_shutdown,
+                )
+            })
+            .map_err(|error| format!("cannot spawn remote persistence worker: {error}"))?;
+        Ok(Self {
+            workspace,
+            submissions: submit_tx,
+            events: event_rx,
+            join: Some(join),
+            budget,
+            hold,
+            shutdown,
+            durable_generation: 0,
+            started: false,
+            startup_error: None,
+            last_error: None,
+        })
     }
 
     #[cfg(any(test, feature = "qa"))]
@@ -577,8 +657,8 @@ impl PersistenceWorker {
             .name("t14-persistence".into())
             .spawn(move || {
                 worker_main(
-                    path,
-                    root,
+                    Some((path, root)),
+                    None,
                     workspace,
                     options,
                     delay,
@@ -783,13 +863,12 @@ impl Drop for PersistenceWorker {
 }
 
 fn worker_main(
-    path: PathBuf,
-    root: PathBuf,
+    local: Option<(PathBuf, PathBuf)>,
+    remote: Option<RemoteStorage>,
     workspace: u64,
     options: WorkerOptions,
     delay: Duration,
-    #[allow(unused_variables, unused_mut)]
-    mut fault: Option<Fault>,
+    #[allow(unused_variables, unused_mut)] mut fault: Option<Fault>,
     intent_path: Option<PathBuf>,
     submissions: Receiver<WorkerRequest>,
     events: SyncSender<WorkerEvent>,
@@ -797,17 +876,35 @@ fn worker_main(
     hold: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let database = match SqliteV4::open(&path, &root, workspace) {
-        Ok(database) => database,
-        Err(message) => {
-            let _ = events.send(WorkerEvent::Failed { message });
-            return;
-        }
-    };
-    let durable = match database.durable_generation() {
-        Ok(value) => value,
-        Err(message) => {
-            let _ = events.send(WorkerEvent::Failed { message });
+    let (sink, durable) = match (local, remote) {
+        (Some((path, root)), None) => match SqliteV4::open(&path, &root, workspace) {
+            Ok(database) => {
+                let durable = match database.durable_generation() {
+                    Ok(value) => value,
+                    Err(message) => {
+                        let _ = events.send(WorkerEvent::Failed { message });
+                        return;
+                    }
+                };
+                (
+                    WorkerSink::Local {
+                        database,
+                        #[cfg(any(test, feature = "qa"))]
+                        fault,
+                    },
+                    durable,
+                )
+            }
+            Err(message) => {
+                let _ = events.send(WorkerEvent::Failed { message });
+                return;
+            }
+        },
+        (None, Some(storage)) => (WorkerSink::Remote(storage), 0),
+        _ => {
+            let _ = events.send(WorkerEvent::Failed {
+                message: "persistence worker has no storage backend".into(),
+            });
             return;
         }
     };
@@ -819,11 +916,7 @@ fn worker_main(
         }
     };
     let mut coordinator = CommitCoordinator::with_durable_generation(
-        WorkerSink {
-            database,
-            #[cfg(any(test, feature = "qa"))]
-            fault,
-        },
+        sink,
         workspace,
         options.max_retained_groups,
         options.max_retained_bytes,
@@ -907,7 +1000,7 @@ fn worker_main(
                 } else {
                     Some(value)
                 };
-                coordinator.sink_mut().fault = fault;
+                coordinator.sink_mut().set_fault(fault);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,

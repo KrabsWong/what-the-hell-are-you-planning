@@ -219,9 +219,7 @@ impl TaskApp {
     /// Open the progress surface requested by an explicit user command. Only
     /// callers that handled a user action use this; dispatch itself never routes.
     pub(crate) fn open_run_progress(&mut self, dispatch: RunDispatch) {
-        self.follow_logs = true;
         self.show_run_result = true;
-        self.show_run_details = false;
         if dispatch.automation_owned {
             self.set_scope_identity(Scope::AutomationRuns);
         } else if let Some(run) = self
@@ -1177,9 +1175,6 @@ impl TaskApp {
             cx.notify();
         }
         if changed {
-            if self.follow_logs {
-                self.log_scroll.scroll_to_bottom();
-            }
             cx.notify();
         }
         if self.persist_if_changed(false) {

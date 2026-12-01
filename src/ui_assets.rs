@@ -29,7 +29,6 @@ assets::icon_assets!(
         RotateCw,
         Clock,
         Close,
-        Code,
         Copy,
         Ellipsis,
         Equal,

@@ -288,15 +288,11 @@ pub fn run() {
                 let before = app.read(cx).store.clone();
                 w.click("run-actions-menu", cx);
                 w.render_frame(cx);
-                let item = w
-                    .within("popup-menu")
-                    .find_by_label("Technical details")
-                    .path()
-                    .last()
-                    .cloned()
-                    .unwrap();
-                w.within("popup-menu").click(item, cx);
-                assert!(w.try_find("run-log-panel").is_some());
+                assert!(
+                    w.within("popup-menu")
+                        .try_find_by_label("Technical details")
+                        .is_none()
+                );
                 assert!(
                     w.try_find("cancel-run").is_none(),
                     "Completed history has no stop action"

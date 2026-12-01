@@ -781,6 +781,20 @@ impl TaskApp {
     /// Reattach the ordered worker after an attachment failure. The v4
     /// workspace stays read-only (never a legacy write) until this succeeds.
     pub(crate) fn retry_live_attachment(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(runtime) = self.remote_attach.clone() {
+            let intent_path = runtime.data_dir.join("dispatch-intents.json");
+            self.dispatch_admission = None;
+            self.attach_dispatch_admission_remote(&runtime, intent_path)?;
+            self.live_save_enabled = true;
+            self.live_workspace = Some(runtime.workspace);
+            self.live_failure = None;
+            self.live_retry_at = None;
+            self.storage_error.clear();
+            self.start_history_reader_remote(&runtime);
+            let _ = self.persist_live_followup();
+            self.start_pump(cx);
+            return Ok(());
+        }
         let Some((path, root, incarnation)) = self.live_attach.clone() else {
             return Err("This workspace has no incremental persistence target.".into());
         };
@@ -795,6 +809,126 @@ impl TaskApp {
         let _ = self.persist_live_followup();
         self.start_pump(cx);
         Ok(())
+    }
+
+    pub(crate) fn start_remote_refresh(
+        &mut self,
+        runtime: &crate::remote_storage::RemoteRuntime,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_refresh = None;
+        self.remote_refresh_error = None;
+        match crate::remote_refresh::RemoteRefresh::start(runtime.clone()) {
+            Ok(refresh) => self.remote_refresh = Some(refresh),
+            Err(error) => {
+                self.remote_refresh_error = Some(error.clone());
+                self.toast = error;
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.poll_remote_refresh(cx);
+                        this.remote_refresh.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn poll_remote_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(refresh) = self.remote_refresh.as_ref() else {
+            return;
+        };
+        refresh.set_idle(self.remote_refresh_idle());
+        let mut events = Vec::new();
+        while let Some(event) = refresh.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            match event {
+                crate::remote_refresh::RemoteRefreshEvent::Refreshed {
+                    base_rev,
+                    server_rev,
+                    store,
+                } => {
+                    if !self.remote_refresh_idle() {
+                        continue;
+                    }
+                    let Some(runtime) = self.remote_attach.as_ref() else {
+                        continue;
+                    };
+                    if runtime.rev() != base_rev {
+                        continue;
+                    }
+                    runtime.set_rev(server_rev);
+                    self.apply_remote_refresh(store, cx);
+                }
+                crate::remote_refresh::RemoteRefreshEvent::Failed { message } => {
+                    if self.remote_refresh_error.as_deref() != Some(message.as_str()) {
+                        self.remote_refresh_error = Some(message.clone());
+                        self.toast = message;
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn remote_refresh_idle(&self) -> bool {
+        self.remote_attach.is_some()
+            && self.live_persistence_active()
+            && self.live_failure.is_none()
+            && !self.store.has_tracked_changes()
+            && !self.live_has_pending_receipts()
+            && !self.live_has_deferred_runtime()
+            && self.active_runs.is_empty()
+            && self.queued_runs.is_empty()
+            && !self.dispatch_pump_pending()
+            && self.pending_commit.is_none()
+            && self.pending_stop.is_none()
+            && self.pending_dispatch.is_none()
+            && self.pending_task_edit.is_none()
+            && self.pending_comment_edit.is_none()
+            && self.pending_material_edit.is_none()
+            && self.pending_material_job.is_none()
+            && self.attachment_import.is_none()
+            && self.publishing_job.is_none()
+            && self.notification_job.is_none()
+            && self.stop_intents.is_empty()
+            && !self.recovery_pending()
+            && !self.quit_requested
+            && !self.window_close_requested
+            && self.task_editor_overlay().is_none()
+            && self.period_overlay().is_none()
+            && self.planning_attempt_overlay().is_none()
+            && !self.settings_overlay()
+            && self.task_detail_modal.is_none()
+    }
+
+    fn apply_remote_refresh(&mut self, store: Store, cx: &mut Context<Self>) {
+        self.store = store;
+        self.last_saved = self.store.clone();
+        self.automation_ui.clear_store_caches();
+        self.render_statuses.borrow_mut().clear();
+        self.render_executions.borrow_mut().clear();
+        self.history_cache.clear();
+        self.run_body_state.clear();
+        self.reconcile_nav_after_store_change();
+        self.remote_refresh_error = None;
+        self.toast = "Updated from another device".into();
+        if !self.automation_timer_armed {
+            self.arm_automation_timer(cx);
+        }
+        cx.notify();
     }
 
     /// Replay one-shot runtime callbacks once continuation capacity frees.
@@ -850,6 +984,20 @@ impl TaskApp {
         incarnation: u64,
     ) {
         match crate::history_reader::HistoryReader::start(path, root, incarnation) {
+            Ok(reader) => self.history_reader = Some(reader),
+            Err(error) => {
+                self.storage_error = format!(
+                    "Indexed history and lazy report loading are unavailable; the workspace remains readable from the loaded copy: {error}"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn start_history_reader_remote(
+        &mut self,
+        runtime: &crate::remote_storage::RemoteRuntime,
+    ) {
+        match crate::history_reader::HistoryReader::start_remote(runtime.api.clone()) {
             Ok(reader) => self.history_reader = Some(reader),
             Err(error) => {
                 self.storage_error = format!(
@@ -1678,6 +1826,10 @@ impl TaskApp {
         self.live_deferred_after_run.clear();
         self.live_deferred_recovery = false;
         self.live_workspace = None;
+        self.remote_attach = None;
+        self.remote_refresh = None;
+        self.remote_refresh_error = None;
+        self.remote_leases.clear();
         self.live_failure = None;
         self.live_retry_at = None;
         self.live_save_inflight_epoch = None;

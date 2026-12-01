@@ -17,12 +17,12 @@ use std::{
 };
 
 const PLAN: &str = r#"{"tasks":[{"title":"Collect demand-side evidence: capital expenditure and data-center plans across hyperscalers, second-tier clouds, enterprise builds and sovereign AI","instructions":"Isolated UI acceptance only; record original evidence.","kind":"collect","depends_on":[]},{"title":"Analyze supply and demand changes and risks","instructions":"Verify the prior materials.","kind":"analyze","depends_on":[0]},{"title":"Write the final research report","instructions":"Separate facts from assumptions.","kind":"advise","depends_on":[1]}]}"#;
-const REPORT: &str = "## Semiconductor industry research\n\nThis is an isolated UI acceptance report, not actual market analysis.\n\n### Key conclusion\n\nThe result body should be the main reading surface. Raw logs, session IDs, model identifiers and run directories remain under technical details.\n\n### Items to verify\n\n- Compare the data definitions used by different companies.\n- Retain original sources and supplemental materials.\n- Let the user decide whether to continue the research.";
+const REPORT: &str = "## Semiconductor industry research\n\nThis is an isolated UI acceptance report, not actual market analysis.\n\n### Key conclusion\n\nThe result body should be the main reading surface. Raw logs, session IDs, model identifiers and run directories stay out of the default reader.\n\n### Items to verify\n\n- Compare the data definitions used by different companies.\n- Retain original sources and supplemental materials.\n- Let the user decide whether to continue the research.";
 const APPENDIX: &str = "## Appendix\n\n| Claim | Evidence |\n| --- | --- |\n| Isolated layout check | Fixture-only verification detail |";
 const CLI: &str = r#"#!/usr/bin/python3
-import json,time
+import json,sys,time
 print(json.dumps({'type':'text','part':{'text':'{"status":"complete","report":"RAW_PROTOCOL_SENTINEL"}'}}),flush=True)
-print(json.dumps({'type':'reasoning','part':{'text':'UI_QA_PROCESS_READY'}}),flush=True)
+print('UI_QA_PROCESS_READY',file=sys.stderr,flush=True)
 time.sleep(30)
 "#;
 
@@ -492,7 +492,6 @@ fn run_checks(layout_only: bool) {
 
             cx.update_window(handle, |_, w, cx| {
                 assert!(app.read(cx).show_run_result);
-                assert!(!app.read(cx).show_run_details);
                 assert!(w.try_find("run-technical-panel").is_none());
                 assert!(w.try_find("run-log-panel").is_none());
                 assert!(w.try_find("workflow").is_none());
@@ -506,18 +505,13 @@ fn run_checks(layout_only: bool) {
                 click_in(w, cx, "research-result-scroll", "toggle-result-sources");
                 assert!(w.try_find("result-source-0").is_none());
                 assert_eq!(w.find_all("cancel-run").len(), 0);
-            })
-            .unwrap();
-            choose_menu_label(&mut cx, handle, "run-actions-menu", "Technical details");
-            cx.update_window(handle, |_, w, cx| {
-                assert!(app.read(cx).technical_details_modal.is_some());
-                assert!(w.find("technical-details-modal").visible());
-                w.click("technical-details-show-logs", cx);
-                assert!(w.find("technical-details-logs").visible());
-                w.click("technical-details-show-output", cx);
-                assert!(w.find("technical-details-output").visible());
-                w.click("technical-details-close", cx);
-                assert!(app.read(cx).technical_details_modal.is_none());
+                w.click("run-actions-menu", cx);
+                w.render_frame(cx);
+                assert!(
+                    w.within("popup-menu")
+                        .try_find_by_label("Technical details")
+                        .is_none()
+                );
                 assert_eq!(app.read(cx).selected_run(), Some(report_id));
             })
             .unwrap();
@@ -542,7 +536,6 @@ fn run_checks(layout_only: bool) {
                         let r = a.store.run_at_mut(0).unwrap();
                         r.status = status.into();
                         r.output = output.into();
-                        a.show_run_details = false;
                         a.show_run_result = true;
                         cx.notify();
                     });
@@ -586,8 +579,7 @@ fn run_checks(layout_only: bool) {
                     .iter()
                     .any(|l| l.contains("UI_QA_PROCESS_READY"))
             });
-            cx.update_window(handle, |_, w, cx| {
-                assert!(!app.read(cx).show_run_details);
+            cx.update_window(handle, |_, w, _| {
                 assert!(w.find("run-progress").visible());
                 assert_eq!(w.find_all("cancel-run").len(), 1);
                 assert!(w.try_find("result-cancel-run").is_none());
@@ -651,7 +643,7 @@ fn run_checks(layout_only: bool) {
                 assert_eq!(app.read(cx).store, before);
                 assert_eq!(app.read(cx).task_result_context(), Some(goal));
                 assert_eq!(app.read(cx).sidebar_scope(), Scope::Project(1));
-                
+
                 w.click("navigation-back", cx);
                 let state = app.read(cx);
                 assert_eq!(
@@ -684,7 +676,6 @@ fn run_checks(layout_only: bool) {
                 w.click("task-view-result", cx);
                 assert_eq!(app.read(cx).task_result_context(), Some(steps[0]));
                 assert_eq!(app.read(cx).sidebar_scope(), Scope::Project(1));
-                
             })
             .unwrap();
             screenshot(&mut cx, handle, &directory, "08-inline-task-result.png");

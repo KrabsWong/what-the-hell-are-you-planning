@@ -1460,14 +1460,12 @@ impl TaskApp {
                         .px_1()
                         .flex_shrink_0()
                         .disabled(!back_available)
-                        .tooltip(crate::i18n::tr(if self.show_run_details {
-                            "Back to result · ⌘[".into()
-                        } else {
+                        .tooltip(crate::i18n::tr(
                             destination
                                 .clone()
                                 .map(|name| format!("Back to {name} · ⌘["))
-                                .unwrap_or_else(|| "Back to previous page · ⌘[".into())
-                        }))
+                                .unwrap_or_else(|| "Back to previous page · ⌘[".into()),
+                        ))
                         .on_click(cx.listener(|a, _, w, cx| a.request_back(w, cx))),
                 )
             })

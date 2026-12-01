@@ -203,7 +203,7 @@ pub fn parse_event(line: &str) -> Vec<Event> {
         return vec![];
     }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return vec![Event::Log(opencode::clip(line, 8000))];
+        return vec![];
     };
     match value["type"].as_str().unwrap_or("event") {
         "thread.started" => value["thread_id"]
@@ -215,10 +215,7 @@ pub fn parse_event(line: &str) -> Vec<Event> {
             match item["type"].as_str().unwrap_or("unknown") {
                 "agent_message" => {
                     let text = item["text"].as_str().unwrap_or("");
-                    vec![
-                        Event::Log(opencode::clip(text, 8000)),
-                        Event::Text(opencode::clip(text, 128_000)),
-                    ]
+                    vec![Event::Text(opencode::clip(text, 128_000))]
                 }
                 "command_execution" => {
                     // Reuse the browser handoff detector, including its actual-command check.
@@ -227,10 +224,6 @@ pub fn parse_event(line: &str) -> Vec<Event> {
                     opencode::parse_event(&tool.to_string())
                 }
                 "mcp_tool_call" if item["server"] == "planning_ego" && item["tool"] == "run" => {
-                    let mut events = vec![Event::Log(opencode::clip(
-                        &format!("[browser] {item}"),
-                        8000,
-                    ))];
                     let output = item["result"]["content"]
                         .as_array()
                         .into_iter()
@@ -241,24 +234,21 @@ pub fn parse_event(line: &str) -> Vec<Event> {
                     if output.contains(": A browser permission prompt")
                         && output.contains("The user now controls this task space")
                     {
-                        events.push(Event::BrowserBlocked("ego(lite) needs your attention. Handle its browser permission prompt, then confirm before resuming the same research Space.".into()));
+                        vec![Event::BrowserBlocked(
+                            "ego(lite) needs your attention. Handle its browser permission prompt, then confirm before resuming the same research Space.".into(),
+                        )]
+                    } else {
+                        vec![]
                     }
-                    events
                 }
-                kind => vec![Event::Log(opencode::clip(
-                    &format!("[{kind}] {item}"),
-                    8000,
-                ))],
+                _ => vec![],
             }
         }
         "turn.failed" | "error" => vec![Event::Log(opencode::clip(
             &format!("[error] {value}"),
-            8000,
+            opencode::MAX_LOG_CHARS,
         ))],
-        kind => vec![Event::Log(opencode::clip(
-            &format!("[{kind}] {value}"),
-            8000,
-        ))],
+        _ => vec![],
     }
 }
 
@@ -321,13 +311,17 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::Text(t) if t == "研究结果"))
         );
+        assert!(!events.iter().any(|e| matches!(e, Event::Log(_))));
+        assert!(parse_event("plain stdout").is_empty());
         assert!(
             !parse_event(
                 r#"{"type":"item.completed","item":{"type":"reasoning","text":"thinking"}}"#
             )
             .iter()
-            .any(|e| matches!(e, Event::Text(_)))
+            .any(|e| matches!(e, Event::Text(_) | Event::Log(_)))
         );
+        let err = parse_event(r#"{"type":"turn.failed","error":{"message":"quota"}}"#);
+        assert!(matches!(&err[0], Event::Log(line) if line.starts_with("[error]")));
         assert!(is_failure(
             r#"{"type":"turn.failed","error":{"message":"quota"}}"#
         ));

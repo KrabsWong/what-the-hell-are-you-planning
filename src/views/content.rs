@@ -625,11 +625,6 @@ impl TaskApp {
         // Automation-owned steps belong to their automation; they must not be
         // archived individually from the Research task surface.
         let automation_owned = t.automation_id.is_some();
-        let has_attempts = self
-            .store
-            .runs()
-            .iter()
-            .any(|run| run.task_id == id && run.project_plan.is_none());
         let header_status = self.display_task_status(id);
         let show_header_status = header_status.execution.shows_dot();
         let goal_topic = is_goal
@@ -825,7 +820,6 @@ impl TaskApp {
                         move |mut menu, _, _| {
                             let edit = task_menu_entity.clone();
                             let archive = task_menu_entity.clone();
-                            let details = task_menu_entity.clone();
                             let versions = task_menu_entity.clone();
                             menu = menu
                                 .label(crate::i18n::tr(if is_goal { "Goal" } else { "Task" }))
@@ -902,22 +896,6 @@ impl TaskApp {
                                             .on_click(move |_, w, cx| {
                                                 let _ = moving.update(cx, |a, cx| {
                                                     a.request_topic_move(topic_id, w, cx);
-                                                });
-                                            }),
-                                    );
-                            }
-                            if has_attempts {
-                                menu = menu
-                                    .separator()
-                                    .label(crate::i18n::tr("Diagnostics"))
-                                    .item(
-                                        PopupMenuItem::new(crate::i18n::tr("Technical details"))
-                                            .icon(assets::IconName::Code)
-                                            .on_click(move |_, w, cx| {
-                                                let _ = details.update(cx, |a, cx| {
-                                                    a.task_detail_modal = None;
-                                                    a.open_technical_details(id, w, cx);
-                                                    cx.notify();
                                                 });
                                             }),
                                     );

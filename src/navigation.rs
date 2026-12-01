@@ -469,7 +469,6 @@ impl TaskApp {
         }
         // Commit the whole destination only after the read ends. Do not defer
         // again on failure: its report-specific retry must remain reachable.
-        self.show_run_details = false;
         self.show_run_result = true;
         if let Some(task) = pending.context {
             self.navigation
@@ -582,7 +581,6 @@ impl TaskApp {
     pub(crate) fn clear_navigation_overlays(&mut self) {
         self.save_feedback = None;
         self.draft = None;
-        self.technical_details_modal = None;
         self.task_detail_modal = None;
         self.task_detail_modal_opener = None;
         let _ = self.close_task_editor_overlay();

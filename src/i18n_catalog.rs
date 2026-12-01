@@ -533,7 +533,6 @@ pub(crate) static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Target branch", "目标分支"),
     ("Task", "任务"),
     ("Task not found", "未找到任务"),
-    ("Technical details", "技术详情"),
     (
         "This planning attempt is no longer available.",
         "此规划尝试已不可用。",
@@ -707,8 +706,8 @@ pub(crate) static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Analysis · {id}", "分析 · {id}"),
     ("Approved version: v{}", "已批准版本：v{}"),
     (
-        "Archived, but run {id}'s background session could not be stopped: {error}. Check its technical details.",
-        "已归档，但运行 {id} 的后台会话无法停止：{error}。请查看其技术详情。",
+        "Archived, but run {id}'s background session could not be stopped: {error}. Check your local agent session before retrying.",
+        "已归档，但运行 {id} 的后台会话无法停止：{error}。重试前请检查本地代理会话。",
     ),
     (
         "Attachment folder is unavailable: {e}",

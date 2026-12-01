@@ -18,6 +18,7 @@ pub(crate) struct PreparedWorkspace {
     store: Option<crate::domain::Store>,
     backup: Option<std::path::PathBuf>,
     live: Option<crate::persistence_live::LiveStartup>,
+    remote: Option<crate::remote_storage::RemoteRuntime>,
 }
 pub(crate) enum WorkspaceOpenEvent {
     Progress(&'static str),
@@ -49,6 +50,51 @@ fn probe_agent(agent: &str, path: &str) -> Result<String, String> {
     Ok(version.trim().to_owned())
 }
 impl TaskApp {
+    pub(crate) fn begin_remote_workspace_open(
+        &mut self,
+        config: crate::remote_config::RemoteConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if self.startup.workspace_pending.is_some() {
+            return;
+        }
+        self.cancel_automation_timer();
+        self.workspace_required = true;
+        self.startup.required = true;
+        self.storage_error.clear();
+        self.startup.workspace_phase = Some("Connecting to your cloud workspace…");
+        self.startup.pending = None;
+        self.startup.checks = None;
+        let (tx, rx) = mpsc::channel();
+        self.startup.workspace_pending = Some(rx);
+        std::thread::spawn(move || {
+            let report = |phase: &'static str| {
+                let _ = tx.send(WorkspaceOpenEvent::Progress(phase));
+            };
+            let result = (|| {
+                let root = std::path::PathBuf::from(config.local_workspace_dir.trim());
+                let destination = crate::workspace::initialize_remote(&root)?;
+                let storage =
+                    crate::persistence::Storage::new(destination.join("workspace.sqlite3"));
+                let lock = storage.acquire_lock()?;
+                report("Loading your work from Cloudflare…");
+                let mut session = crate::remote_storage::open_session(config)?;
+                let store = std::mem::replace(&mut session.store, crate::domain::Store::empty());
+                Ok(PreparedWorkspace {
+                    storage,
+                    lock,
+                    store: Some(store),
+                    backup: None,
+                    live: None,
+                    remote: Some(session.runtime),
+                })
+            })();
+            let _ = tx.send(WorkspaceOpenEvent::Complete(result));
+        });
+        self.start_pump(cx);
+        cx.notify();
+    }
+
     pub(crate) fn begin_workspace_open(
         &mut self,
         storage: crate::persistence::Storage,
@@ -78,10 +124,12 @@ impl TaskApp {
                 cx.notify();
                 return;
             }
-            if self.history_reader.is_none()
-                && let Some((path, root, incarnation)) = self.live_attach.clone()
-            {
-                self.start_history_reader(&path, &root, incarnation);
+            if self.history_reader.is_none() {
+                if let Some(runtime) = self.remote_attach.clone() {
+                    self.start_history_reader_remote(&runtime);
+                } else if let Some((path, root, incarnation)) = self.live_attach.clone() {
+                    self.start_history_reader(&path, &root, incarnation);
+                }
             }
             self.workspace_required = false;
             self.startup.required = true;
@@ -223,6 +271,7 @@ impl TaskApp {
                     store,
                     backup,
                     live,
+                    remote: None,
                 })
             })();
             let _ = tx.send(WorkspaceOpenEvent::Complete(result));
@@ -252,13 +301,24 @@ impl TaskApp {
                     match result {
                         Ok(prepared) => {
                             self.startup.upgrade_backup = prepared.backup;
-                            self.attach_loaded_storage_live(
-                                prepared.storage,
-                                Ok((prepared.lock, prepared.store)),
-                                prepared.live,
-                                window,
-                                cx,
-                            );
+                            if let Some(remote) = prepared.remote {
+                                self.attach_loaded_remote(
+                                    prepared.storage,
+                                    prepared.lock,
+                                    prepared.store,
+                                    remote,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.attach_loaded_storage_live(
+                                    prepared.storage,
+                                    Ok((prepared.lock, prepared.store)),
+                                    prepared.live,
+                                    window,
+                                    cx,
+                                );
+                            }
                             self.workspace_required =
                                 self.storage.is_none() || !self.storage_error.is_empty();
                             if !self.workspace_required {

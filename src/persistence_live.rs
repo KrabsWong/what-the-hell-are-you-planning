@@ -28,7 +28,7 @@ fn sidecar(path: &Path) -> PathBuf {
     path.with_extension("v4-incarnation")
 }
 
-fn normalize_loaded(store: &mut crate::domain::Store) -> Result<(), String> {
+pub(crate) fn normalize_loaded(store: &mut crate::domain::Store) -> Result<(), String> {
     if store.automation_schema_version() == 0 {
         store.set_automation_schema_version(crate::automation::AUTOMATION_SCHEMA_VERSION);
     } else if store.automation_schema_version() > crate::automation::AUTOMATION_SCHEMA_VERSION {

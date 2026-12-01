@@ -687,8 +687,8 @@ pub(crate) static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "打开项目或任务，查看建议的工作并选择要开始的内容。",
     ),
     (
-        "Open the task to check its setup and try again. Technical details contain the error and saved output.",
-        "打开任务以检查其设置并重试。技术详情中包含错误和已保存的输出。",
+        "Open the task to check its setup and try again.",
+        "打开任务以检查其设置并重试。",
     ),
     (
         "Open the task when you want to start it again. Previous completed results are kept.",
@@ -1100,7 +1100,6 @@ pub(crate) static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Task could not start", "任务无法启动"),
     ("Task not found", "未找到任务"),
     ("Task: {}", "任务：{}"),
-    ("Technical details", "技术详情"),
     (
         "The app always creates a `workspace` subfolder inside the folder you choose. Everything it creates lives there; the folder you pick stays otherwise untouched.",
         "应用始终会在你选择的文件夹内创建 `workspace` 子文件夹。它创建的所有内容都存放在那里；你选择的文件夹本身不会因其他原因被改动。",

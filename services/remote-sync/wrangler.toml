@@ -1,0 +1,13 @@
+name = "wthayp-remote-sync"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wthayp-prod"
+database_id = "5527eab2-9627-4ffd-8bc5-3ae2d30d01b5"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "ATTACHMENTS"
+bucket_name = "wthayp-attachments"

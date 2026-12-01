@@ -371,6 +371,32 @@ pub fn initialize(root: &Path, legacy: Option<&Path>) -> Result<PathBuf, String>
     result
 }
 
+/// Prepare runtime folders for cloud-primary mode without creating a local
+/// SQLite source of truth.
+pub fn initialize_remote(root: &Path) -> Result<PathBuf, String> {
+    if !root.is_absolute() || !root.is_dir() {
+        return Err("Choose an existing absolute workspace folder.".into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let destination = root.join("workspace");
+    for relative in ["", "projects", "automations", "attachments", "cache"] {
+        let path = destination.join(relative);
+        fs::create_dir_all(&path)
+            .map_err(|error| format!("Cannot create {}: {error}", path.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            destination.join("attachments"),
+            fs::Permissions::from_mode(0o700),
+        );
+        let _ = fs::set_permissions(destination.join("cache"), fs::Permissions::from_mode(0o700));
+    }
+    save_location(&root)?;
+    Ok(destination)
+}
+
 pub fn legacy_directory() -> Result<Option<PathBuf>, String> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unavailable")?);
     for name in ["What the hell are you planning", "Task Manager"] {

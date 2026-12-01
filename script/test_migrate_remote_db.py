@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+
+import fcntl
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from migrate_remote_db import (
+    MigrationError,
+    build_plan,
+    canonical_snapshot_hash,
+    compact_json,
+    slim_logs,
+    split_batches,
+)
+
+
+SCHEMA = """
+CREATE TABLE database_identity (id INTEGER PRIMARY KEY, incarnation INTEGER, created_at INTEGER);
+CREATE TABLE meta (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE projects (position INTEGER PRIMARY KEY, id INTEGER, kind TEXT, payload TEXT NOT NULL);
+CREATE TABLE tasks (
+    position INTEGER PRIMARY KEY, id INTEGER, project_id INTEGER, topic_id INTEGER,
+    stage TEXT, archived INTEGER, automation_id INTEGER, payload TEXT NOT NULL
+);
+CREATE TABLE policies (position INTEGER PRIMARY KEY, stage INTEGER, payload TEXT NOT NULL);
+CREATE TABLE automations (
+    position INTEGER PRIMARY KEY, id INTEGER, project_id INTEGER, status TEXT,
+    updated_at INTEGER, payload TEXT NOT NULL
+);
+CREATE TABLE runs (
+    position INTEGER PRIMARY KEY, id INTEGER, task_id INTEGER, occurrence_id INTEGER,
+    status TEXT, research_kind TEXT, has_body INTEGER, body_bytes INTEGER,
+    payload TEXT NOT NULL
+);
+CREATE TABLE run_bodies (run_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE occurrence_snapshots (
+    hash TEXT PRIMARY KEY, payload TEXT NOT NULL, refs INTEGER NOT NULL
+);
+CREATE TABLE automation_occurrences (
+    position INTEGER PRIMARY KEY, id INTEGER, automation_id INTEGER, status TEXT,
+    unread INTEGER, activity_utc INTEGER, activity_rank INTEGER, activity_seq INTEGER,
+    reference_time INTEGER, trigger_key TEXT, snapshot_hash TEXT, payload TEXT NOT NULL
+);
+"""
+
+
+def write_v4(path: Path, root: Path) -> None:
+    connection = sqlite3.connect(path)
+    connection.executescript(SCHEMA)
+    connection.execute("PRAGMA user_version=4")
+    meta = {
+        "next_id": 9,
+        "opencode_path": "/Users/example/bin/opencode",
+        "appearance": "dark",
+        "topics": [{"id": 1, "project_id": 4, "name": "Topic", "archived": False}],
+        "research_requests": [
+            {
+                "id": 2,
+                "project_id": 4,
+                "topic_id": 1,
+                "input": "Question",
+                "submitted_at": "2026-11-30T10:00:00+08:00",
+                "planning_run_id": None,
+                "goal_ids": [],
+                "brief": None,
+            }
+        ],
+        "publications": [],
+        "research_config": {
+            "default_agent": "OpenCode",
+            "codex_path": "/opt/homebrew/bin/codex",
+            "agents": [None, None, None, None],
+            "models": ["", "", "", ""],
+            "ego_path": "/Users/example/bin/ego-browser",
+        },
+    }
+    connection.executemany(
+        "INSERT INTO meta(key, payload) VALUES (?, ?)",
+        [(key, compact_json(value)) for key, value in meta.items()],
+    )
+    connection.execute(
+        "INSERT INTO projects(position,id,kind,payload) VALUES (?,?,?,?)",
+        (
+            0,
+            4,
+            "user",
+            compact_json(
+                {
+                    "id": 4,
+                    "name": "Workspace",
+                    "key": "TASK",
+                    "directory": str(root / "projects/project-4"),
+                    "kind": "user",
+                }
+            ),
+        ),
+    )
+    connection.execute(
+        "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (
+            0,
+            3,
+            4,
+            1,
+            "Done",
+            0,
+            None,
+            compact_json(
+                {
+                    "id": 3,
+                    "title": "Goal",
+                    "project_id": 4,
+                    "topic_id": 1,
+                    "stage": "Done",
+                    "archived": False,
+                    "attachments": [
+                        {
+                            "name": "paper.pdf",
+                            "relative_path": "attachments/paper.pdf",
+                            "media_type": "application/pdf",
+                            "size": 5,
+                            "content_sha256": "old",
+                        }
+                    ],
+                }
+            ),
+        ),
+    )
+    logs = [
+        "[tool] noisy",
+        "[reasoning] noisy",
+        "[error] visible",
+        *[f"[retry] line {index}" for index in range(20)],
+    ]
+    connection.execute(
+        "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            0,
+            5,
+            3,
+            None,
+            "Succeeded",
+            None,
+            1,
+            4,
+            compact_json(
+                {
+                    "id": 5,
+                    "task_id": 3,
+                    "status": "Succeeded",
+                    "logs": logs,
+                    "directory": str(root / "projects/project-4"),
+                }
+            ),
+        ),
+    )
+    connection.execute(
+        "INSERT INTO run_bodies(run_id,body) VALUES (?,?)", (5, "Body")
+    )
+    connection.commit()
+    connection.close()
+
+
+def write_v3(path: Path) -> None:
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE workspace (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE projects (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE tasks (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE policies (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE automations (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE automation_occurrences (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE runs (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        """
+    )
+    connection.execute("PRAGMA user_version=3")
+    metadata = {
+        "next_id": 7,
+        "opencode_path": "/Users/example/bin/opencode",
+        "topics": [{"id": 1, "project_id": 1, "name": "Topic", "archived": False}],
+        "research_requests": [
+            {
+                "id": 2,
+                "project_id": 1,
+                "topic_id": 1,
+                "input": "Question",
+                "submitted_at": "2026-11-30T10:00:00+08:00",
+                "planning_run_id": 3,
+                "goal_ids": [4],
+                "brief": None,
+            }
+        ],
+        "publications": [],
+    }
+    connection.execute(
+        "INSERT INTO workspace(id,payload) VALUES (1,?)",
+        (compact_json(metadata),),
+    )
+    connection.execute(
+        "INSERT INTO projects(position,payload) VALUES (0,?)",
+        (
+            compact_json(
+                {
+                    "id": 1,
+                    "name": "Workspace",
+                    "key": "TASK",
+                    "directory": "/Users/example/workspace/projects/project-1",
+                    "kind": "user",
+                }
+            ),
+        ),
+    )
+    connection.execute(
+        "INSERT INTO runs(position,payload) VALUES (0,?)",
+        (
+            compact_json(
+                {
+                    "id": 3,
+                    "task_id": 0,
+                    "status": "Succeeded",
+                    "logs": ["[tool] hidden", "[error] kept"],
+                    "output": "Legacy output",
+                }
+            ),
+        ),
+    )
+    connection.executemany(
+        "INSERT INTO policies(position,payload) VALUES (?,?)",
+        [
+            (0, compact_json({"stage": "Backlog", "prompt": "backlog"})),
+            (1, compact_json({"stage": "Planned", "prompt": "legacy"})),
+            (2, compact_json({"stage": "InProgress", "prompt": "current"})),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+
+class MigrationPlanTests(unittest.TestCase):
+    def test_running_app_lock_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "attachments").mkdir()
+            db = root / "workspace.sqlite3"
+            write_v4(db, root)
+            handle = db.with_name("workspace.lock").open("a+")
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(MigrationError) as captured:
+                    build_plan(db, root)
+                self.assertIn("running app", str(captured.exception))
+            finally:
+                handle.close()
+
+    def test_v4_plan_splits_collections_and_verifies_attachment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "attachments").mkdir()
+            attachment = root / "attachments/paper.pdf"
+            attachment.write_bytes(b"%PDF-")
+            db = root / "workspace.sqlite3"
+            write_v4(db, root)
+            plan = build_plan(db, root)
+
+            self.assertEqual(plan.schema_version, 4)
+            self.assertEqual(len(plan.tables["projects"]), 1)
+            self.assertEqual(len(plan.tables["topics"]), 1)
+            self.assertEqual(len(plan.tables["research_requests"]), 1)
+            self.assertEqual(
+                plan.tables["research_requests"][0]["owner_key"], "project:4"
+            )
+            self.assertEqual(plan.tables["run_bodies"][0]["body"], "Body")
+            self.assertEqual(len(plan.attachments), 1)
+            meta_keys = {row["key"] for row in plan.tables["meta"]}
+            self.assertNotIn("opencode_path", meta_keys)
+            self.assertNotIn("appearance", meta_keys)
+            self.assertNotIn("topics", meta_keys)
+            task = json.loads(plan.tables["tasks"][0]["payload"])
+            self.assertEqual(
+                task["attachments"][0]["content_sha256"],
+                plan.attachments[0].sha256,
+            )
+            project = json.loads(plan.tables["projects"][0]["payload"])
+            self.assertEqual(project["directory"], "projects/project-4")
+            run = json.loads(plan.tables["runs"][0]["payload"])
+            self.assertLessEqual(len(run["logs"]), 16)
+            self.assertTrue(
+                all(line.startswith(("[error]", "[retry]")) for line in run["logs"])
+            )
+            self.assertNotIn("output", run)
+
+    def test_v3_plan_move_output_to_body(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / "workspace.sqlite3"
+            write_v3(db)
+            plan = build_plan(db, root)
+
+            self.assertEqual(plan.schema_version, 3)
+            self.assertEqual(len(plan.tables["run_bodies"]), 1)
+            self.assertEqual(plan.tables["run_bodies"][0]["body"], "Legacy output")
+            run = json.loads(plan.tables["runs"][0]["payload"])
+            self.assertEqual(run["logs"], ["[error] kept"])
+            self.assertEqual(plan.tables["runs"][0]["has_body"], 1)
+            self.assertEqual(len(plan.tables["policies"]), 2)
+            policy = json.loads(plan.tables["policies"][1]["payload"])
+            self.assertEqual(policy["prompt"], "current")
+
+    def test_missing_referenced_attachment_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / "workspace.sqlite3"
+            write_v4(db, root)
+            with self.assertRaises(MigrationError):
+                build_plan(db, root)
+
+    def test_log_slimming_keeps_protected_signal(self) -> None:
+        lines = ["[tool] hidden", "[error] visible"]
+        lines.extend(f"[retry] {index}" for index in range(20))
+        lines.append("[error] [validation] protected")
+        result = slim_logs(lines)
+        self.assertEqual(len(result), 16)
+        self.assertIn("[error] [validation] protected", result)
+        self.assertNotIn("[tool] hidden", result)
+
+    def test_browser_handoff_signal_is_protected(self) -> None:
+        lines = [
+            "[browser-handoff] Browser control remains with the user; "
+            "continue research without browser access."
+        ]
+        lines.extend(f"[retry] {index}" for index in range(20))
+        result = slim_logs(lines)
+        self.assertIn(lines[0], result)
+
+    def test_batches_respect_row_and_byte_limits(self) -> None:
+        rows = [{"id": index, "payload": "x" * 80} for index in range(20)]
+        batches = list(split_batches(rows, max_rows=7, max_bytes=500))
+        self.assertEqual(sum(len(batch) for batch in batches), 20)
+        self.assertTrue(all(len(batch) <= 7 for batch in batches))
+        self.assertTrue(
+            all(len(compact_json(batch).encode()) <= 520 for batch in batches)
+        )
+
+    def test_snapshot_hash_is_stable(self) -> None:
+        snapshot = {"objective": "Track", "values": [1, 2]}
+        self.assertEqual(
+            canonical_snapshot_hash(snapshot),
+            canonical_snapshot_hash({"values": [1, 2], "objective": "Track"}),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

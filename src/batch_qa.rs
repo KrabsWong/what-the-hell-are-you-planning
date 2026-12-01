@@ -21,7 +21,7 @@ model=args[args.index('--model')+1]
 prompt=args[-1]
 root=pathlib.Path.cwd()
 with open('calls.jsonl','a') as out: out.write(json.dumps({'model':model,'prompt':prompt})+'\n')
-print(json.dumps({'type':'reasoning','part':{'text':'BATCH_LIVE_MARKER'}}),flush=True)
+print('BATCH_LIVE_MARKER',file=sys.stderr,flush=True)
 if 'QA_CANCEL' in prompt: time.sleep(30)
 time.sleep(0.3)
 source={'title':'Isolated QA source, not market research','url':'https://example.com/batch-evidence','published_at':'2026-10-29 QA fixture'}

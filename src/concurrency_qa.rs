@@ -25,7 +25,7 @@ def event(kind):
  os.write(fd,(json.dumps({'event':kind,'time':time.monotonic(),'model':model,'session':session,'directory':str(root)})+'\n').encode())
  os.close(fd)
 event('start')
-print(json.dumps({'type':'reasoning','part':{'text':'CONCURRENCY_LIVE_MARKER'}}),flush=True)
+print('CONCURRENCY_LIVE_MARKER',file=sys.stderr,flush=True)
 if 'QA_CANCEL' in prompt: time.sleep(30)
 time.sleep(1.0 if model=='fixture/collector' else 0.2)
 if 'QA_FAIL' in prompt and not (root/'recovered-fail').exists():

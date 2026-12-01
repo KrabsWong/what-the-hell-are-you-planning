@@ -17,12 +17,9 @@ impl TaskApp {
         // Results stay closed by default; the newest period is still first in
         // the history, and a row opens its result in a dialog.
         let _ = self.close_period_overlay();
-        self.automation_ui.show_technical = false;
         self.automation_ui.show_completed_steps = false;
         self.automation_ui.expanded_sources.clear();
         self.automation_ui.expanded_appendices.clear();
-        self.automation_ui.technical_run = None;
-        self.automation_ui.technical_scroll = ScrollHandle::new();
         self.automation_ui.feedback = None;
         self.automation_ui.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -70,14 +67,11 @@ impl TaskApp {
         self.remember_dialog_opener(window, cx);
         let _ = self.push_period_overlay(id);
         let _ = self.close_settings_overlay();
-        self.automation_ui.show_technical = false;
         self.automation_ui.show_completed_steps = false;
         self.automation_ui.selected_result_doc = None;
         self.automation_ui.show_result_evidence = false;
         self.automation_ui.expanded_sources.clear();
         self.automation_ui.expanded_appendices.clear();
-        self.automation_ui.technical_run = None;
-        self.automation_ui.technical_scroll = ScrollHandle::new();
         self.automation_ui.feedback = None;
         if self
             .store
@@ -185,14 +179,11 @@ impl TaskApp {
     pub fn close_occurrence_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.automation_ui.pending_period = None;
         let _ = self.close_period_overlay();
-        self.automation_ui.show_technical = false;
         self.automation_ui.show_completed_steps = false;
         self.automation_ui.selected_result_doc = None;
         self.automation_ui.show_result_evidence = false;
         self.automation_ui.expanded_sources.clear();
         self.automation_ui.expanded_appendices.clear();
-        self.automation_ui.technical_run = None;
-        self.automation_ui.technical_scroll = ScrollHandle::new();
         self.restore_dialog_opener(window, cx);
         cx.notify();
     }

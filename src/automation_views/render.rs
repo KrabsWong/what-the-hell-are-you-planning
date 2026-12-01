@@ -2410,8 +2410,8 @@ impl TaskApp {
             .into_any_element()
     }
 
-    /// A period's report, sources and technical detail open in one modal so the
-    /// history stays a compact list.
+    /// A period's report and sources open in one modal so the history stays a
+    /// compact list.
     pub(crate) fn automation_result_dialog(
         &self,
         presentation: &crate::result_presentation::ResultPresentation,
@@ -2454,13 +2454,6 @@ impl TaskApp {
             crate::i18n::tr_string(activity.kind.label()),
             format_in_zone_precise(activity.utc, &occurrence.timezone)
         );
-        let latest_run = self
-            .store
-            .runs()
-            .iter()
-            .rev()
-            .find(|run| run.automation_occurrence_id == Some(id))
-            .map(|run| run.id);
         div()
             .absolute()
             .inset_0()
@@ -2567,22 +2560,6 @@ impl TaskApp {
                                                 )),
                                         )
                                     })
-                                    .child(
-                                        tool_icon(
-                                            "automation-technical",
-                                            assets::IconName::Code,
-                                            "Technical details",
-                                        )
-                                        .disabled(latest_run.is_none())
-                                        .on_click(cx.listener(move |app, _, window, cx| {
-                                            if let Some(run_id) = latest_run {
-                                                app.open_automation_technical_details(
-                                                    run_id, window, cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                        })),
-                                    )
                                     .child(
                                         tool_icon(
                                             "close-automation-result",

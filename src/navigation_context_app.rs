@@ -1022,16 +1022,6 @@ impl TaskApp {
             self.close_task_detail_modal(w, cx);
             return;
         }
-        if self.technical_details_modal.is_some() {
-            self.close_technical_details(w, cx);
-            return;
-        }
-        if self.show_run_details {
-            self.show_run_details = false;
-            self.show_run_result = true;
-            cx.notify();
-            return;
-        }
         self.request_exit(ExitTarget::Back, w, cx);
     }
 
@@ -1120,10 +1110,6 @@ impl TaskApp {
     pub(crate) fn request_escape(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.research_save_impact.is_some() {
             self.cancel_research_save(w, cx);
-            return true;
-        }
-        if self.technical_details_modal.is_some() {
-            self.close_technical_details(w, cx);
             return true;
         }
         if self.task_detail_modal.is_some() {

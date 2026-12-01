@@ -353,7 +353,7 @@ impl TaskApp {
                             }
                             Err(error) => {
                                 run.logs.push(format!("[archive] Could not confirm session stopped: {error}"));
-                                a.error = format!("Archived, but run {id}'s background session could not be stopped: {error}. Check its technical details.");
+                                a.error = format!("Archived, but run {id}'s background session could not be stopped: {error}. Check your local agent session before retrying.");
                             }
                         }
                     }

@@ -1399,7 +1399,6 @@ fn screenshot_ordinary(
 ) {
     let (mut cx, handle) = with_app(store, path, width, height, |a, _, _| {
         a.set_result_selection(Some(task), Some(run));
-        a.show_run_details = false;
         a.show_run_result = true;
     });
     screenshot(&mut cx, handle, directory, name);
@@ -1910,7 +1909,6 @@ fn copy_result_check(root: &Path) {
     Storage::new(path.clone()).save(&store).unwrap();
     let (mut cx, handle) = with_app(store, &path, 1000., 680., |a, _, _| {
         a.set_result_selection(Some(task), Some(run));
-        a.show_run_details = false;
         a.show_run_result = true;
     });
     let previous = cx.update(|cx| cx.read_from_clipboard());

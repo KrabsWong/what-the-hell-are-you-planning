@@ -277,8 +277,8 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "已归档 · {}/{} 已验证 · {} 已保存",
     ),
     (
-        "Archived, but run {id}'s background session could not be stopped: {error}. Check its technical details.",
-        "已归档，但无法停止运行 {id} 的后台会话：{error}。请查看其技术详情。",
+        "Archived, but run {id}'s background session could not be stopped: {error}. Check your local agent session before retrying.",
+        "已归档，但无法停止运行 {id} 的后台会话：{error}。重试前请检查本地代理会话。",
     ),
     ("Archived. Restore to continue.", "已归档。恢复后可继续。"),
     (
@@ -1309,7 +1309,10 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "请先审核计划并将此目标移至 Todo。",
     ),
     ("Run again", "再次运行"),
-    ("Run goal to approve and start.", "点击“运行目标”即可审批并开始。"),
+    (
+        "Run goal to approve and start.",
+        "点击“运行目标”即可审批并开始。",
+    ),
     (
         "Run cancelled · retry this step to continue",
         "运行已取消 · 重试此步骤以继续",
@@ -1480,7 +1483,6 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "Task {} needs a title (up to 160 characters) and bounded instructions.",
         "任务 {} 需要标题（最多 160 个字符）和范围明确的指令。",
     ),
-    ("Technical details", "技术详情"),
     (
         "The accumulated clarification is too long. Start a new research request.",
         "累积的澄清内容过长。请新建研究请求。",
@@ -2273,8 +2275,8 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "此步骤属于已归档工作。运行前请先恢复其主题或目标。",
     ),
     (
-        "This step could not finish. Retry it; if the problem continues, check your model settings. Open Technical details for troubleshooting information.",
-        "此步骤未能完成。请重试；若问题持续，请检查模型设置。可打开“技术详情”查看排查信息。",
+        "This step could not finish. Retry it; if the problem continues, check your model settings.",
+        "此步骤未能完成。请重试；若问题持续，请检查模型设置。",
     ),
     (
         "This step is already running or queued.",

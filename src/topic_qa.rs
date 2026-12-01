@@ -840,7 +840,6 @@ pub fn goal_actions() {
                 a.selected_run(),
                 a.task_result_context(),
                 a.show_run_result,
-                a.show_run_details,
             )
         };
         app.update(cx, |a, cx| a.navigate(Scope::Topic(topic), w, cx));
@@ -853,8 +852,7 @@ pub fn goal_actions() {
                 a.selected(),
                 a.selected_run(),
                 a.task_result_context(),
-                a.show_run_result,
-                a.show_run_details
+                a.show_run_result
             ),
             expected
         );

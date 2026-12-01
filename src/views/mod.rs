@@ -304,7 +304,6 @@ fn section(title: &str, cx: &App) -> Div {
         .px_3()
 }
 
-
 mod chrome;
 mod content;
 
@@ -322,6 +321,9 @@ impl Drop for LiveRenderGuard {
 
 impl Render for TaskApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(refresh) = self.remote_refresh.as_ref() {
+            refresh.set_active(window.is_window_active());
+        }
         #[cfg(feature = "qa")]
         let live_render_started = std::time::Instant::now();
         #[cfg(feature = "qa")]
@@ -533,12 +535,6 @@ impl Render for TaskApp {
                     cx.stop_propagation();
                 } else if event.keystroke.modifiers.platform
                     && event.keystroke.key == "["
-                    && this.technical_details_modal.is_some()
-                {
-                    this.close_technical_details(w, cx);
-                    cx.stop_propagation();
-                } else if event.keystroke.modifiers.platform
-                    && event.keystroke.key == "["
                     && this.draft.is_none()
                     && this.new_project.is_none()
                     && this.topic_editor.is_none()
@@ -696,9 +692,11 @@ impl Render for TaskApp {
                                             assets::IconName::Close,
                                             "Close",
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.close_task_detail_modal(window, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.close_task_detail_modal(window, cx);
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -823,9 +821,6 @@ impl Render for TaskApp {
         }
         if self.planning_attempt_overlay().is_some() {
             root = root.child(self.planning_attempt_dialog(cx));
-        }
-        if self.technical_details_modal.is_some() {
-            root = root.child(self.technical_details_modal(window, cx));
         }
         // Global search is the topmost surface. Opening it from a dialog must not
         // dismiss that dialog; Escape closes only the search overlay.

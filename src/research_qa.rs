@@ -45,7 +45,8 @@ if 'Attached material:' in prompt and not material_marker.exists():
     material_marker.write_text('original files delivered')
 with open('calls.jsonl', 'a', encoding='utf-8') as log:
     log.write(json.dumps({'model': model, 'prompt': prompt, 'files': files}, ensure_ascii=False) + '\n')
-print(json.dumps({'type': 'reasoning', 'sessionID': 'fixture-' + model, 'part': {'text': 'LIVE_MARKER ' + model}}), flush=True)
+print(json.dumps({'type': 'step_start', 'sessionID': 'fixture-' + model}), flush=True)
+print('LIVE_MARKER ' + model, file=sys.stderr, flush=True)
 if 'QA_BROWSER_HANDOFF' in prompt and model == 'fixture/collector':
     output = 'Error: task.listTabs: A browser permission prompt for location access has appeared. The user now controls this task space. Resume only after the user confirms.'
     print(json.dumps({'type': 'tool_use', 'part': {'tool': 'shell', 'state': {'status': 'completed', 'input': {'command': 'ego-browser nodejs < fixture.mjs'}, 'output': output}}}), flush=True)
@@ -375,22 +376,22 @@ pub fn run() {
     );
     cx.update_window(handle, |_, w, cx| {
         // Background execution no longer navigates. Open the active step and
-        // its attempt details the way a user does, which selects the run.
+        // view its running progress surface.
         click_in(w, cx, "detail-scroll", &format!("subtask-{}", children[0]));
         w.render_frame(cx);
-        w.click("task-actions-menu", cx);
-        w.render_frame(cx);
-        let item = w
-            .within("popup-menu")
-            .find_by_label("Technical details")
-            .path()
+        let active_run = app
+            .read(cx)
+            .store
+            .runs()
             .last()
-            .cloned()
-            .unwrap();
-        w.within("popup-menu").click(item, cx);
+            .expect("active collection run")
+            .id;
+        app.update(cx, |a, cx| {
+            a.task_detail_modal = None;
+            a.show_task_result(active_run, cx);
+        });
         w.render_frame(cx);
-        assert!(app.read(cx).technical_details_modal.is_some());
-        assert!(w.find("technical-details-modal").visible());
+        assert!(w.find("run-progress").visible());
     })
     .unwrap();
     screenshot(&mut cx, handle, &root, "03-live-logs.png");
@@ -664,19 +665,11 @@ pub fn run() {
             .task_id;
         click_in(w, cx, "detail-scroll", &format!("subtask-{task_id}"));
         w.render_frame(cx);
-        w.click("task-actions-menu", cx);
+        app.update(cx, |a, cx| {
+            a.task_detail_modal = None;
+            a.show_task_result(active, cx);
+        });
         w.render_frame(cx);
-        let item = w
-            .within("popup-menu")
-            .find_by_label("Technical details")
-            .path()
-            .last()
-            .cloned()
-            .unwrap();
-        w.within("popup-menu").click(item, cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).technical_details_modal.is_some());
-        assert!(w.find("technical-details-modal").visible());
         w.click("cancel-run", cx);
     })
     .unwrap();
@@ -1302,7 +1295,6 @@ assert 'Read the attached file directly' in args[-1]
                 a.store.push_run(running);
                 a.queued_runs.push((run_id, vec![]));
                 a.note_selected_run(Some(run_id));
-                a.show_run_details = false;
                 a.show_run_result = true;
                 a.navigate(crate::app::Scope::All, w, cx);
                 steps
@@ -1346,7 +1338,6 @@ assert 'Read the attached file directly' in args[-1]
         let running = app.read(cx).selected_run().unwrap();
         w.click(format!("progress-task-title-{}", steps[0]), cx);
         assert!(app.read(cx).show_run_result);
-        assert!(!app.read(cx).show_run_details);
         assert_eq!(
             app.read(cx)
                 .store
@@ -1371,7 +1362,6 @@ assert 'Read the attached file directly' in args[-1]
             "Back from a progress task must restore the originating run"
         );
         assert!(app.read(cx).show_run_result);
-        assert!(!app.read(cx).show_run_details);
         app.update(cx, |a, cx| {
             a.show_task_result(running, cx);
         });
@@ -1391,28 +1381,6 @@ assert 'Read the attached file directly' in args[-1]
             app.read(cx).displayed_run_id(),
             Some(running),
             "A sibling task selection must not hide the requested run"
-        );
-    })
-    .unwrap();
-
-    cx.update_window(handle, |_, w, cx| {
-        w.click(format!("progress-technical-details-{}", steps[0]), cx);
-        assert!(app.read(cx).show_run_details);
-        let selected = app.read(cx).selected_run().unwrap();
-        assert_eq!(
-            app.read(cx).displayed_run_id(),
-            Some(selected),
-            "Technical details must display the run selected by the row"
-        );
-        assert_eq!(
-            app.read(cx)
-                .store
-                .runs()
-                .iter()
-                .find(|r| r.id == selected)
-                .unwrap()
-                .task_id,
-            steps[0]
         );
     })
     .unwrap();
@@ -1439,28 +1407,12 @@ assert 'Read the attached file directly' in args[-1]
     })
     .unwrap();
     screenshot(&mut cx, handle, &root, "result-actions-menu.png");
-    cx.update_window(handle, |_, w, cx| {
-        let item = w
-            .within("popup-menu")
-            .find_by_label("Technical details")
-            .path()
-            .last()
-            .cloned()
-            .unwrap();
-        w.within("popup-menu").click(item, cx);
-        assert!(app.read(cx).show_run_details);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("show-result", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        w.click("run-actions-menu", cx);
+    cx.update_window(handle, |_, w, _cx| {
+        assert!(
+            w.within("popup-menu")
+                .try_find_by_label("Technical details")
+                .is_none()
+        );
     })
     .unwrap();
     cx.run_until_parked();

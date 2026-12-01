@@ -145,7 +145,6 @@ pub fn run() {
                 if name == "Report" {
                     a.note_selected_run(result.map(|r| r.id));
                     a.show_run_result = true;
-                    a.show_run_details = false;
                     a.reveal_selected_run();
                 }
             });
@@ -308,7 +307,6 @@ pub fn scroll_native() {
                             assert!(result.is_some(), "Snapshot must contain a readable ordinary result");
                             a.note_selected_run(result);
                             a.show_run_result = true;
-                            a.show_run_details = false;
                             a.reveal_selected_run();
                         }
                         cx.notify();

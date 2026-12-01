@@ -1,4 +1,4 @@
-//! Presentation-only summaries. Keep the original log for technical details.
+//! Presentation-only summaries for step diagnostics.
 
 /// All prefixes used by the current and legacy browser handoff paths.
 pub(crate) fn is_browser_handoff(line: &str) -> bool {
@@ -84,7 +84,7 @@ pub(crate) fn user_message(line: &str) -> &str {
     {
         "The model service is temporarily unavailable. Try again later or choose another model in Settings."
     } else {
-        "This step could not finish. Retry it; if the problem continues, check your model settings. Open Technical details for troubleshooting information."
+        "This step could not finish. Retry it; if the problem continues, check your model settings."
     }
 }
 
@@ -210,7 +210,10 @@ mod tests {
             ("[error] request timed out", "too long to respond"),
             ("[error] context_length_exceeded", "more information"),
             ("[blocked] User confirmation required", "research browser"),
-            ("[browser] Access paused · User confirmation required", "research browser"),
+            (
+                "[browser] Access paused · User confirmation required",
+                "research browser",
+            ),
             (
                 "[browser-handoff] Browser control remains with the user; continue research without browser access.",
                 "research browser",

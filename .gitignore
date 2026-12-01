@@ -4,6 +4,8 @@
 /.cargo-cache/
 /.local/
 .DS_Store
+.wrangler/
+services/remote-sync/.wrangler/
 
 # Local credentials and workspace data
 .env

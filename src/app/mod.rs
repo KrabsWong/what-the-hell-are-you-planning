@@ -426,7 +426,6 @@ pub struct TaskApp {
     pub planning_destination_error: Option<String>,
     /// Control that opened the research-request form, restored when it closes.
     pub(crate) planning_opener_focus: Option<gpui_kit::FocusHandle>,
-    pub(crate) technical_details_modal: Option<crate::run_views::TechnicalDetailsModal>,
     pub(crate) task_detail_modal: Option<u64>,
     pub(crate) task_detail_modal_opener: Option<gpui_kit::FocusHandle>,
     pub project_brief: Entity<TextareaState>,
@@ -441,6 +440,14 @@ pub struct TaskApp {
     /// the worker failed to attach; the backend stays unavailable until retry.
     pub(crate) live_required: bool,
     pub(crate) live_attach: Option<(PathBuf, PathBuf, u64)>,
+    /// Cloud-primary session for this window. `None` means the local SQLite
+    /// backend is active.
+    pub(crate) remote_attach: Option<crate::remote_storage::RemoteRuntime>,
+    /// Idle `/v1/changes` watcher for cross-device refreshes.
+    pub(crate) remote_refresh: Option<crate::remote_refresh::RemoteRefresh>,
+    pub(crate) remote_refresh_error: Option<String>,
+    /// Scheduled occurrence leases held by this device, keyed by trigger key.
+    pub(crate) remote_leases: std::collections::BTreeMap<String, (u64, std::time::Instant)>,
     pub(crate) live_save_inflight_epoch: Option<u64>,
     pub(crate) live_command_generation: Option<u64>,
     pub(crate) live_command_applying: bool,
@@ -523,8 +530,6 @@ pub struct TaskApp {
     pub queued_runs: Vec<(u64, Vec<PathBuf>)>,
     pub expanded_run_sources: Option<u64>,
     pub expanded_run_appendix: Option<u64>,
-    pub log_scroll: ScrollHandle,
-    pub follow_logs: bool,
     pumping: bool,
     pub research_title: Entity<InputState>,
     pub research_brief: Entity<TextareaState>,
@@ -552,7 +557,6 @@ pub struct TaskApp {
     pub attachment_started: Option<Instant>,
     pub attachment_import: Option<mpsc::Receiver<AttachmentImport>>,
     pub show_run_result: bool,
-    pub show_run_details: bool,
     pub expanded_request_brief: Option<u64>,
     pub render_statuses:
         std::cell::RefCell<std::collections::HashMap<u64, crate::workflow::TaskStatus>>,
@@ -579,15 +583,23 @@ impl TaskApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::with_store(Store::empty(), window, cx);
         app.workspace_required = true;
-        match crate::workspace::configured() {
-            Ok(Some(root)) => {
-                app.workspace_root = Some(root.clone());
-                app.begin_workspace_open(
-                    Storage::new(root.join("workspace/workspace.sqlite3")),
-                    cx,
-                );
+        match crate::remote_config::RemoteConfig::load_remote() {
+            Ok(Some(config)) => {
+                app.workspace_root =
+                    Some(std::path::PathBuf::from(config.local_workspace_dir.trim()));
+                app.begin_remote_workspace_open(config, cx);
             }
-            Ok(None) => {}
+            Ok(None) => match crate::workspace::configured() {
+                Ok(Some(root)) => {
+                    app.workspace_root = Some(root.clone());
+                    app.begin_workspace_open(
+                        Storage::new(root.join("workspace/workspace.sqlite3")),
+                        cx,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => app.storage_error = e,
+            },
             Err(e) => app.storage_error = e,
         }
         for input in [
@@ -895,6 +907,10 @@ impl TaskApp {
             live_save_enabled: false,
             live_required: false,
             live_attach: None,
+            remote_attach: None,
+            remote_refresh: None,
+            remote_refresh_error: None,
+            remote_leases: std::collections::BTreeMap::new(),
             live_save_inflight_epoch: None,
             live_command_generation: None,
             live_command_applying: false,
@@ -966,8 +982,6 @@ impl TaskApp {
             queued_runs: vec![],
             expanded_run_sources: None,
             expanded_run_appendix: None,
-            log_scroll: ScrollHandle::new(),
-            follow_logs: true,
             pumping: false,
             store,
             nav,
@@ -1067,7 +1081,6 @@ impl TaskApp {
             planning_form_epoch: 0,
             planning_destination_error: None,
             planning_opener_focus: None,
-            technical_details_modal: None,
             task_detail_modal: None,
             task_detail_modal_opener: None,
             understanding_editor: None,
@@ -1110,7 +1123,6 @@ impl TaskApp {
             attachment_started: None,
             attachment_import: None,
             show_run_result: true,
-            show_run_details: false,
             expanded_request_brief: None,
             render_statuses: Default::default(),
             render_executions: Default::default(),
@@ -1901,8 +1913,7 @@ impl TaskApp {
     /// Repair the typed route after Undo or a reload replaced the Store.
     /// A disappeared owner falls back inside the same family; return frames are
     /// retained and validated again when Back is used.
-    fn reconcile_nav_after_store_change(&mut self) {
-        
+    pub(crate) fn reconcile_nav_after_store_change(&mut self) {
         let route = self.nav.route().clone();
         if self.nav.replace_route(&self.store, route.clone()).is_ok() {
             return;
@@ -1918,14 +1929,12 @@ impl TaskApp {
             || self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
-            || self.technical_details_modal.is_some()
             || self.task_detail_modal.is_some();
         self.clear_navigation_overlays();
         if removed_modal_focus {
             window.focus(&self.focus, cx);
         }
         self.save_feedback = None;
-        self.show_run_details = false;
         self.show_run_result = true;
         self.research_model_picker = None;
         let project = match &scope {
@@ -2073,7 +2082,6 @@ impl TaskApp {
             || self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
-            || self.technical_details_modal.is_some()
             || self.task_detail_modal.is_some();
         if self.selected() != Some(id) && self.task_result_context() != Some(id) {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
@@ -2647,6 +2655,50 @@ impl TaskApp {
         }
     }
 
+    pub(crate) fn attach_loaded_remote(
+        &mut self,
+        storage: Storage,
+        lock: std::fs::File,
+        store: Option<Store>,
+        runtime: crate::remote_storage::RemoteRuntime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_live_state();
+        self._storage_lock = Some(lock);
+        self.hydrate_loaded_store(store, window, cx);
+        self.live_required = true;
+        self.live_attach = None;
+        self.live_recovery_path = None;
+        self.remote_attach = Some(runtime.clone());
+        self.start_remote_refresh(&runtime, cx);
+        self.last_saved = Store::empty();
+        let intent_path = runtime.data_dir.join("dispatch-intents.json");
+        match self.attach_dispatch_admission_remote(&runtime, intent_path) {
+            Ok(()) => {
+                self.live_save_enabled = true;
+                self.live_workspace = Some(runtime.workspace);
+                self.start_history_reader_remote(&runtime);
+                self.storage_error.clear();
+                self.start_pump(cx);
+            }
+            Err(error) => {
+                self.live_save_enabled = false;
+                self.storage_error = format!(
+                    "Cloud persistence could not start. This window is read-only until the worker reattaches: {error}"
+                );
+                self.toast = "Persistence unavailable · changes are not being saved".into();
+            }
+        }
+        self.storage = Some(storage);
+        let stop_ready = self.prepare_stop_recovery(cx);
+        if stop_ready {
+            self.recover_automations(cx);
+        } else {
+            self.cancel_automation_timer();
+        }
+    }
+
     fn hydrate_loaded_store(
         &mut self,
         store: Option<Store>,
@@ -2972,6 +3024,51 @@ impl TaskApp {
     }
 }
 
+pub(crate) const MAX_RUN_LOGS: usize = 16;
+
+const ALLOWED_RUN_LOG_PREFIXES: [&str; 14] = [
+    "[error]",
+    "[stream error]",
+    "[stderr]",
+    "[retry]",
+    "[fallback]",
+    "[browser]",
+    "[browser-handoff]",
+    "[research]",
+    "[automation]",
+    "[process]",
+    "[interrupted]",
+    "[recovery]",
+    "[workspace]",
+    "[run]",
+];
+
+fn is_protected_run_log(line: &str) -> bool {
+    line == crate::research::BROWSER_HANDOFF_LOG
+        || line.starts_with("[research] Regenerating report from run #")
+        || line.starts_with("[error] [validation] ")
+}
+
+/// Append a lifecycle or diagnostic log line while enforcing the slim cap and
+/// preserving domain signals required by retries, browser handoff, and recovery.
+pub(crate) fn push_slim_run_log(logs: &mut Vec<String>, line: String) {
+    let trimmed = line.trim();
+    if !ALLOWED_RUN_LOG_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return;
+    }
+    logs.push(opencode::clip(trimmed, opencode::MAX_LOG_CHARS));
+    while logs.len() > MAX_RUN_LOGS {
+        if let Some(evict) = logs.iter().position(|entry| !is_protected_run_log(entry)) {
+            logs.remove(evict);
+        } else {
+            logs.remove(0);
+        }
+    }
+}
+
 pub(crate) fn record_events(
     run: &mut AgentRun,
     had_error: &mut bool,
@@ -2984,11 +3081,7 @@ pub(crate) fn record_events(
                 if text.starts_with("[error]") || text.starts_with("[stream error]") {
                     *had_error = true;
                 }
-                run.logs.push(text);
-                if run.logs.len() > 2000 {
-                    run.logs.remove(0);
-                    run.logs[0] = "[log] Earlier output omitted (2,000 event limit).".into();
-                }
+                push_slim_run_log(&mut run.logs, text);
             }
             opencode::Event::Text(text) => {
                 run.output = text;
@@ -2996,9 +3089,11 @@ pub(crate) fn record_events(
             opencode::Event::Session(id) => run.session_id = Some(id),
             opencode::Event::BrowserBlocked(message) => {
                 run.status = "Blocked".into();
-                run.logs
-                    .push(format!("[browser] Access paused · {message}"));
-                run.logs.push(crate::research::BROWSER_HANDOFF_LOG.into());
+                push_slim_run_log(
+                    &mut run.logs,
+                    format!("[browser] Access paused · {message}"),
+                );
+                push_slim_run_log(&mut run.logs, crate::research::BROWSER_HANDOFF_LOG.into());
             }
             opencode::Event::Finished {
                 code,
@@ -3018,9 +3113,9 @@ pub(crate) fn record_events(
                 }
                 .into();
                 if let Some(e) = error {
-                    run.logs.push(format!("[error] {e}"));
+                    push_slim_run_log(&mut run.logs, format!("[error] {e}"));
                 }
-                run.logs.push(format!(
+                let process_line = format!(
                     "[process] {} · exit {}",
                     if run.status == "Succeeded" {
                         "Exited normally (process only)"
@@ -3036,7 +3131,8 @@ pub(crate) fn record_events(
                     },
                     code.map(|c| c.to_string())
                         .unwrap_or("signal / unavailable".into())
-                ));
+                );
+                push_slim_run_log(&mut run.logs, process_line);
                 finished = true;
             }
         }
@@ -3064,7 +3160,6 @@ pub fn valid_date(s: &str) -> bool {
     };
     y > 0 && d > 0 && d <= days
 }
-
 
 mod runtime;
 #[cfg(test)]

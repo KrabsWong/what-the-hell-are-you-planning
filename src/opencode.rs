@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const MAX_LOG_CHARS: usize = 500;
+
 #[derive(Debug)]
 pub enum Event {
     Log(String),
@@ -618,7 +620,10 @@ fn dispatch_event_line(
     if stderr {
         if !line.trim().is_empty()
             && tx
-                .send(Event::Log(format!("[stderr] {}", clip(line.trim(), 8000))))
+                .send(Event::Log(format!(
+                    "[stderr] {}",
+                    clip(line.trim(), MAX_LOG_CHARS)
+                )))
                 .is_err()
         {
             return false;
@@ -715,7 +720,8 @@ fn tail_events_file(
                 if child_exited.load(Ordering::SeqCst) {
                     if !pending.is_empty() {
                         let line = String::from_utf8_lossy(&pending);
-                        let _ = dispatch_event_line(&line, stderr, &tx, &cancel, &pid, codex, &failed);
+                        let _ =
+                            dispatch_event_line(&line, stderr, &tx, &cancel, &pid, codex, &failed);
                     }
                     break;
                 }
@@ -748,11 +754,7 @@ fn tail_events_file(
 /// stream contains a clean terminal finish marker and non-empty assistant text.
 /// Returns `None` if the file is missing, incomplete, or recorded an error so
 /// recovery can fall back to `opencode session export` or report `Stopped`.
-pub(crate) fn parse_event_log_output(
-    event_dir: &Path,
-    run_id: u64,
-    codex: bool,
-) -> Option<String> {
+pub(crate) fn parse_event_log_output(event_dir: &Path, run_id: u64, codex: bool) -> Option<String> {
     if codex {
         return None;
     }
@@ -812,7 +814,7 @@ pub fn parse_event(line: &str) -> Vec<Event> {
         return vec![];
     }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return vec![Event::Log(clip(line, 8000))];
+        return vec![];
     };
     let mut events = vec![];
     if let Some(session) = value.get("sessionID").and_then(Value::as_str) {
@@ -845,41 +847,11 @@ pub fn parse_event(line: &str) -> Vec<Event> {
             ));
         }
     }
-    let log = match kind {
-        "text" => part
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        "reasoning" => format!(
-            "[reasoning] {}",
-            part.get("text").and_then(Value::as_str).unwrap_or("")
-        ),
-        "step_start" => "[step] started".into(),
-        "step_finish" => format!(
-            "[step] {}",
-            part.get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("finished")
-        ),
-        "tool_use" | "tool" => format!(
-            "[tool: {}] {}\nInput: {}\n{}",
-            part.get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            part["state"]["status"].as_str().unwrap_or(""),
-            part["state"].get("input").unwrap_or(&Value::Null),
-            part["state"]
-                .get("output")
-                .and_then(Value::as_str)
-                .or_else(|| part["state"].get("error").and_then(Value::as_str))
-                .unwrap_or("")
-        ),
-        "error" => format!("[error] {}", value.get("error").unwrap_or(&value)),
-        _ => format!("[{kind}] {line}"),
-    };
-    if !log.is_empty() {
-        events.push(Event::Log(clip(&log, 8000)));
+    if kind == "error" {
+        events.push(Event::Log(clip(
+            &format!("[error] {}", value.get("error").unwrap_or(&value)),
+            MAX_LOG_CHARS,
+        )));
     }
     if kind == "text"
         && let Some(text) = value["part"]["text"].as_str()
@@ -1131,7 +1103,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
     #[cfg(unix)]
     #[test]
     fn codex_first_attempt_is_leased_and_cancelled_without_session_id() {
-        let (dir, executable) = fake_script("cat >/dev/null\necho ready\nsleep 20");
+        let (dir, executable) = fake_script("cat >/dev/null\necho ready >&2\nsleep 20");
         let request = Request {
             agent: None,
             browser_executable: None,
@@ -1147,7 +1119,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
         let worker = start_codex(request.clone()).unwrap();
         assert!(matches!(
             worker.events.recv_timeout(Duration::from_secs(3)).unwrap(),
-            Event::Log(_)
+            Event::Log(line) if line == "[stderr] ready"
         ));
         assert!(crate::codex::lock_attempt(&request).is_err());
         let (stopped, events) = worker.stop_and_wait(Duration::from_secs(5));
@@ -1166,8 +1138,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
     #[cfg(unix)]
     #[test]
     fn explicit_sessions_resume_without_fork_and_exclude_duplicate_workers() {
-        let (dir, executable) =
-            fake_script("printf '%s\\n' \"$@\" > args.txt\necho ready\nsleep 20");
+        let (dir, executable) = fake_script(
+            "printf '%s\\n' \"$@\" > args.txt\nprintf '%s\\n' '{\"type\":\"text\",\"part\":{\"text\":\"ready\"}}'\nsleep 20",
+        );
         let session = new_session_id();
         let request = Request {
             agent: None,
@@ -1184,7 +1157,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
         let first = start(request.clone()).unwrap();
         assert!(matches!(
             first.events.recv_timeout(Duration::from_secs(3)).unwrap(),
-            Event::Log(text) if text == "ready"
+            Event::Text(text) if text == "ready"
         ));
         let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
         assert!(args.contains(&format!("--session\n{session}\n")));
@@ -1201,7 +1174,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
         let second = start(independent).unwrap();
         assert!(matches!(
             second.events.recv_timeout(Duration::from_secs(3)).unwrap(),
-            Event::Log(text) if text == "ready"
+            Event::Text(text) if text == "ready"
         ));
         assert!(first.stop_and_wait(Duration::from_secs(3)).0);
         let resumed = start(request).unwrap();
@@ -1283,7 +1256,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
         })
         .unwrap();
         let event = running.events.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(matches!(event,Event::Log(text)if text=="live output"));
+        assert!(matches!(event, Event::Text(text) if text == "live output"));
         running.cancel();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -1379,16 +1352,25 @@ printf '%s\n' '{"type":"thread.started","thread_id":"codex-thread"}' '{"type":"i
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn parses_native_events_and_keeps_unknown_output_visible() {
+    fn parses_native_events_and_filters_verbose_logs() {
         let events = parse_event(r#"{"type":"text","sessionID":"ses_123","part":{"text":"你好"}}"#);
-        assert!(matches!(&events[0],Event::Session(id)if id=="ses_123"));
-        assert!(matches!(&events[1],Event::Log(text)if text=="你好"));
+        assert!(matches!(&events[0], Event::Session(id) if id == "ses_123"));
+        assert!(matches!(&events[1], Event::Text(text) if text == "你好"));
+        assert!(!events.iter().any(|e| matches!(e, Event::Log(_))));
+        assert!(parse_event("plain diagnostic").is_empty());
+        assert!(parse_event(r#"{"type":"reasoning","part":{"text":"thinking"}}"#).is_empty());
+        assert!(parse_event(r#"{"type":"step_start"}"#).is_empty());
+        assert!(parse_event(r#"{"type":"step_finish","part":{"reason":"stop"}}"#).is_empty());
         assert!(
-            matches!(&parse_event("plain diagnostic")[0],Event::Log(text)if text=="plain diagnostic")
+            parse_event(
+                r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed"}}}"#
+            )
+            .is_empty()
         );
-        assert!(
-            matches!(&parse_event(r#"{"type":"error","error":{"message":"bad model"}}"#)[0],Event::Log(text)if text.contains("bad model"))
-        );
+        assert!(matches!(
+            &parse_event(r#"{"type":"error","error":{"message":"bad model"}}"#)[0],
+            Event::Log(text) if text.starts_with("[error]") && text.contains("bad model")
+        ));
     }
     #[test]
     fn models_require_an_explicit_provider() {
@@ -1443,7 +1425,9 @@ exit 0"#,
                 .unwrap()
             {
                 Event::Text(text) if text == "partial chunk" => saw_text = true,
-                Event::Finished { code, cancelled, .. } => {
+                Event::Finished {
+                    code, cancelled, ..
+                } => {
                     assert!(!cancelled);
                     finished_code = code;
                     break;
@@ -1451,7 +1435,10 @@ exit 0"#,
                 _ => {}
             }
         }
-        assert!(saw_text, "expected live Event::Text from file-backed tailer");
+        assert!(
+            saw_text,
+            "expected live Event::Text from file-backed tailer"
+        );
         assert_eq!(finished_code, Some(0));
         let meta = read_run_meta(&event_dir, 42).expect("meta.json written");
         assert_eq!(meta.run_id, 42);

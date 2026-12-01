@@ -1106,7 +1106,6 @@ impl TaskApp {
             return;
         }
         self.task_detail_modal = None;
-        self.show_run_details = false;
         self.show_run_result = true;
         let context = self.result_context_for_run(run_id);
         if let Some(task) = context {

@@ -221,6 +221,36 @@ impl DispatchAdmissionAdapter {
         Self::open_internal(path, root, workspace, options, intent_path, None)
     }
 
+    pub(crate) fn open_remote(
+        session: &crate::remote_storage::RemoteRuntime,
+        options: WorkerOptions,
+        intent_path: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        let workspace = session.workspace;
+        let worker = PersistenceWorker::start_remote(session, options, intent_path)?;
+        Ok(Self {
+            worker,
+            journal: None,
+            workspace,
+            unstaged: VecDeque::new(),
+            active: BTreeMap::new(),
+            awaiting_ack: BTreeMap::new(),
+            launch_claims: BTreeSet::new(),
+            resolutions: BTreeMap::new(),
+            status_pending: BTreeMap::new(),
+            live_saves: BTreeMap::new(),
+            live_retained: None,
+            live_copies: BTreeMap::new(),
+            resolution_keys: BTreeMap::new(),
+            known_keys: BTreeSet::new(),
+            max_pending: options.max_retained_groups.max(1),
+            staged: 0,
+            durable: 0,
+            retained: 0,
+            last_error: None,
+        })
+    }
+
     #[cfg(any(test, feature = "qa"))]
     pub(crate) fn open_with_test_options(
         path: &Path,

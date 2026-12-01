@@ -157,7 +157,8 @@ fn shutdown_tail_events_preserve_session_output_and_final_status() {
         &mut false,
         vec![
             crate::opencode::Event::Session("session".into()),
-            crate::opencode::Event::Log("last output".into()),
+            crate::opencode::Event::Log("[run] last diagnostic".into()),
+            crate::opencode::Event::Text("last output".into()),
             crate::opencode::Event::Finished {
                 code: Some(0),
                 cancelled: false,
@@ -167,13 +168,63 @@ fn shutdown_tail_events_preserve_session_output_and_final_status() {
     ));
     assert_eq!(run.status, "Succeeded");
     assert_eq!(run.session_id.as_deref(), Some("session"));
-    assert!(run.logs.iter().any(|s| s == "last output"));
+    assert_eq!(run.output, "last output");
+    assert!(run.logs.iter().any(|s| s == "[run] last diagnostic"));
     assert!(
         run.logs
             .iter()
             .any(|s| s == "[process] Exited normally (process only) · exit 0")
     );
     assert!(!run.logs.iter().any(|s| s.starts_with("[run] Succeeded")));
+}
+
+#[test]
+fn slim_run_logs_filter_noise_clip_length_and_preserve_domain_signals() {
+    let mut store = crate::domain::Store::mock();
+    store.simulate_run(1).unwrap();
+    let run = store.run_at_mut(0).unwrap();
+    let mut events = vec![
+        crate::opencode::Event::Log("unprefixed chatter".into()),
+        crate::opencode::Event::Log("[tool: bash] raw payload".into()),
+        crate::opencode::Event::Log("[reasoning] chain of thought".into()),
+        crate::opencode::Event::Log(crate::research::BROWSER_HANDOFF_LOG.into()),
+        crate::opencode::Event::Log(
+            "[research] Regenerating report from run #12 using its saved evidence snapshot".into(),
+        ),
+        crate::opencode::Event::Log("[error] [validation] Source 1 failed".into()),
+        crate::opencode::Event::Log(format!("[error] {}", "x".repeat(700))),
+    ];
+    for i in 0..25 {
+        events.push(crate::opencode::Event::Log(format!("[retry] attempt {i}")));
+    }
+    super::record_events(&mut *run, &mut false, events);
+
+    assert_eq!(run.logs.len(), super::MAX_RUN_LOGS);
+    assert!(
+        !run.logs
+            .iter()
+            .any(|s| s.contains("chatter") || s.contains("[tool:") || s.contains("[reasoning]"))
+    );
+    assert!(
+        run.logs
+            .iter()
+            .any(|s| s == crate::research::BROWSER_HANDOFF_LOG)
+    );
+    assert!(
+        run.logs
+            .iter()
+            .any(|s| s.starts_with("[research] Regenerating report from run #12"))
+    );
+    assert!(
+        run.logs
+            .iter()
+            .any(|s| s == "[error] [validation] Source 1 failed")
+    );
+    assert!(
+        run.logs
+            .iter()
+            .all(|s| s.chars().count() <= crate::opencode::MAX_LOG_CHARS + 20)
+    );
 }
 #[test]
 fn dates_validate_calendar_days_not_only_shape() {

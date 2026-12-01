@@ -492,7 +492,6 @@ pub struct AutomationUi {
     pub(crate) result_scroll_attempts: std::cell::Cell<u8>,
     pub(crate) result_list_width: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pub pending_period: Option<u64>,
-    pub show_technical: bool,
     pub show_completed_steps: bool,
     /// Key of the single document currently shown in a period result dialog.
     /// `None` resolves to the final report when one exists.
@@ -501,8 +500,6 @@ pub struct AutomationUi {
     pub show_result_evidence: bool,
     pub expanded_sources: HashSet<String>,
     pub expanded_appendices: HashSet<String>,
-    pub technical_run: Option<u64>,
-    pub technical_scroll: ScrollHandle,
     pub cleanup_reviewed: bool,
     pub cleanup_occurrences: usize,
     pub cleanup_preview: String,
@@ -796,14 +793,11 @@ impl AutomationUi {
             result_scroll_attempts: std::cell::Cell::new(0),
             result_list_width: std::rc::Rc::new(std::cell::Cell::new(None)),
             pending_period: None,
-            show_technical: false,
             show_completed_steps: false,
             selected_result_doc: None,
             show_result_evidence: false,
             expanded_sources: HashSet::new(),
             expanded_appendices: HashSet::new(),
-            technical_run: None,
-            technical_scroll: ScrollHandle::new(),
             cleanup_reviewed: false,
             cleanup_occurrences: 0,
             cleanup_preview: String::new(),
@@ -1248,13 +1242,12 @@ fn stop_outcome_feedback(outcome: &crate::domain_command::StopOutcome) -> Result
     }
 }
 
-
 mod actions;
 mod render;
 #[cfg(test)]
 mod tests;
 
-pub use actions::{latest_occurrence, occurrence_status_color};
 #[cfg(feature = "qa")]
 pub use actions::occurrence_report;
+pub use actions::{latest_occurrence, occurrence_status_color};
 use actions::{set_input, set_textarea};

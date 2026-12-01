@@ -12,9 +12,9 @@
 use crate::automation::AutomationPlanBinding;
 use crate::automation::{AutomationDefinition, AutomationOccurrence};
 use crate::automation_activity::occurrence_activity;
+use crate::domain::{AgentRun, Project, ProjectKind, StagePolicy, Store, Task};
 #[cfg(test)]
 use crate::domain::{PlanningOwner, Stage};
-use crate::domain::{AgentRun, Project, ProjectKind, StagePolicy, Store, Task};
 use crate::persistence_journal::{
     CommitSink, EntityChange, EntityKey, EntityPayload, MetadataDelta, StagedGroup, WorkTable,
 };
@@ -962,6 +962,201 @@ impl SqliteV4 {
     }
 }
 
+/// Build a clean in-memory-shaped store from a `/v1/bootstrap` snapshot.
+///
+/// The snapshot is first materialized into a disposable SQLite file so hydration
+/// reuses the exact row decoders, path codecs and validation used by the local
+/// backend. The file is not the source of truth and is removed before returning.
+pub(crate) fn store_from_remote_bootstrap(
+    root: &Path,
+    temporary: &Path,
+    bootstrap: &Value,
+) -> Result<Store, String> {
+    remove_sqlite_files(temporary);
+    let database = SqliteV4::create_new(temporary, root, 1)?;
+    let insert = |table: &str, columns: &[&str], rows: Option<&Value>| -> Result<(), String> {
+        let Some(rows) = rows.and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let placeholders = (1..=columns.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "INSERT OR REPLACE INTO {table} ({}) VALUES ({placeholders})",
+            columns.join(",")
+        );
+        for row in rows {
+            let object = row
+                .as_object()
+                .ok_or_else(|| format!("remote {table} row is not an object"))?;
+            let values = columns
+                .iter()
+                .map(|column| json_sql_value(object.get(*column).unwrap_or(&Value::Null)))
+                .collect::<Vec<_>>();
+            database
+                .connection
+                .execute(&sql, rusqlite::params_from_iter(values.iter()))
+                .map_err(|error| format!("cannot hydrate remote {table} row: {error}"))?;
+        }
+        Ok(())
+    };
+
+    seed_metadata(&database.connection, &Store::empty())?;
+    insert("meta", &["key", "payload"], bootstrap.get("meta"))?;
+    // The local v4 representation keeps topics, requests and publications in
+    // meta collections, while the remote schema stores them as tables. Fold
+    // table rows back into meta before loading so a remote snapshot hydrates
+    // the same Store shape as a local database.
+    let mut collection_meta = Vec::new();
+    for key in ["topics", "research_requests"] {
+        if bootstrap.get(key).is_some() {
+            let values = remote_collection_values(bootstrap, key)?;
+            collection_meta.push(json!({
+                "key": key,
+                "payload": Value::Array(values).to_string(),
+            }));
+        }
+    }
+    // Publications are table-backed on the remote side; the meta copy is only
+    // a migration-era artifact. Always prefer the table when it is present.
+    if bootstrap.get("publications").is_some() {
+        let values = remote_collection_values(bootstrap, "publications")?;
+        collection_meta.push(json!({
+            "key": "publications",
+            "payload": Value::Array(values).to_string(),
+        }));
+    }
+    if !collection_meta.is_empty() {
+        insert(
+            "meta",
+            &["key", "payload"],
+            Some(&Value::Array(collection_meta)),
+        )?;
+    }
+    insert(
+        "projects",
+        &["position", "id", "kind", "payload"],
+        bootstrap.get("projects"),
+    )?;
+    insert(
+        "tasks",
+        &[
+            "position",
+            "id",
+            "project_id",
+            "topic_id",
+            "stage",
+            "archived",
+            "automation_id",
+            "payload",
+        ],
+        bootstrap.get("tasks"),
+    )?;
+    insert(
+        "policies",
+        &["position", "stage", "payload"],
+        bootstrap.get("policies"),
+    )?;
+    insert(
+        "automations",
+        &[
+            "position",
+            "id",
+            "project_id",
+            "status",
+            "updated_at",
+            "payload",
+        ],
+        bootstrap.get("automations"),
+    )?;
+    insert(
+        "occurrence_snapshots",
+        &["hash", "payload", "refs"],
+        bootstrap.get("occurrence_snapshots"),
+    )?;
+    insert(
+        "automation_occurrences",
+        &[
+            "position",
+            "id",
+            "automation_id",
+            "status",
+            "unread",
+            "activity_utc",
+            "activity_rank",
+            "activity_seq",
+            "reference_time",
+            "trigger_key",
+            "snapshot_hash",
+            "payload",
+        ],
+        bootstrap.get("automation_occurrences"),
+    )?;
+    insert(
+        "runs",
+        &[
+            "position",
+            "id",
+            "task_id",
+            "occurrence_id",
+            "status",
+            "research_kind",
+            "has_body",
+            "body_bytes",
+            "payload",
+        ],
+        bootstrap.get("runs"),
+    )?;
+
+    let store = database.load_store_lazy()?;
+    drop(database);
+    remove_sqlite_files(temporary);
+    Ok(store)
+}
+
+fn remote_collection_values(bootstrap: &Value, table: &str) -> Result<Vec<Value>, String> {
+    let Some(rows) = bootstrap.get(table).and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut rows = rows.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.get("position").and_then(Value::as_u64).unwrap_or(0));
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("remote {table} row is missing payload"))?;
+        let value = serde_json::from_str(payload)
+            .map_err(|error| format!("remote {table} payload is invalid: {error}"))?;
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn remove_sqlite_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn json_sql_value(value: &Value) -> rusqlite::types::Value {
+    match value {
+        Value::Null => rusqlite::types::Value::Null,
+        Value::Bool(value) => rusqlite::types::Value::Integer(i64::from(*value)),
+        Value::Number(value) => value
+            .as_i64()
+            .map(rusqlite::types::Value::Integer)
+            .or_else(|| value.as_f64().map(rusqlite::types::Value::Real))
+            .unwrap_or(rusqlite::types::Value::Null),
+        Value::String(value) => rusqlite::types::Value::Text(value.clone()),
+        Value::Array(_) | Value::Object(_) => rusqlite::types::Value::Text(value.to_string()),
+    }
+}
+
 impl CommitSink for SqliteV4 {
     fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
         match self.commit_group(group) {
@@ -1495,7 +1690,7 @@ fn apply_metadata(
     Ok(())
 }
 
-fn metadata_value(delta: &MetadataDelta) -> Result<Value, String> {
+pub(crate) fn metadata_value(delta: &MetadataDelta) -> Result<Value, String> {
     match delta {
         MetadataDelta::NextId(value) => serde_json::to_value(value),
         MetadataDelta::RunIdFloor(value) => serde_json::to_value(value),
@@ -1522,7 +1717,7 @@ fn metadata_value(delta: &MetadataDelta) -> Result<Value, String> {
     .map_err(|error| error.to_string())
 }
 
-fn seed_metadata(transaction: &rusqlite::Transaction<'_>, store: &Store) -> Result<(), String> {
+fn seed_metadata(connection: &Connection, store: &Store) -> Result<(), String> {
     let values = [
         ("next_id", serde_json::to_value(&store.next_id())),
         ("run_id_floor", serde_json::to_value(&store.run_id_floor())),
@@ -1570,7 +1765,9 @@ fn seed_metadata(transaction: &rusqlite::Transaction<'_>, store: &Store) -> Resu
         ),
         (
             crate::legacy_execution_migration::EXECUTION_STATE_VERSION_META_KEY,
-            serde_json::to_value(crate::legacy_execution_migration::CURRENT_EXECUTION_STATE_VERSION),
+            serde_json::to_value(
+                crate::legacy_execution_migration::CURRENT_EXECUTION_STATE_VERSION,
+            ),
         ),
         (
             "report_publishing",
@@ -1597,7 +1794,7 @@ fn seed_metadata(transaction: &rusqlite::Transaction<'_>, store: &Store) -> Resu
     ];
     for (key, value) in values {
         let value = value.map_err(|error| error.to_string())?;
-        transaction
+        connection
             .execute(
                 "INSERT INTO meta(key,payload) VALUES(?1,?2) \
                  ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
@@ -1733,7 +1930,7 @@ fn load_occurrences(connection: &Connection) -> Result<Vec<AutomationOccurrence>
     Ok(values)
 }
 
-fn transform_entity_paths(
+pub(crate) fn transform_entity_paths(
     value: &mut Value,
     table: WorkTable,
     root: &Path,
@@ -1780,7 +1977,7 @@ fn position_for(
         .map_err(|error| error.to_string())
 }
 
-fn canonical_hash(value: &Value) -> Result<String, String> {
+pub(crate) fn canonical_hash(value: &Value) -> Result<String, String> {
     let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -3747,6 +3944,112 @@ mod tests {
             None,
             "a link without the owning run must not create an orphan mapping"
         );
+    }
+
+    #[test]
+    fn remote_bootstrap_folds_collection_tables_into_meta() {
+        let root = temp_root("remote-bootstrap-collections");
+        let temporary = root.join("bootstrap.sqlite3");
+        let project = Project {
+            id: 1,
+            name: "Project".into(),
+            key: "P".into(),
+            directory: String::new(),
+            research_brief: String::new(),
+            kind: ProjectKind::User,
+        };
+        let topic = crate::domain::Topic {
+            id: 7,
+            project_id: 1,
+            name: "Remote topic".into(),
+            automation_id: None,
+            archived: false,
+            replanned_from: None,
+        };
+        let request = ResearchRequest {
+            id: 11,
+            project_id: 1,
+            topic_id: Some(7),
+            automation_id: None,
+            expected_result: None,
+            revision: 3,
+            provisional_topic_name: None,
+            input: "Remote request".into(),
+            submitted_at: "2026-12-01T00:00:00Z".into(),
+            planning_run_id: None,
+            goal_ids: Vec::new(),
+            brief: None,
+            understanding_required: false,
+            understanding: None,
+            understanding_confirmed: false,
+            understanding_feedback: String::new(),
+            understanding_source_signature: String::new(),
+            understanding_turns: Vec::new(),
+            understanding_draft: String::new(),
+        };
+        let publication = crate::report_publish::Publication {
+            id: "remote-report".into(),
+            topic: 7,
+            fingerprint: "fingerprint".into(),
+            config: Default::default(),
+            title: "Remote report".into(),
+            markdown: "# Report".into(),
+            status: "Pushed".into(),
+            commit: None,
+            message: String::new(),
+            path_prefix: String::new(),
+        };
+        let bootstrap = json!({
+            "server_rev": 1,
+            "meta": [{
+                "key": "publications",
+                "payload": "[]",
+                "rev": 1
+            }],
+            "projects": [{
+                "position": 1,
+                "id": 1,
+                "kind": "user",
+                "payload": serde_json::to_string(&project).unwrap(),
+                "rev": 1
+            }],
+            "topics": [{
+                "position": 1,
+                "id": 7,
+                "project_id": 1,
+                "payload": serde_json::to_string(&topic).unwrap(),
+                "rev": 1
+            }],
+            "research_requests": [{
+                "position": 1,
+                "id": 11,
+                "owner_key": "project:1",
+                "payload": serde_json::to_string(&request).unwrap(),
+                "rev": 1
+            }],
+            "publications": [{
+                "position": 1,
+                "id": "remote-report",
+                "payload": serde_json::to_string(&publication).unwrap(),
+                "rev": 1
+            }],
+            "tasks": [],
+            "policies": [],
+            "automations": [],
+            "occurrence_snapshots": [],
+            "automation_occurrences": [],
+            "runs": []
+        });
+
+        let store = store_from_remote_bootstrap(&root, &temporary, &bootstrap).unwrap();
+        assert_eq!(store.projects().len(), 1);
+        assert_eq!(store.topics().len(), 1);
+        assert_eq!(store.topics()[0].name, "Remote topic");
+        assert_eq!(store.research_requests().len(), 1);
+        assert_eq!(store.research_requests()[0].revision, 3);
+        assert_eq!(store.publications().len(), 1);
+        assert_eq!(store.publications()[0].id, "remote-report");
+        assert!(!temporary.exists());
     }
 }
 

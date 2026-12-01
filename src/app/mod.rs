@@ -2923,6 +2923,13 @@ impl TaskApp {
             cx.notify();
             return;
         }
+        if self.live_persistence_active() {
+            self.storage_error.clear();
+            self.error.clear();
+            self.retry_live_persistence(cx);
+            cx.notify();
+            return;
+        }
         if self.live_required && !self.live_persistence_active() {
             match self.retry_live_attachment(cx) {
                 Ok(()) => {

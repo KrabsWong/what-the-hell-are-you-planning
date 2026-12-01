@@ -603,7 +603,18 @@ impl TaskApp {
                     )))
                     .when(self.workspace_required && self.workspace_root.is_some() && !self.storage_error.is_empty(), |view| view.child(
                         button("retry-workspace-upgrade", "Retry workspace preparation").on_click(cx.listener(|this,_,_,cx| {
-                            if let Some(root) = &this.workspace_root { this.begin_workspace_open(crate::persistence::Storage::new(root.join("workspace/workspace.sqlite3")), cx); }
+                            match crate::remote_config::RemoteConfig::load_remote() {
+                                Ok(Some(config)) => this.begin_remote_workspace_open(config, cx),
+                                Ok(None) => {
+                                    if let Some(root) = &this.workspace_root {
+                                        this.begin_workspace_open(crate::persistence::Storage::new(root.join("workspace/workspace.sqlite3")), cx);
+                                    }
+                                }
+                                Err(error) => {
+                                    this.storage_error = error;
+                                    cx.notify();
+                                }
+                            }
                         })))))
                 .child(card()
                     .child(heading("2 · AI agents", if agent_ready { "Ready" } else { "At least one required" }, if agent_ready { colors.success } else { colors.warning }))

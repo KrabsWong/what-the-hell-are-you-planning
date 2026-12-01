@@ -42,7 +42,7 @@ The original 49-entry standalone offline baseline is listed below: 45 in the tab
 | `--qa-topic-queue` | Topic queue behavior |
 | `--qa-retries` | Automatic retry and retry-wait behavior |
 | `--qa-render-perf` | Render benchmark; requires `PLANNING_PERF_WORKSPACE` |
-| `--qa-result-layout` | Result-first layout and technical-details disclosure |
+| `--qa-result-layout` | Result-first layout and status presentation |
 | `--qa-recovery-scroll` | Recovery list scrolling |
 | `--qa-recovery` | Interrupted-session inspection, recovery and resume |
 | `--qa-sidebar` | Sidebar navigation and selection |

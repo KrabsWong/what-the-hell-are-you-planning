@@ -347,7 +347,7 @@ pub(crate) struct DomainOutcome {
 pub(crate) enum DomainCommand {
     ProjectRename { project: u64, name: String },
     ProjectDirectory { project: u64, directory: String },
-    ProjectCreate { name: String, directory: String },
+    ProjectCreate { id: Option<u64>, name: String, directory: String },
     TopicCreate { project: u64, name: String },
     TopicRename { topic: u64, name: String },
     TopicMove { topic: u64, project: u64 },
@@ -433,18 +433,15 @@ impl DomainCommand {
                     });
                 }
             }
-            Self::ProjectCreate { name, directory } => {
+            Self::ProjectCreate { id, name, directory } => {
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     return Err("A project name is required".into());
                 }
-                let id = store
-                    .projects()
-                    .iter()
-                    .map(|project| project.id)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                let id = match id {
+                    Some(id) => id,
+                    None => store.allocate_project_id()?,
+                };
                 let project = Project {
                     id,
                     name,

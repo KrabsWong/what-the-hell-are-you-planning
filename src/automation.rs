@@ -791,6 +791,9 @@ impl crate::domain::Store {
     }
 
     pub fn next_automation_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.allocate_remote_id() {
+            return Ok(id);
+        }
         self.automations()
             .iter()
             .map(|a| a.id)
@@ -800,6 +803,9 @@ impl crate::domain::Store {
             .ok_or_else(|| "No automation identifiers remain.".into())
     }
     pub fn next_occurrence_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.allocate_remote_id() {
+            return Ok(id);
+        }
         self.all_occurrences()
             .iter()
             .map(|o| o.id)

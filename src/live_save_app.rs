@@ -859,6 +859,7 @@ impl TaskApp {
                     base_rev,
                     server_rev,
                     store,
+                    meta_cache,
                 } => {
                     if !self.remote_refresh_idle() {
                         continue;
@@ -867,6 +868,11 @@ impl TaskApp {
                         continue;
                     };
                     if runtime.rev() != base_rev {
+                        continue;
+                    }
+                    if let Some(admission) = self.dispatch_admission.as_ref()
+                        && admission.sync_remote_state(server_rev, meta_cache).is_err()
+                    {
                         continue;
                     }
                     runtime.set_rev(server_rev);
@@ -912,6 +918,7 @@ impl TaskApp {
             && self.planning_attempt_overlay().is_none()
             && !self.settings_overlay()
             && self.task_detail_modal.is_none()
+            && self.draft.is_none()
     }
 
     fn apply_remote_refresh(&mut self, store: Store, cx: &mut Context<Self>) {
@@ -1827,9 +1834,15 @@ impl TaskApp {
         self.live_deferred_recovery = false;
         self.live_workspace = None;
         self.remote_attach = None;
+        crate::remote_storage::clear_attachments();
         self.remote_refresh = None;
         self.remote_refresh_error = None;
         self.remote_leases.clear();
+        self.remote_lease_acquiring.clear();
+        self.remote_lease_ready.clear();
+        self.remote_lease_renewing.clear();
+        self.remote_lease_yielded.clear();
+        self.remote_attachment_fetches.borrow_mut().clear();
         self.live_failure = None;
         self.live_retry_at = None;
         self.live_save_inflight_epoch = None;

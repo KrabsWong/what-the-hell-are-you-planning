@@ -43,28 +43,42 @@ impl RemoteRuntime {
     }
 
     pub(crate) fn set_rev(&self, rev: u64) {
-        self.rev.store(rev, Ordering::Relaxed);
+        self.rev.fetch_max(rev, Ordering::Relaxed);
     }
 
     /// Fetch a complete snapshot and decode it into a clean in-memory store.
     /// Used by idle cross-device refresh; the disposable SQLite file is removed
     /// before returning.
-    pub(crate) fn hydrate_from_server(&self) -> Result<(u64, Store), String> {
+    pub(crate) fn hydrate_from_server(
+        &self,
+    ) -> Result<(u64, Store, BTreeMap<String, Value>), String> {
         let mut bootstrap = self
             .api
             .bootstrap()
             .map_err(|error| format!("Cannot refresh remote workspace: {error}"))?;
-        let rev = bootstrap
-            .get("server_rev")
-            .and_then(Value::as_u64)
-            .ok_or("Remote bootstrap did not include server_rev.")?;
-        merge_local_settings(&mut bootstrap, &self.data_dir);
         let temporary = refresh_database_path(&self.data_dir);
-        let mut store =
-            crate::sqlite_v4::store_from_remote_bootstrap(&self.data_dir, &temporary, &bootstrap)?;
-        crate::persistence_live::normalize_loaded(&mut store)?;
-        Ok((rev, store))
+        let (rev, mut store, meta_cache) =
+            decode_remote_bootstrap(&self.data_dir, &temporary, &mut bootstrap)?;
+        store.set_remote_device_id(self.config.device_id, self.config.id_epoch_ms);
+        Ok((rev, store, meta_cache))
     }
+}
+
+fn decode_remote_bootstrap(
+    data_dir: &Path,
+    temporary: &Path,
+    bootstrap: &mut Value,
+) -> Result<(u64, Store, BTreeMap<String, Value>), String> {
+    let rev = bootstrap
+        .get("server_rev")
+        .and_then(Value::as_u64)
+        .ok_or("Remote bootstrap did not include server_rev.")?;
+    merge_local_settings(bootstrap, data_dir);
+    let meta_cache = bootstrap_meta(bootstrap);
+    let mut store =
+        crate::sqlite_v4::store_from_remote_bootstrap(data_dir, temporary, bootstrap)?;
+    crate::persistence_live::normalize_loaded(&mut store)?;
+    Ok((rev, store, meta_cache))
 }
 
 pub(crate) fn open_session(mut config: RemoteConfig) -> Result<RemoteSession, String> {
@@ -73,20 +87,13 @@ pub(crate) fn open_session(mut config: RemoteConfig) -> Result<RemoteSession, St
     let mut bootstrap = api
         .bootstrap()
         .map_err(|error| format!("Cannot hydrate remote workspace: {error}"))?;
-    let expected_rev = bootstrap
-        .get("server_rev")
-        .and_then(Value::as_u64)
-        .ok_or("Remote bootstrap did not include server_rev.")?;
     let data_dir = config.data_dir();
     std::fs::create_dir_all(data_dir.join("cache"))
         .map_err(|error| format!("Cannot create remote workspace cache: {error}"))?;
     let temporary = data_dir.join("cache/remote-bootstrap.sqlite3");
-    merge_local_settings(&mut bootstrap, &data_dir);
-    let mut store =
-        crate::sqlite_v4::store_from_remote_bootstrap(&data_dir, &temporary, &bootstrap)?;
-    crate::persistence_live::normalize_loaded(&mut store)?;
-    let _ = store.settle_active_goals_on_startup();
-    let meta_cache = bootstrap_meta(&bootstrap);
+    let (expected_rev, mut store, meta_cache) =
+        decode_remote_bootstrap(&data_dir, &temporary, &mut bootstrap)?;
+    store.set_remote_device_id(config.device_id, config.id_epoch_ms);
     let workspace = synthetic_workspace();
     configure_attachments(api.clone(), data_dir.join("cache/attachments"))?;
     let rev = Arc::new(AtomicU64::new(expected_rev));
@@ -116,31 +123,28 @@ fn refresh_database_path(data_dir: &Path) -> PathBuf {
 /// same Mac switches to cloud-primary mode. Migration deliberately strips
 /// these fields from D1.
 fn merge_local_settings(bootstrap: &mut Value, data_dir: &Path) {
-    let path = data_dir.join("workspace.sqlite3");
-    if !path.is_file() {
-        return;
-    }
-    let Ok(connection) =
-        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
-        return;
-    };
     let Some(rows) = bootstrap.get_mut("meta").and_then(Value::as_array_mut) else {
         return;
     };
-    for key in [
-        "opencode_path",
-        "appearance",
-        "liquid_glass",
-        "interface_language",
-        "last_active_project",
-    ] {
-        if let Ok(payload) =
-            connection.query_row("SELECT payload FROM meta WHERE key=?1", [key], |row| {
-                row.get::<_, String>(0)
-            })
-        {
-            set_bootstrap_meta(rows, key, payload);
+    let path = data_dir.join("workspace.sqlite3");
+    if path.is_file()
+        && let Ok(connection) =
+            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    {
+        for key in [
+            "opencode_path",
+            "appearance",
+            "liquid_glass",
+            "interface_language",
+            "last_active_project",
+        ] {
+            if let Ok(payload) =
+                connection.query_row("SELECT payload FROM meta WHERE key=?1", [key], |row| {
+                    row.get::<_, String>(0)
+                })
+            {
+                set_bootstrap_meta(rows, key, payload);
+            }
         }
     }
     let sidecar = machine_local_path(data_dir);
@@ -233,6 +237,9 @@ fn ensure_device(api: &RemoteApi, config: &mut RemoteConfig) -> Result<(), Strin
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value > 0)
         .ok_or("Device registration returned no usable device_id.")?;
+    if let Some(id_epoch_ms) = response.get("id_epoch_ms").and_then(Value::as_u64) {
+        config.id_epoch_ms = id_epoch_ms;
+    }
     config.device_id = device_id;
     config.device_name = name;
     config.save()?;
@@ -371,9 +378,21 @@ impl RemoteStorage {
                 message: "Remote bootstrap did not include server_rev.".into(),
             })?;
         self.expected_rev = latest;
-        self.rev.store(latest, Ordering::Relaxed);
+        self.rev.fetch_max(latest, Ordering::Relaxed);
         self.meta_cache = bootstrap_meta(&bootstrap);
         Ok(())
+    }
+
+    pub(crate) fn sync_remote_state(
+        &mut self,
+        server_rev: u64,
+        meta_cache: BTreeMap<String, Value>,
+    ) {
+        if server_rev >= self.expected_rev {
+            self.expected_rev = server_rev;
+            self.rev.fetch_max(server_rev, Ordering::Relaxed);
+            self.meta_cache = meta_cache;
+        }
     }
 
     fn commit_payload(
@@ -458,9 +477,15 @@ fn group_payload(
     for change in group.changes() {
         match change {
             EntityChange::Upsert(payload) => {
+                if let EntityPayload::ResearchRequest(request) = payload {
+                    upsert_cached_research_request(meta_cache, request)?;
+                }
                 push_upsert(payload, root, activity_seq, &mut changes, &mut deletions)?;
             }
             EntityChange::Delete(key) => {
+                if let EntityKey::ResearchRequest(id) = key {
+                    remove_cached_research_request(meta_cache, *id);
+                }
                 if matches!(key, EntityKey::Run(_)) {
                     if let EntityKey::Run(id) = key {
                         deletions.push(json!({ "table": "run_bodies", "key": id }));
@@ -474,35 +499,21 @@ fn group_payload(
                 run_id,
             } => {
                 let key = format!("request_plan:{request_id}:{revision}");
-                let payload = serde_json::to_string(run_id).map_err(|error| error.to_string())?;
-                metadata.push(json!({ "key": key, "payload": payload }));
+                if meta_cache
+                    .get(&key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|current| current > *run_id)
+                {
+                    continue;
+                }
+                let value = json!(*run_id);
+                meta_cache.insert(key.clone(), value.clone());
+                metadata.push(json!({ "key": key, "payload": value.to_string() }));
             }
             EntityChange::EnsureResearchRequest(request) => {
-                let mut values = meta_cache
-                    .get("research_requests")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let index = values
-                    .iter()
-                    .position(|value| value.get("id").and_then(Value::as_u64) == Some(request.id));
-                let replace = match index {
-                    None => true,
-                    Some(index) => {
-                        values[index]
-                            .get("revision")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            < u64::from(request.revision)
-                    }
-                };
+                let replace = should_replace_cached_research_request(meta_cache, request);
                 if replace {
-                    let value = serde_json::to_value(request).map_err(|error| error.to_string())?;
-                    match index {
-                        Some(index) => values[index] = value.clone(),
-                        None => values.push(value.clone()),
-                    }
-                    meta_cache.insert("research_requests".into(), Value::Array(values));
+                    upsert_cached_research_request(meta_cache, request)?;
                     // Requests are table-backed on the remote side. Keep the
                     // table row authoritative instead of writing a partial
                     // meta collection that later readers would have to merge.
@@ -553,6 +564,58 @@ fn group_payload(
         metadata.push(json!({ "key": delta.field(), "payload": value.to_string() }));
     }
     Ok((changes, deletions, metadata))
+}
+
+fn should_replace_cached_research_request(
+    meta_cache: &BTreeMap<String, Value>,
+    request: &crate::request_planning::ResearchRequest,
+) -> bool {
+    let Some(values) = meta_cache.get("research_requests").and_then(Value::as_array) else {
+        return true;
+    };
+    let Some(existing) = values
+        .iter()
+        .find(|value| value.get("id").and_then(Value::as_u64) == Some(request.id))
+    else {
+        return true;
+    };
+    existing
+        .get("revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        < u64::from(request.revision)
+}
+
+fn upsert_cached_research_request(
+    meta_cache: &mut BTreeMap<String, Value>,
+    request: &crate::request_planning::ResearchRequest,
+) -> Result<(), String> {
+    let mut values = meta_cache
+        .get("research_requests")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let value = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    if let Some(existing) = values
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_u64) == Some(request.id))
+    {
+        *existing = value;
+    } else {
+        values.push(value);
+    }
+    meta_cache.insert("research_requests".into(), Value::Array(values));
+    Ok(())
+}
+
+fn remove_cached_research_request(meta_cache: &mut BTreeMap<String, Value>, id: u64) {
+    let Some(values) = meta_cache
+        .get_mut("research_requests")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    values.retain(|item| item.get("id").and_then(Value::as_u64) != Some(id));
 }
 
 fn push_upsert(
@@ -831,6 +894,13 @@ fn configure_attachments(api: RemoteApi, cache_dir: PathBuf) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn clear_attachments() {
+    let mut slot = attachments()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = None;
+}
+
 fn attachment_source() -> Option<AttachmentSource> {
     attachments()
         .read()
@@ -849,6 +919,9 @@ pub(crate) fn upload_imported_attachment(
     if !attachment.content_sha256.is_empty() && attachment.content_sha256 != sha {
         return Err("Attachment content changed before upload.".into());
     }
+    if matches!(source.api.attachment_head(&sha), Ok(true)) {
+        return Ok(());
+    }
     let extension = Path::new(&attachment.relative_path)
         .extension()
         .and_then(|value| value.to_str())
@@ -859,39 +932,18 @@ pub(crate) fn upload_imported_attachment(
         .map_err(|error| format!("Cannot upload attachment: {error}"))
 }
 
-pub(crate) fn ensure_remote_attachment(
-    data_dir: &Path,
-    attachment: &crate::attachments::Attachment,
-) -> Result<bool, String> {
-    let Some(source) = attachment_source() else {
-        return Ok(false);
-    };
-    if attachment.content_sha256.len() != 64 {
-        return Ok(false);
-    }
-    let relative = Path::new(&attachment.relative_path);
-    let Some(name) = relative.file_name().and_then(|value| value.to_str()) else {
-        return Ok(false);
-    };
-    let root = data_dir.join("attachments");
-    std::fs::create_dir_all(&root)
+fn install_attachment_bytes(
+    root: &Path,
+    name: &str,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    std::fs::create_dir_all(root)
         .map_err(|error| format!("Cannot create attachment folder: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-    }
-    let destination = root.join(name);
-    if std::fs::metadata(&destination).is_ok_and(|meta| meta.len() == attachment.size) {
-        return Ok(true);
-    }
-    let bytes = source
-        .api
-        .attachment_get(&attachment.content_sha256)
-        .map_err(|error| format!("Cannot download attachment: {error}"))?;
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    if actual != attachment.content_sha256 || bytes.len() as u64 != attachment.size {
-        return Err("Downloaded attachment failed its content check.".into());
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
     }
     let temporary = root.join(format!(".{name}.remote-{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
@@ -905,12 +957,90 @@ pub(crate) fn ensure_remote_attachment(
         .open(&temporary)
         .map_err(|error| format!("Cannot create attachment cache file: {error}"))?;
     use std::io::Write;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("Cannot write attachment cache file: {error}"))?;
     drop(file);
-    std::fs::rename(&temporary, &destination)
-        .map_err(|error| format!("Cannot install attachment cache file: {error}"))?;
+    std::fs::rename(&temporary, destination)
+        .map_err(|error| format!("Cannot install attachment cache file: {error}"))
+}
+
+fn cache_path_for(data_dir: &Path, attachment: &crate::attachments::Attachment, name: &str) -> PathBuf {
+    if let Some(source) = attachment_source() {
+        source.cache_dir.join(format!(
+            "{}.{}",
+            attachment.content_sha256,
+            extension_for(name)
+        ))
+    } else {
+        data_dir
+            .join("cache/attachments")
+            .join(format!("{}.{}", attachment.content_sha256, extension_for(name)))
+    }
+}
+
+/// Populate `attachments/<name>` from the local content-addressed SHA-256
+/// cache if present, without making any network requests.
+pub(crate) fn ensure_cached_attachment_locally(
+    data_dir: &Path,
+    attachment: &crate::attachments::Attachment,
+) -> Result<bool, String> {
+    if attachment.content_sha256.len() != 64 {
+        return Ok(false);
+    }
+    let relative = Path::new(&attachment.relative_path);
+    let Some(name) = relative.file_name().and_then(|value| value.to_str()) else {
+        return Ok(false);
+    };
+    let root = data_dir.join("attachments");
+    let destination = root.join(name);
+    if std::fs::metadata(&destination).is_ok_and(|meta| meta.len() == attachment.size) {
+        return Ok(true);
+    }
+    let cached = cache_path_for(data_dir, attachment, name);
+    if !cached.is_file() {
+        return Ok(false);
+    }
+    let Ok(bytes) = std::fs::read(&cached) else {
+        return Ok(false);
+    };
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != attachment.content_sha256 || bytes.len() as u64 != attachment.size {
+        let _ = std::fs::remove_file(&cached);
+        return Ok(false);
+    }
+    install_attachment_bytes(&root, name, &destination, &bytes)?;
+    Ok(true)
+}
+
+pub(crate) fn ensure_remote_attachment(
+    data_dir: &Path,
+    attachment: &crate::attachments::Attachment,
+) -> Result<bool, String> {
+    if ensure_cached_attachment_locally(data_dir, attachment)? {
+        return Ok(true);
+    }
+    let Some(source) = attachment_source() else {
+        return Ok(false);
+    };
+    if attachment.content_sha256.len() != 64 {
+        return Ok(false);
+    }
+    let relative = Path::new(&attachment.relative_path);
+    let Some(name) = relative.file_name().and_then(|value| value.to_str()) else {
+        return Ok(false);
+    };
+    let root = data_dir.join("attachments");
+    let destination = root.join(name);
+    let bytes = source
+        .api
+        .attachment_get(&attachment.content_sha256)
+        .map_err(|error| format!("Cannot download attachment: {error}"))?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != attachment.content_sha256 || bytes.len() as u64 != attachment.size {
+        return Err("Downloaded attachment failed its content check.".into());
+    }
+    install_attachment_bytes(&root, name, &destination, &bytes)?;
     // Keep the shared cache addressed by content for diagnostics and dedupe.
     let cached = source.cache_dir.join(format!(
         "{}.{}",
@@ -918,6 +1048,7 @@ pub(crate) fn ensure_remote_attachment(
         extension_for(name)
     ));
     if cached != destination {
+        let _ = std::fs::create_dir_all(&source.cache_dir);
         let _ = std::fs::copy(&destination, &cached);
     }
     Ok(true)
@@ -1367,7 +1498,7 @@ mod tests {
             .expect("remote-config.json");
         let session = open_session(config).unwrap();
         let known_rev = session.runtime.rev();
-        let (server_rev, store) = session.runtime.hydrate_from_server().unwrap();
+        let (server_rev, store, _) = session.runtime.hydrate_from_server().unwrap();
         assert!(server_rev >= known_rev);
         assert_eq!(store.projects().len(), session.store.projects().len());
         assert_eq!(store.tasks().len(), session.store.tasks().len());
@@ -1404,5 +1535,306 @@ mod tests {
         let payload: Value = serde_json::from_str(row["payload"].as_str().unwrap()).unwrap();
         assert_eq!(payload["title"], task.title);
         println!("remote commit: rev {} -> {}", before, after);
+    }
+
+    #[test]
+    fn merge_local_settings_applies_sidecar_without_local_sqlite() {
+        let dir = std::env::temp_dir().join(format!(
+            "remote-storage-sidecar-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(
+            dir.join("cache/machine-local.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "opencode_path": "/opt/homebrew/bin/opencode",
+                "appearance": "Dark",
+                "last_active_project": 42
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut bootstrap = serde_json::json!({
+            "meta": [
+                { "key": "appearance", "payload": "\"Light\"" }
+            ]
+        });
+        merge_local_settings(&mut bootstrap, &dir);
+        let meta = bootstrap["meta"].as_array().unwrap();
+        let find_payload = |key: &str| {
+            meta.iter()
+                .find(|row| row["key"] == key)
+                .and_then(|row| row["payload"].as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            find_payload("opencode_path").as_deref(),
+            Some("\"/opt/homebrew/bin/opencode\"")
+        );
+        assert_eq!(find_payload("appearance").as_deref(), Some("\"Dark\""));
+        assert_eq!(find_payload("last_active_project").as_deref(), Some("42"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_cached_attachment_locally_hydrates_from_sha256_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "remote-storage-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("cache/attachments")).unwrap();
+        let bytes = b"hello attachment bytes";
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(dir.join("cache/attachments").join(format!("{sha}.png")), bytes).unwrap();
+        let attachment = crate::attachments::Attachment {
+            name: "chart.png".into(),
+            relative_path: "attachments/1-chart.png".into(),
+            media_type: "image/png".into(),
+            size: bytes.len() as u64,
+            content_sha256: sha,
+        };
+        assert!(ensure_cached_attachment_locally(&dir, &attachment).unwrap());
+        assert_eq!(
+            std::fs::read(dir.join("attachments/1-chart.png")).unwrap(),
+            bytes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_remote_state_tracks_peer_publication_so_delete_emits_deletion() {
+        let state = Arc::new(std::sync::Mutex::new(FakeState::default()));
+        let mut storage = fake_storage(state, 1, BTreeMap::new());
+        let peer_pub = publication("pub-peer");
+        let mut refreshed_meta = BTreeMap::new();
+        refreshed_meta.insert(
+            "publications".into(),
+            serde_json::to_value(vec![&peer_pub]).unwrap(),
+        );
+        storage.sync_remote_state(2, refreshed_meta);
+        assert_eq!(storage.expected_rev, 2);
+
+        let mut journal = ChangeJournal::resume(7, 0);
+        let group = journal
+            .stage_with_metadata(
+                vec![],
+                vec![MetadataDelta::Publications(Vec::new())],
+                vec![],
+            )
+            .unwrap();
+        let mut cache = storage.meta_cache.clone();
+        let (_changes, deletions, _metadata) =
+            group_payload(&group, &storage.root, &mut cache, 3).unwrap();
+        assert_eq!(
+            deletions,
+            vec![json!({ "table": "publications", "key": "pub-peer" })]
+        );
+    }
+
+    #[test]
+    fn decode_remote_bootstrap_preserves_peer_active_runs_and_occurrences() {
+        use crate::automation::{
+            AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
+            AutomationPolicy, AutomationShape, DefinitionStatus, OccurrenceStatus, TimeWindow,
+            TriggerSource,
+        };
+        use crate::automation_execution::build_template;
+        use crate::automation_schedule::{Schedule, ScheduleSpec};
+        let dir = std::env::temp_dir().join(format!(
+            "remote-storage-peer-active-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let mut seed = Store::empty();
+        let project_id = seed.projects()[0].id;
+        let task_id = seed
+            .create_task("T", project_id, crate::domain::Stage::InProgress, None)
+            .unwrap();
+        let run_id = 10;
+        seed.push_run(crate::domain::AgentRun {
+            automation_occurrence_id: Some(77),
+            planning_owner: None,
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: None,
+            id: run_id,
+            task_title: "T".into(),
+            directory: dir.display().to_string(),
+            prompt: "p".into(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: None,
+            session_id: Some("sess-a".into()),
+            exit_code: None,
+            task_id,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: crate::domain::Stage::InProgress,
+            status: "Running".into(),
+            logs: Vec::new(),
+            output: String::new(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Collect),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        });
+        let template = build_template("Track topic", "A sourced note").unwrap();
+        let definition = AutomationDefinition {
+            id: 5,
+            version: 1,
+            project_id,
+            shape: AutomationShape::Research,
+            name: "Daily".into(),
+            objective: "Track topic".into(),
+            expected_result: "A sourced note".into(),
+            schedule: Schedule {
+                spec: ScheduleSpec::Daily {
+                    hour: 8,
+                    minute: 30,
+                },
+                timezone: "Asia/Shanghai".into(),
+            },
+            status: DefinitionStatus::Enabled,
+            template: Some(template.clone()),
+            plan_binding: None,
+            approval: None,
+            policy: AutomationPolicy::default(),
+            cursor: None,
+            anchor: None,
+            consecutive_failures: 0,
+            attention_reason: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let temp_occ = AutomationOccurrence {
+            id: 77,
+            automation_id: 5,
+            definition_version: 1,
+            source: TriggerSource::Scheduled,
+            trigger_key: "5:100".into(),
+            scheduled_for: Some(100),
+            requested_at: None,
+            actual_started_at: Some(100),
+            timezone: "Asia/Shanghai".into(),
+            reference_time: 100,
+            data_window: TimeWindow::unresolved("test"),
+            snapshot: AutomationOccurrenceSnapshot {
+                objective: "Track topic".into(),
+                expected_result: "A sourced note".into(),
+                shape: Some(AutomationShape::Research),
+                template,
+                models: std::array::from_fn(|_| "m".to_string()),
+                agents: Default::default(),
+                materials: Vec::new(),
+                policy: AutomationPolicy::default(),
+                approval_version: 1,
+                approval_signature: "sig".into(),
+            },
+            status: OccurrenceStatus::Running,
+            reason: None,
+            research_goal_id: Some(task_id),
+            research_goal_ids: vec![task_id],
+            research_topic_id: None,
+            run_ids: vec![run_id],
+            final_run_id: None,
+            unread: true,
+            skipped_count: 0,
+            skipped_from: None,
+            skipped_to: None,
+            created_at: 100,
+            deadline_at: None,
+            retry_requested_at: None,
+        };
+        let mut bootstrap = json!({
+            "server_rev": 3,
+            "meta": [],
+            "projects": [{
+                "position": 0,
+                "id": project_id,
+                "kind": "user",
+                "payload": serde_json::to_string(&seed.projects()[0]).unwrap(),
+            }],
+            "topics": [{
+                "position": 0,
+                "id": seed.topics()[0].id,
+                "project_id": project_id,
+                "payload": serde_json::to_string(&seed.topics()[0]).unwrap(),
+            }],
+            "research_requests": [],
+            "tasks": [{
+                "position": 0,
+                "id": task_id,
+                "project_id": project_id,
+                "topic_id": null,
+                "stage": "InProgress",
+                "archived": 0,
+                "automation_id": null,
+                "payload": serde_json::to_string(&seed.tasks()[0]).unwrap(),
+            }],
+            "policies": [],
+            "automations": [{
+                "position": 0,
+                "id": definition.id,
+                "project_id": project_id,
+                "status": "enabled",
+                "updated_at": 100,
+                "payload": serde_json::to_string(&definition).unwrap(),
+            }],
+            "occurrence_snapshots": [{
+                "hash": "h77",
+                "payload": serde_json::to_string(&temp_occ.snapshot).unwrap(),
+                "refs": 1,
+            }],
+            "automation_occurrences": [{
+                "position": 0,
+                "id": 77,
+                "automation_id": 5,
+                "status": "Running",
+                "unread": 1,
+                "activity_utc": 100,
+                "activity_rank": 1,
+                "activity_seq": 1,
+                "reference_time": 100,
+                "trigger_key": "5:100",
+                "snapshot_hash": "h77",
+                "payload": serde_json::to_string(&temp_occ).unwrap(),
+            }],
+            "runs": [{
+                "position": 0,
+                "id": run_id,
+                "task_id": task_id,
+                "occurrence_id": 77,
+                "status": "Running",
+                "research_kind": "Execute",
+                "has_body": 0,
+                "body_bytes": 0,
+                "payload": serde_json::to_string(&seed.runs()[0]).unwrap(),
+            }],
+            "publications": [],
+        });
+        let temp_db = dir.join("cache/remote-bootstrap.sqlite3");
+        let (rev, decoded, _) = decode_remote_bootstrap(&dir, &temp_db, &mut bootstrap).unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(decoded.runs()[0].status, "Running");
+        assert_eq!(
+            decoded.occurrence(77).unwrap().status,
+            OccurrenceStatus::Running
+        );
+        assert!(!decoded.has_tracked_changes());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

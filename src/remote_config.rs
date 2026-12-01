@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 pub(crate) const MODE_LOCAL: &str = "local";
 pub(crate) const MODE_REMOTE: &str = "remote";
 
+fn default_id_epoch_ms() -> u64 {
+    crate::domain::REMOTE_ID_EPOCH_MS
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemoteConfig {
     pub api_base_url: String,
@@ -23,6 +27,8 @@ pub(crate) struct RemoteConfig {
     pub device_id: u32,
     #[serde(default)]
     pub device_name: String,
+    #[serde(default = "default_id_epoch_ms")]
+    pub id_epoch_ms: u64,
 }
 
 fn default_storage_mode() -> String {
@@ -155,6 +161,7 @@ mod tests {
             local_workspace_dir: "/tmp/workspace".into(),
             device_id: 0,
             device_name: "test".into(),
+            id_epoch_ms: default_id_epoch_ms(),
         };
         assert!(config.validate().is_err());
         config.auth_token = "secret".into();

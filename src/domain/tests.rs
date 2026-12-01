@@ -1024,6 +1024,79 @@ fn run_floor_survives_json_round_trip() {
     assert!(!restored.has_tracked_changes());
 }
 
+#[test]
+fn remote_id_allocator_produces_disjoint_monotonic_js_safe_ids_across_devices() {
+    const JS_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
+    let mut store_a = Store::empty();
+    store_a.set_next_id(420);
+    store_a.set_run_id_floor(500);
+    store_a.set_remote_device_id(1, REMOTE_ID_EPOCH_MS);
+
+    let mut store_b = Store::empty();
+    store_b.set_next_id(420);
+    store_b.set_run_id_floor(500);
+    store_b.set_remote_device_id(2, REMOTE_ID_EPOCH_MS);
+
+    let mut ids_a = Vec::new();
+    let mut ids_b = Vec::new();
+    for i in 0..25 {
+        let ta = store_a
+            .create_task(format!("A-{i}"), 1, Stage::Backlog, None)
+            .unwrap();
+        let tb = store_b
+            .create_task(format!("B-{i}"), 1, Stage::Backlog, None)
+            .unwrap();
+        let ra = store_a.allocate_run_id().unwrap();
+        let rb = store_b.allocate_run_id().unwrap();
+        let oa = store_a.next_occurrence_id().unwrap();
+        let ob = store_b.next_occurrence_id().unwrap();
+        ids_a.extend([ta, ra, oa]);
+        ids_b.extend([tb, rb, ob]);
+    }
+
+    for &id in ids_a.iter().chain(ids_b.iter()) {
+        assert!(id > 500, "remote id {id} must exceed migrated floor");
+        assert!(id <= JS_MAX_SAFE_INT, "remote id {id} exceeds 53-bit JS safe int");
+    }
+    for window in ids_a.windows(2) {
+        assert!(window[0] < window[1], "device A ids must strictly increase");
+    }
+    for window in ids_b.windows(2) {
+        assert!(window[0] < window[1], "device B ids must strictly increase");
+    }
+    let set_a: std::collections::BTreeSet<u64> = ids_a.iter().copied().collect();
+    let set_b: std::collections::BTreeSet<u64> = ids_b.iter().copied().collect();
+    assert!(set_a.is_disjoint(&set_b), "device A and B ids must never collide");
+
+    // Reinitializing the same device_id seeds above previously minted IDs.
+    let highest_a = *ids_a.last().unwrap();
+    let mut restarted_a = Store::empty();
+    restarted_a.push_task(Task {
+        id: highest_a,
+        created_at: String::new(),
+        automation_id: None,
+        title: "Existing".into(),
+        description: String::new(),
+        project_id: 1,
+        topic_id: None,
+        approved_plan: None,
+        stage: Stage::Backlog,
+        labels: Vec::new(),
+        due_date: String::new(),
+        parent_id: None,
+        comments: Vec::new(),
+        activity: Vec::new(),
+        archived: false,
+        attachments: Vec::new(),
+        research: None,
+    });
+    restarted_a.set_remote_device_id(1, REMOTE_ID_EPOCH_MS);
+    let next_a = restarted_a
+        .create_task("After restart", 1, Stage::Backlog, None)
+        .unwrap();
+    assert!(next_a > highest_a);
+}
+
 #[cfg(test)]
 mod activity_time_tests {
 use super::*;

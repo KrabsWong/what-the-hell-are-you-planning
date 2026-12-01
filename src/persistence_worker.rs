@@ -444,6 +444,10 @@ enum WorkerRequest {
         parts: Option<Arc<AdmissionParts>>,
     },
     RemoveIntent(String),
+    SyncRemoteState {
+        server_rev: u64,
+        meta_cache: BTreeMap<String, serde_json::Value>,
+    },
     Retry,
     #[cfg(any(test, feature = "qa"))]
     SetFault(Fault),
@@ -467,7 +471,7 @@ impl CommitSink for WorkerSink {
             None
         };
         #[cfg(not(any(test, feature = "qa")))]
-        let fault: Option<Fault> = None;
+        let _fault: Option<Fault> = None;
         match self {
             Self::Local { database, .. } => {
                 #[cfg(any(test, feature = "qa"))]
@@ -488,6 +492,16 @@ impl CommitSink for WorkerSink {
 }
 
 impl WorkerSink {
+    fn sync_remote_state(
+        &mut self,
+        server_rev: u64,
+        meta_cache: BTreeMap<String, serde_json::Value>,
+    ) {
+        if let Self::Remote(storage) = self {
+            storage.sync_remote_state(server_rev, meta_cache);
+        }
+    }
+
     #[cfg(any(test, feature = "qa"))]
     fn set_fault(&mut self, fault: Option<Fault>) {
         if let Self::Local { fault: slot, .. } = self {
@@ -737,6 +751,19 @@ impl PersistenceWorker {
     pub(crate) fn retry(&self) -> Result<(), String> {
         self.submissions
             .try_send(WorkerRequest::Retry)
+            .map_err(|error| format!("persistence worker is unavailable: {error}"))
+    }
+
+    pub(crate) fn sync_remote_state(
+        &self,
+        server_rev: u64,
+        meta_cache: BTreeMap<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        self.submissions
+            .try_send(WorkerRequest::SyncRemoteState {
+                server_rev,
+                meta_cache,
+            })
             .map_err(|error| format!("persistence worker is unavailable: {error}"))
     }
 
@@ -990,6 +1017,14 @@ fn worker_main(
                 let result = intents.remove(&key);
                 let _ = events.send(WorkerEvent::IntentRemoved { key, result });
             }
+            Ok(WorkerRequest::SyncRemoteState {
+                server_rev,
+                meta_cache,
+            }) => {
+                coordinator
+                    .sink_mut()
+                    .sync_remote_state(server_rev, meta_cache);
+            }
             Ok(WorkerRequest::Retry) => {
                 let _ = coordinator.retry();
             }
@@ -1046,6 +1081,7 @@ fn worker_main(
                 let result = intents.remove(&key);
                 let _ = events.send(WorkerEvent::IntentRemoved { key, result });
             }
+            WorkerRequest::SyncRemoteState { .. } => {}
             WorkerRequest::Retry => {}
             #[cfg(any(test, feature = "qa"))]
             WorkerRequest::SetFault(_) => {}

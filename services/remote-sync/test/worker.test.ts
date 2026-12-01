@@ -22,6 +22,40 @@ const SCHEMA_SQL = readFileSync(
   "utf8",
 );
 
+function translateD1Bindings(
+  sql: string,
+  params: unknown[],
+): { sql: string; params: Array<string | number | null> } {
+  const reordered: Array<string | number | null> = [];
+  let autoIndex = 0;
+  let inSingleQuote = false;
+  let out = "";
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+      continue;
+    }
+    if (!inSingleQuote && ch === "?") {
+      let j = i + 1;
+      while (j < sql.length && sql[j] >= "0" && sql[j] <= "9") {
+        j++;
+      }
+      if (j > i + 1) {
+        const idx = Number(sql.slice(i + 1, j)) - 1;
+        reordered.push((params[idx] ?? null) as string | number | null);
+        out += "?";
+        i = j - 1;
+        continue;
+      }
+      reordered.push((params[autoIndex++] ?? null) as string | number | null);
+    }
+    out += ch;
+  }
+  return { sql: out, params: reordered };
+}
+
 class SqliteD1Stmt implements D1PreparedStatementLike {
   #db: DatabaseSync;
   #sql: string;
@@ -33,25 +67,32 @@ class SqliteD1Stmt implements D1PreparedStatementLike {
     this.#params = params;
   }
 
+  get sql(): string {
+    return this.#sql;
+  }
+
   bind(...values: unknown[]): D1PreparedStatementLike {
     return new SqliteD1Stmt(this.#db, this.#sql, values);
   }
 
   async first<T = Record<string, unknown>>(): Promise<T | null> {
-    const stmt = this.#db.prepare(this.#sql);
-    const row = stmt.get(...(this.#params as Array<string | number | null>));
+    const compiled = translateD1Bindings(this.#sql, this.#params);
+    const stmt = this.#db.prepare(compiled.sql);
+    const row = stmt.get(...compiled.params);
     return (row as T | undefined) ?? null;
   }
 
   async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
-    const stmt = this.#db.prepare(this.#sql);
-    const rows = stmt.all(...(this.#params as Array<string | number | null>));
+    const compiled = translateD1Bindings(this.#sql, this.#params);
+    const stmt = this.#db.prepare(compiled.sql);
+    const rows = stmt.all(...compiled.params);
     return { results: rows as T[] };
   }
 
   async run(): Promise<{ success: boolean }> {
-    const stmt = this.#db.prepare(this.#sql);
-    stmt.run(...(this.#params as Array<string | number | null>));
+    const compiled = translateD1Bindings(this.#sql, this.#params);
+    const stmt = this.#db.prepare(compiled.sql);
+    stmt.run(...compiled.params);
     return { success: true };
   }
 }
@@ -76,17 +117,13 @@ class SqliteD1Mock implements D1DatabaseLike {
     try {
       for (const stmt of statements) {
         if (stmt instanceof SqliteD1Stmt) {
-          const isSelect = /^\s*SELECT/i.test(
-            (stmt as unknown as { toString?: () => string }).toString?.() ?? "",
-          );
-          try {
+          if (/^\s*SELECT\b|\bRETURNING\b/i.test(stmt.sql)) {
             const { results } = await stmt.all<T>();
             out.push({ results, success: true });
-          } catch {
+          } else {
             await stmt.run();
             out.push({ results: [], success: true });
           }
-          void isSelect;
         }
       }
       this.#db.exec("COMMIT");
@@ -761,4 +798,256 @@ test("migrate batch and verify report exact row counts and payload sizes", async
   assert.equal(summary.server_rev, 1);
   assert.deepEqual(summary.tables.tasks, { rows: 2, payload_bytes: 17 });
   assert.deepEqual(summary.tables.projects, { rows: 0, payload_bytes: 0 });
+});
+
+test("migrated activity rows with high activity_seq remain visible and exact-limit pages return next=null", async () => {
+  const env = createTestEnv();
+
+  const migrate = await handleRequest(
+    authedRequest("/v1/migrate/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        table: "automation_occurrences",
+        bump_rev: true,
+        rows: [
+          {
+            position: 0,
+            id: 10,
+            automation_id: 9,
+            status: "Succeeded",
+            unread: 1,
+            activity_utc: 500,
+            activity_rank: 1,
+            activity_seq: 9999,
+            reference_time: 500,
+            trigger_key: "9:500",
+            snapshot_hash: "snap-9",
+            payload: JSON.stringify({ run_ids: [88] }),
+          },
+          {
+            position: 1,
+            id: 11,
+            automation_id: 9,
+            status: "Succeeded",
+            unread: 0,
+            activity_utc: 400,
+            activity_rank: 1,
+            activity_seq: 8888,
+            reference_time: 400,
+            trigger_key: "9:400",
+            snapshot_hash: "snap-9",
+            payload: JSON.stringify({ run_ids: [89] }),
+          },
+        ],
+      }),
+    }),
+    env,
+  );
+  assert.equal(migrate.status, 200);
+
+  const page = await handleRequest(
+    authedRequest("/v1/automations/9/activity?watermark=1&limit=2"),
+    env,
+  );
+  assert.equal(page.status, 200);
+  const data = (await page.json()) as {
+    contract: { kind: string };
+    rows: Array<{ id: number; activity_seq: number }>;
+    next: unknown;
+    total: number;
+  };
+  assert.equal(data.contract.kind, "stable");
+  assert.deepEqual(
+    data.rows.map((r) => r.id),
+    [10, 11],
+  );
+  assert.equal(data.next, null);
+  assert.equal(data.total, 2);
+
+  // Post-migration changes?since=0 with empty server_commits must request full_refresh.
+  const changesRes = await handleRequest(
+    authedRequest("/v1/changes?since=0"),
+    env,
+  );
+  assert.equal(changesRes.status, 200);
+  const changes = (await changesRes.json()) as { full_refresh: boolean; server_rev: number };
+  assert.equal(changes.server_rev, 1);
+  assert.equal(changes.full_refresh, true);
+});
+
+test("commit guards prototype table names, deduplicates deleted_keys, and refcounts snapshots on update/delete", async () => {
+  const env = createTestEnv();
+
+  const protoCommit = await handleRequest(
+    authedRequest("/v1/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        device_id: 1,
+        client_gen: 1,
+        expected_rev: 0,
+        changes: [{ table: "toString", row: { id: 1 } }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(protoCommit.status, 400);
+
+  // Create occurrence with snap-a, update to snap-b, then delete occurrence.
+  const c1 = await handleRequest(
+    authedRequest("/v1/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        device_id: 1,
+        client_gen: 1,
+        expected_rev: 0,
+        changes: [
+          { table: "occurrence_snapshots", row: { hash: "snap-a", payload: "{}" } },
+          {
+            table: "automation_occurrences",
+            row: {
+              position: 0,
+              id: 1,
+              automation_id: 3,
+              status: "Running",
+              unread: 1,
+              activity_utc: 10,
+              activity_rank: 1,
+              activity_seq: 1,
+              reference_time: 10,
+              trigger_key: "3:10",
+              snapshot_hash: "snap-a",
+              payload: "{}",
+            },
+          },
+          { table: "publications", row: { position: 0, id: "pub-1", payload: "{}" } },
+        ],
+      }),
+    }),
+    env,
+  );
+  assert.equal(c1.status, 200);
+
+  const c2 = await handleRequest(
+    authedRequest("/v1/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        device_id: 1,
+        client_gen: 2,
+        expected_rev: 1,
+        changes: [
+          { table: "occurrence_snapshots", row: { hash: "snap-b", payload: "{}" } },
+          {
+            table: "automation_occurrences",
+            row: {
+              position: 0,
+              id: 1,
+              automation_id: 3,
+              status: "Succeeded",
+              unread: 1,
+              activity_utc: 10,
+              activity_rank: 1,
+              activity_seq: 2,
+              reference_time: 10,
+              trigger_key: "3:10",
+              snapshot_hash: "snap-b",
+              payload: "{}",
+            },
+          },
+        ],
+        deletions: [{ table: "publications", key: "pub-1" }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(c2.status, 200);
+
+  // Re-upsert pub-1 and delete it again; also delete occurrence to drop snap-b.
+  const c3 = await handleRequest(
+    authedRequest("/v1/commit", {
+      method: "POST",
+      body: JSON.stringify({
+        device_id: 1,
+        client_gen: 3,
+        expected_rev: 2,
+        changes: [{ table: "publications", row: { position: 0, id: "pub-1", payload: "{\"v\":2}" } }],
+        deletions: [{ table: "automation_occurrences", key: 1 }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(c3.status, 200);
+
+  const boot = (await (
+    await handleRequest(authedRequest("/v1/bootstrap"), env)
+  ).json()) as { occurrence_snapshots: unknown[] };
+  assert.equal(boot.occurrence_snapshots.length, 0);
+
+  const changesSince1 = (await (
+    await handleRequest(authedRequest("/v1/changes?since=1"), env)
+  ).json()) as {
+    entities: Array<{ table: string; row: Record<string, unknown> }>;
+    deleted_keys: Array<{ table: string; key: string | number }>;
+  };
+  assert.equal(
+    changesSince1.deleted_keys.some((d) => d.table === "publications" && d.key === "pub-1"),
+    false,
+  );
+  assert.equal(
+    changesSince1.entities.some((e) => e.table === "publications" && e.row.id === "pub-1"),
+    true,
+  );
+  assert.deepEqual(changesSince1.deleted_keys, [{ table: "automation_occurrences", key: 1 }]);
+});
+
+test("lease validation, migrate body limit, and UTF-8 verify payload_bytes", async () => {
+  const env = createTestEnv();
+
+  const badRenew = await handleRequest(
+    authedRequest("/v1/leases/renew", {
+      method: "POST",
+      body: JSON.stringify({ automation_id: 1, trigger_key: "k", device_id: 0, ttl_sec: "bad" }),
+    }),
+    env,
+  );
+  assert.equal(badRenew.status, 400);
+
+  const badRelease = await handleRequest(
+    authedRequest("/v1/leases/release", {
+      method: "POST",
+      body: JSON.stringify({ automation_id: 1, trigger_key: "k", device_id: 0 }),
+    }),
+    env,
+  );
+  assert.equal(badRelease.status, 400);
+
+  const oversized = await handleRequest(
+    authedRequest("/v1/migrate/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        table: "meta",
+        rows: [{ key: "big", payload: "x".repeat(410_000) }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(oversized.status, 413);
+
+  const utf8Migrate = await handleRequest(
+    authedRequest("/v1/migrate/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        table: "meta",
+        bump_rev: true,
+        rows: [{ key: "cjk", payload: "中文" }],
+      }),
+    }),
+    env,
+  );
+  assert.equal(utf8Migrate.status, 200);
+  const verify = (await (
+    await handleRequest(authedRequest("/v1/migrate/verify"), env)
+  ).json()) as {
+    tables: Record<string, { rows: number; payload_bytes: number }>;
+  };
+  assert.deepEqual(verify.tables.meta, { rows: 1, payload_bytes: 6 });
 });

@@ -592,10 +592,19 @@ impl TaskApp {
             } else {
                 format!("{:.1} MB", attachment.size as f64 / 1_048_576.)
             };
-            let path = self
-                .data_dir()
-                .and_then(|root| crate::attachments::resolve(&root, attachment))
-                .ok();
+            let path = if is_pdf {
+                None
+            } else if let Ok(root) = self.data_dir() {
+                match crate::attachments::resolve_local(&root, attachment) {
+                    Ok(path) => Some(path),
+                    Err(_) => {
+                        self.schedule_remote_attachment_fetch(&root, attachment, cx);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let preview = div()
                 .w_full()
                 .h(px(72.))

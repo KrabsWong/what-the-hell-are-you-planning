@@ -448,6 +448,12 @@ pub struct TaskApp {
     pub(crate) remote_refresh_error: Option<String>,
     /// Scheduled occurrence leases held by this device, keyed by trigger key.
     pub(crate) remote_leases: std::collections::BTreeMap<String, (u64, std::time::Instant)>,
+    pub(crate) remote_lease_acquiring: std::collections::BTreeSet<String>,
+    pub(crate) remote_lease_ready: std::collections::BTreeMap<String, (u64, Result<bool, String>)>,
+    pub(crate) remote_lease_renewing: std::collections::BTreeSet<String>,
+    pub(crate) remote_lease_yielded: std::collections::BTreeMap<String, std::time::Instant>,
+    pub(crate) remote_attachment_fetches:
+        std::cell::RefCell<std::collections::BTreeMap<String, Option<std::time::Instant>>>,
     pub(crate) live_save_inflight_epoch: Option<u64>,
     pub(crate) live_command_generation: Option<u64>,
     pub(crate) live_command_applying: bool,
@@ -911,6 +917,11 @@ impl TaskApp {
             remote_refresh: None,
             remote_refresh_error: None,
             remote_leases: std::collections::BTreeMap::new(),
+            remote_lease_acquiring: std::collections::BTreeSet::new(),
+            remote_lease_ready: std::collections::BTreeMap::new(),
+            remote_lease_renewing: std::collections::BTreeSet::new(),
+            remote_lease_yielded: std::collections::BTreeMap::new(),
+            remote_attachment_fetches: Default::default(),
             live_save_inflight_epoch: None,
             live_command_generation: None,
             live_command_applying: false,
@@ -2580,7 +2591,7 @@ impl TaskApp {
                 if let Some(live) = live {
                     self.reset_live_state();
                     self._storage_lock = Some(lock);
-                    self.hydrate_loaded_store(store, window, cx);
+                    self.hydrate_loaded_store(store, false, window, cx);
                     self.live_required = true;
                     self.live_attach =
                         Some((live.path.clone(), live.root.clone(), live.incarnation));
@@ -2622,7 +2633,7 @@ impl TaskApp {
                     self.live_required = false;
                     self.live_attach = None;
                     self._storage_lock = Some(lock);
-                    self.hydrate_loaded_store(store, window, cx);
+                    self.hydrate_loaded_store(store, false, window, cx);
                     match storage.save(&self.store) {
                         Ok(()) => {
                             self.store = std::mem::replace(&mut self.store, Store::empty())
@@ -2666,7 +2677,7 @@ impl TaskApp {
     ) {
         self.reset_live_state();
         self._storage_lock = Some(lock);
-        self.hydrate_loaded_store(store, window, cx);
+        self.hydrate_loaded_store(store, true, window, cx);
         self.live_required = true;
         self.live_attach = None;
         self.live_recovery_path = None;
@@ -2693,7 +2704,9 @@ impl TaskApp {
         self.storage = Some(storage);
         let stop_ready = self.prepare_stop_recovery(cx);
         if stop_ready {
-            self.recover_automations(cx);
+            // Peer devices may own active occurrences in D1; only arm future
+            // schedule ticks instead of reconciling remote active runs on boot.
+            self.arm_automation_timer(cx);
         } else {
             self.cancel_automation_timer();
         }
@@ -2702,6 +2715,7 @@ impl TaskApp {
     fn hydrate_loaded_store(
         &mut self,
         store: Option<Store>,
+        remote: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2713,10 +2727,14 @@ impl TaskApp {
         self.render_statuses.borrow_mut().clear();
         self.render_executions.borrow_mut().clear();
         self.restore_sidebar();
-        self.store.recover_interrupted_runs();
-        self.recover_publications();
-        self.recover_notifications();
-        self.store.reconcile_goal_approvals();
+        if !remote {
+            // Remote workspaces share D1 with other online devices, so local
+            // startup must never mark peer in-flight runs/jobs as interrupted.
+            self.store.recover_interrupted_runs();
+            self.recover_publications();
+            self.recover_notifications();
+            self.store.reconcile_goal_approvals();
+        }
         let project = self
             .store
             .visible_projects()
@@ -3047,6 +3065,7 @@ fn is_protected_run_log(line: &str) -> bool {
     line == crate::research::BROWSER_HANDOFF_LOG
         || line.starts_with("[research] Regenerating report from run #")
         || line.starts_with("[error] [validation] ")
+        || crate::run_errors::model_unavailable(line)
 }
 
 /// Append a lifecycle or diagnostic log line while enforcing the slim cap and

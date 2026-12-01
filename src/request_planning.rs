@@ -457,14 +457,7 @@ impl Store {
                 return Err("Choose an active topic in this project.".into());
             }
         }
-        let id = self
-            .research_requests()
-            .iter()
-            .map(|r| r.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("No research request identifiers remain.")?;
+        let id = self.allocate_request_id()?;
         let provisional_topic_name = topic.is_none().then(|| {
             input
                 .split_whitespace()
@@ -555,14 +548,7 @@ impl Store {
             .unwrap_or(0)
             .saturating_add(1)
             .max(1);
-        let id = self
-            .research_requests()
-            .iter()
-            .map(|request| request.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("No research request identifiers remain.")?;
+        let id = self.allocate_request_id()?;
         self.push_request(ResearchRequest {
             id,
             project_id: project,

@@ -429,6 +429,68 @@ fn deserialize_runs<'de, D: serde::Deserializer<'de>>(
     tracked::run_from(items).map_err(serde::de::Error::custom)
 }
 
+pub(crate) const REMOTE_ID_EPOCH_MS: u64 = 1_767_225_600_000;
+
+/// Monotonic 52-bit JS-safe ID allocator for multi-device remote storage:
+/// `(elapsed_sec_32 << 20) | (device_id_10 << 10) | seq_10`.
+#[derive(Debug)]
+pub(crate) struct RemoteIdAllocator {
+    device_id: u32,
+    epoch_ms: u64,
+    last_slot: std::sync::atomic::AtomicU64,
+}
+
+impl PartialEq for RemoteIdAllocator {
+    fn eq(&self, other: &Self) -> bool {
+        self.device_id == other.device_id
+            && self.epoch_ms == other.epoch_ms
+            && self.last_slot.load(std::sync::atomic::Ordering::Relaxed)
+                == other.last_slot.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl RemoteIdAllocator {
+    fn new(device_id: u32, epoch_ms: u64, seed_slot: u64) -> Self {
+        Self {
+            device_id: device_id & 0x3FF,
+            epoch_ms,
+            last_slot: std::sync::atomic::AtomicU64::new(seed_slot),
+        }
+    }
+
+    fn allocate(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(self.epoch_ms);
+        let elapsed_sec = (now_ms.saturating_sub(self.epoch_ms) / 1000).clamp(1, 0xFFFF_FFFF);
+        let floor_slot = elapsed_sec << 10;
+        loop {
+            let prev = self.last_slot.load(Ordering::Relaxed);
+            let next_slot = if floor_slot > prev {
+                floor_slot
+            } else {
+                prev.checked_add(1)?
+            };
+            let sec = next_slot >> 10;
+            if sec > 0xFFFF_FFFF {
+                return None;
+            }
+            if self
+                .last_slot
+                .compare_exchange_weak(prev, next_slot, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let seq = next_slot & 0x3FF;
+                let dev = u64::from(self.device_id) & 0x3FF;
+                return Some((sec << 20) | (dev << 10) | seq);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default = "default_automation_schema_version")]
@@ -506,6 +568,8 @@ pub struct Store {
     interface_language: TrackedScalar<crate::i18n::InterfaceLanguage>,
     #[serde(default)]
     last_active_project: TrackedScalar<Option<u64>>,
+    #[serde(skip)]
+    remote_id_allocator: Option<std::sync::Arc<RemoteIdAllocator>>,
 }
 
 pub use crate::request_planning::ResearchRequest;
@@ -607,18 +671,98 @@ impl Store {
     }
     /// Automation output is stored under one generated project so it never mixes
     /// with manually created projects and topics.
-    pub fn ensure_automation_project(&mut self, directory: String) -> Result<u64, String> {
-        if let Some(project) = self.automation_project() {
-            return Ok(project.id);
+    pub fn set_remote_device_id(&mut self, device_id: u32, epoch_ms: u64) {
+        if device_id == 0 {
+            self.remote_id_allocator = None;
+            return;
         }
-        let id = self
+        let dev = u64::from(device_id & 0x3FF);
+        let mut max_slot = 0u64;
+        let scan_ids = self
             .projects
+            .iter()
+            .map(|p| p.id)
+            .chain(self.topics.iter().map(|t| t.id))
+            .chain(self.research_requests.iter().map(|r| r.id))
+            .chain(self.tasks.iter().map(|t| t.id))
+            .chain(self.automations.iter().map(|a| a.id))
+            .chain(self.automation_occurrences.iter().map(|o| o.id))
+            .chain(self.runs.iter().map(|r| r.id))
+            .chain([self.next_id(), self.run_id_floor()]);
+        for id in scan_ids {
+            if ((id >> 10) & 0x3FF) == dev {
+                let sec = id >> 20;
+                if sec <= 0xFFFF_FFFF {
+                    let slot = (sec << 10) | (id & 0x3FF);
+                    max_slot = max_slot.max(slot);
+                }
+            }
+        }
+        self.remote_id_allocator = Some(std::sync::Arc::new(RemoteIdAllocator::new(
+            device_id,
+            epoch_ms,
+            max_slot,
+        )));
+    }
+
+    pub(crate) fn allocate_remote_id(&self) -> Option<u64> {
+        self.remote_id_allocator.as_ref()?.allocate()
+    }
+
+    pub fn allocate_project_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.allocate_remote_id() {
+            return Ok(id);
+        }
+        self.projects
             .iter()
             .map(|project| project.id)
             .max()
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or("No project identifiers remain.")?;
+            .ok_or_else(|| "No project identifiers remain.".into())
+    }
+
+    pub fn allocate_topic_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.allocate_remote_id() {
+            return Ok(id);
+        }
+        self.topics
+            .iter()
+            .map(|topic| topic.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "No topic identifiers remain.".into())
+    }
+
+    pub fn allocate_request_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.allocate_remote_id() {
+            return Ok(id);
+        }
+        self.research_requests
+            .iter()
+            .map(|request| request.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "No research request identifiers remain.".into())
+    }
+
+    pub fn next_run_id(&self) -> u64 {
+        if let Some(id) = self.allocate_remote_id() {
+            return id;
+        }
+        std::cmp::max(
+            self.runs.iter().map(|run| run.id).max().unwrap_or(0) + 1,
+            *self.run_id_floor.get(),
+        )
+    }
+
+    pub fn ensure_automation_project(&mut self, directory: String) -> Result<u64, String> {
+        if let Some(project) = self.automation_project() {
+            return Ok(project.id);
+        }
+        let id = self.allocate_project_id()?;
         self.push_project(Project {
             id,
             name: "Automations".into(),
@@ -715,6 +859,7 @@ impl Store {
             liquid_glass: TrackedScalar::new(false),
             interface_language: TrackedScalar::new(Default::default()),
             last_active_project: TrackedScalar::new(None),
+            remote_id_allocator: None,
         };
         store.projects.push_tracked(Project {
             id: 1,
@@ -813,7 +958,7 @@ impl Store {
         if !self.projects.iter().any(|p| p.id == project) {
             return Err("Choose an existing project.".into());
         }
-        let id = self.topics.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let id = self.allocate_topic_id()?;
         self.push_topic(Topic {
             replanned_from: None,
             automation_id: None,
@@ -1322,6 +1467,10 @@ impl Store {
     /// Reserve one run id for an asynchronous admission. The reservation is
     /// persisted with the workspace so a concurrent create/run cannot reuse it.
     pub fn allocate_run_id(&mut self) -> Option<u64> {
+        if let Some(id) = self.allocate_remote_id() {
+            self.set_run_id_floor(self.run_id_floor().max(id.checked_add(1)?));
+            return Some(id);
+        }
         let max = self.runs.iter().map(|run| run.id).max().unwrap_or(0);
         let next = max.checked_add(1)?.max(*self.run_id_floor.get());
         self.set_run_id_floor(next.checked_add(1)?);

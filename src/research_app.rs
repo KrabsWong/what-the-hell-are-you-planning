@@ -445,15 +445,85 @@ impl TaskApp {
         }
         self.request_material_remove(id, index, cx);
     }
-    pub fn open_attachment(&mut self, a: &attachments::Attachment, cx: &mut Context<Self>) {
-        match self
-            .data_dir()
-            .and_then(|root| attachments::resolve(&root, a))
+    pub(crate) fn schedule_remote_attachment_fetch(
+        &self,
+        root: &std::path::Path,
+        attachment: &attachments::Attachment,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_attach.is_none() || attachment.content_sha256.len() != 64 {
+            return;
+        }
+        let sha = attachment.content_sha256.clone();
+        let now = std::time::Instant::now();
         {
-            Ok(path) => cx.open_with_system(&path),
+            let mut fetches = self.remote_attachment_fetches.borrow_mut();
+            match fetches.get(&sha) {
+                Some(None) => return,
+                Some(Some(retry_after)) if now < *retry_after => return,
+                _ => {}
+            }
+            fetches.insert(sha.clone(), None);
+        }
+        let data_dir = root.to_path_buf();
+        let attachment = attachment.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::remote_storage::ensure_remote_attachment(&data_dir, &attachment)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.remote_attachment_fetches.borrow_mut().remove(&sha);
+                    }
+                    Err(_) => {
+                        this.remote_attachment_fetches.borrow_mut().insert(
+                            sha,
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_attachment(&mut self, a: &attachments::Attachment, cx: &mut Context<Self>) {
+        let root = match self.data_dir() {
+            Ok(root) => root,
             Err(e) => {
                 self.error = e;
                 cx.notify();
+                return;
+            }
+        };
+        match attachments::resolve_local(&root, a) {
+            Ok(path) => cx.open_with_system(&path),
+            Err(local_error) => {
+                if self.remote_attach.is_some() && a.content_sha256.len() == 64 {
+                    let attachment = a.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { attachments::resolve(&root, &attachment) })
+                            .await;
+                        let _ = this.update(cx, |this, cx| match result {
+                            Ok(path) => cx.open_with_system(&path),
+                            Err(e) => {
+                                this.error = e;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.error = local_error;
+                    cx.notify();
+                }
             }
         }
     }

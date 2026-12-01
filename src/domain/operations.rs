@@ -108,8 +108,14 @@ impl Store {
         parent_id: Option<u64>,
         topic_id: Option<u64>,
     ) -> u64 {
-        let id = *self.next_id.get();
-        self.set_next_id(id.saturating_add(1));
+        let id = if let Some(remote_id) = self.allocate_remote_id() {
+            self.set_next_id(self.next_id().max(remote_id.saturating_add(1)));
+            remote_id
+        } else {
+            let id = *self.next_id.get();
+            self.set_next_id(id.saturating_add(1));
+            id
+        };
         self.push_task(Task {
             id,
             created_at: crate::opencode::timestamp(),

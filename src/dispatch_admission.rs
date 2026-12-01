@@ -831,6 +831,14 @@ impl DispatchAdmissionAdapter {
         panic!("worker did not finish within the test shutdown budget");
     }
 
+    pub(crate) fn sync_remote_state(
+        &self,
+        server_rev: u64,
+        meta_cache: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        self.worker.sync_remote_state(server_rev, meta_cache)
+    }
+
     #[cfg(any(test, feature = "qa"))]
     pub(crate) fn set_fault(&self, fault: crate::sqlite_v4::Fault) -> Result<(), String> {
         self.worker.set_fault(fault)

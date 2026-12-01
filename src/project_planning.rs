@@ -173,7 +173,7 @@ impl Store {
             deadline_at: None,
             auto_retry_attempt: 0,
             retry_not_before: None,
-            id: self.runs().iter().map(|r| r.id).max().unwrap_or(0) + 1,
+            id: self.next_run_id(),
             task_id: 0,
             project_plan: Some(project.id),
             task_title: format!("Project goals · {}", project.name),

@@ -7,6 +7,7 @@
 use crate::domain::Store;
 use crate::remote_storage::RemoteRuntime;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -20,6 +21,7 @@ pub(crate) enum RemoteRefreshEvent {
         base_rev: u64,
         server_rev: u64,
         store: Store,
+        meta_cache: BTreeMap<String, Value>,
     },
     Failed {
         message: String,
@@ -65,12 +67,13 @@ impl RemoteRefresh {
                         continue;
                     }
                     match refresh(&runtime) {
-                        Ok(Some((base_rev, server_rev, store))) => {
+                        Ok(Some((base_rev, server_rev, store, meta_cache))) => {
                             if sender
                                 .send(RemoteRefreshEvent::Refreshed {
                                     base_rev,
                                     server_rev,
                                     store,
+                                    meta_cache,
                                 })
                                 .is_err()
                             {
@@ -103,6 +106,10 @@ impl RemoteRefresh {
         }
     }
 
+    pub(crate) fn wake_now(&self) {
+        self.wake.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_idle(&self, idle: bool) {
         self.idle.store(idle, Ordering::Relaxed);
     }
@@ -118,7 +125,9 @@ impl Drop for RemoteRefresh {
     }
 }
 
-fn refresh(runtime: &RemoteRuntime) -> Result<Option<(u64, u64, Store)>, String> {
+fn refresh(
+    runtime: &RemoteRuntime,
+) -> Result<Option<(u64, u64, Store, BTreeMap<String, Value>)>, String> {
     let since = runtime.rev();
     let changes = runtime
         .api
@@ -131,8 +140,8 @@ fn refresh(runtime: &RemoteRuntime) -> Result<Option<(u64, u64, Store)>, String>
             Ok(None)
         }
         Decision::Refresh => {
-            let (server_rev, store) = runtime.hydrate_from_server()?;
-            Ok(Some((since, server_rev, store)))
+            let (server_rev, store, meta_cache) = runtime.hydrate_from_server()?;
+            Ok(Some((since, server_rev, store, meta_cache)))
         }
     }
 }

@@ -222,7 +222,9 @@ def sanitize_value(
         for key, item in value.items()
     }
     relative = result.get("relative_path")
-    if isinstance(relative, str) and "content_sha256" in result:
+    if isinstance(relative, str) and all(
+        field in result for field in ("relative_path", "name", "media_type", "size")
+    ):
         normalized = normalize_relative(relative)
         referenced.add(normalized)
         attachment = attachments.get(normalized)
@@ -230,10 +232,80 @@ def sanitize_value(
             raise MigrationError(
                 f"Referenced attachment is missing from the workspace: {normalized}"
             )
+        result["relative_path"] = normalized
         result["content_sha256"] = attachment.sha256
         result["size"] = attachment.size
-        result["media_type"] = attachment.media_type
+        if not result.get("media_type"):
+            result["media_type"] = attachment.media_type
     return result
+
+
+MODEL_UNAVAILABLE_TERMS = (
+    "provider.free-limit",
+    "freeusagelimiterror",
+    "free usage limit",
+    "insufficient_quota",
+    "insufficient credit",
+    "insufficient balance",
+    "quota exceeded",
+    "billing limit",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "timeout",
+    "timed out",
+    "connection refused",
+    "connection reset",
+    "network",
+    "dns",
+    "failed to fetch",
+    "error sending request",
+    "overloaded",
+    "service unavailable",
+    "model not found",
+    "unknown model",
+    "invalid model",
+    "model unavailable",
+    "model is not available",
+)
+
+
+def _status_code_from_json(value: Any) -> int | None:
+    if isinstance(value, dict):
+        for key in ("status", "statusCode", "status_code"):
+            raw = value.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                return raw
+        for nested in value.values():
+            found = _status_code_from_json(nested)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _status_code_from_json(item)
+            if found is not None:
+                return found
+    return None
+
+
+def is_model_unavailable_log(line: str) -> bool:
+    if line.startswith("[error] [validation] "):
+        return False
+    lowered = line.lower()
+    if any(term in lowered for term in MODEL_UNAVAILABLE_TERMS):
+        return True
+    payload = line
+    for prefix in ("[error]", "[stream error]"):
+        if payload.startswith(prefix):
+            payload = payload[len(prefix) :]
+            break
+    payload = payload.strip()
+    try:
+        parsed = json.loads(payload)
+    except Exception:
+        return False
+    code = _status_code_from_json(parsed)
+    return code in (404, 408, 429, 504) or (code is not None and 500 <= code < 600)
 
 
 def is_protected_log(line: str) -> bool:
@@ -241,6 +313,7 @@ def is_protected_log(line: str) -> bool:
         line == BROWSER_HANDOFF_LOG
         or line.startswith("[research] Regenerating report from run #")
         or line.startswith("[error] [validation] ")
+        or is_model_unavailable_log(line)
     )
 
 
@@ -355,13 +428,6 @@ def read_v3(
         snapshot = payload.pop("snapshot", None)
         if snapshot is not None:
             item["snapshot"] = snapshot
-            snapshots.append(
-                {
-                    "hash": canonical_snapshot_hash(snapshot),
-                    "payload": compact_json(snapshot),
-                    "refs": 1,
-                }
-            )
     return metadata, objects, run_bodies, snapshots
 
 
@@ -428,11 +494,11 @@ def read_v4(
 
 
 @contextmanager
-def workspace_lock(db_path: Path):
+def workspace_lock(db_path: Path, *, create: bool = False):
     """Refuse to migrate while the desktop app holds the workspace lock."""
 
     lock_path = db_path.with_name("workspace.lock")
-    if not lock_path.is_file():
+    if not lock_path.is_file() and not create:
         yield
         return
     handle = lock_path.open("a+")
@@ -454,7 +520,7 @@ def build_plan(
     db_path: Path, workspace_root: Path, *, check_lock: bool = True
 ) -> MigrationPlan:
     if check_lock:
-        with workspace_lock(db_path):
+        with workspace_lock(db_path, create=False):
             return build_plan(db_path, workspace_root, check_lock=False)
     if not db_path.is_file():
         raise MigrationError(f"Workspace database does not exist: {db_path}")
@@ -490,22 +556,21 @@ def build_plan(
     objects = sanitize_value(
         objects, root_tuple, attachment_map, referenced
     )
-    for table in ("projects", "tasks", "policies", "automations", "runs"):
-        for item in objects[table]:
-            item["payload"] = sanitize_value(
-                item["payload"], root_tuple, attachment_map, referenced
-            )
-    for item in objects["automation_occurrences"]:
-        item["payload"] = sanitize_value(
-            item["payload"], root_tuple, attachment_map, referenced
-        )
-        if "snapshot" in item:
-            item["snapshot"] = sanitize_value(
-                item["snapshot"], root_tuple, attachment_map, referenced
-            )
-    snapshots = sanitize_value(
-        snapshots, root_tuple, attachment_map, referenced
-    )
+    for row in snapshots:
+        raw_payload = row.get("payload")
+        if isinstance(raw_payload, str):
+            try:
+                parsed = json.loads(raw_payload)
+            except json.JSONDecodeError:
+                parsed = None
+            if parsed is not None:
+                sanitized_snapshot = sanitize_value(
+                    parsed, root_tuple, attachment_map, referenced
+                )
+                row["payload"] = compact_json(sanitized_snapshot)
+    referenced_attachments = [
+        item for item in attachments if item.relative_path in referenced
+    ]
 
     collections = {
         key: metadata.pop(key, [])
@@ -713,7 +778,7 @@ def build_plan(
                     f"Duplicate {table}.{key} value in migration input: {marker}"
                 )
             seen.add(marker)
-    return MigrationPlan(version, tables, attachments)
+    return MigrationPlan(version, tables, referenced_attachments)
 
 
 def split_batches(
@@ -826,6 +891,14 @@ class RemoteClient:
         )
         return status == 200
 
+    def get_attachment(self, sha256: str) -> bytes:
+        _, payload, _ = self.request(
+            "GET",
+            f"/v1/attachments/{sha256}",
+            accepted=(200,),
+        )
+        return payload
+
     def put_attachment(self, attachment: AttachmentFile) -> None:
         data = attachment.source.read_bytes()
         self.request(
@@ -860,16 +933,22 @@ def upload_attachments(
     client: RemoteClient,
     attachments: list[AttachmentFile],
 ) -> None:
+    uploaded_shas: set[str] = set()
     for index, attachment in enumerate(attachments, start=1):
         print(
             f"Attachment {index}/{len(attachments)}: "
             f"{attachment.relative_path} ({attachment.size} bytes)",
             flush=True,
         )
+        if attachment.sha256 in uploaded_shas:
+            print("  already uploaded in this run (duplicate hash)", flush=True)
+            continue
         if client.head_attachment(attachment.sha256):
             print("  already present", flush=True)
+            uploaded_shas.add(attachment.sha256)
             continue
         client.put_attachment(attachment)
+        uploaded_shas.add(attachment.sha256)
 
 
 def upload_tables(client: RemoteClient, plan: MigrationPlan) -> None:
@@ -966,17 +1045,33 @@ def verify_remote(client: RemoteClient, plan: MigrationPlan) -> None:
                         f"Verified run bodies: {index}/{len(bodies)}",
                         flush=True,
                     )
-    expected_attachments = len(plan.attachments)
+    unique_attachments: dict[str, AttachmentFile] = {}
+    for attachment in plan.attachments:
+        unique_attachments.setdefault(attachment.sha256, attachment)
+    expected_attachments = len(unique_attachments)
     actual_attachments = int(summary.get("attachments", {}).get("rows", -1))
     if expected_attachments != actual_attachments:
         failures.append(
             "attachments: "
             f"local rows={expected_attachments} remote rows={actual_attachments}"
         )
-    for attachment in plan.attachments:
-        if not client.head_attachment(attachment.sha256):
+    for sha256, attachment in unique_attachments.items():
+        if not client.head_attachment(sha256):
             failures.append(
                 f"attachments: missing R2 object {attachment.relative_path}"
+            )
+            continue
+        try:
+            remote_bytes = client.get_attachment(sha256)
+        except MigrationError as error:
+            failures.append(
+                f"attachments: download failed for {attachment.relative_path}: {error}"
+            )
+            continue
+        local_bytes = attachment.source.read_bytes()
+        if remote_bytes != local_bytes:
+            failures.append(
+                f"attachments: byte mismatch for {attachment.relative_path}"
             )
     if int(summary.get("server_rev", 0)) < 1:
         failures.append("server_rev was not advanced by the migration")
@@ -1026,9 +1121,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     db_path = args.db.resolve()
-    with workspace_lock(db_path):
+    with workspace_lock(db_path, create=args.apply):
         plan = build_plan(
-            db_path, args.workspace_root.resolve(), check_lock=False
+            db_path, args.workspace_root, check_lock=False
         )
         print(json.dumps(plan.summary(), indent=2, ensure_ascii=False))
         if not args.apply and not args.verify_only:

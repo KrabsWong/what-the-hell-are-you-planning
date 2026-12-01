@@ -186,7 +186,7 @@ pub fn import_bytes(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachm
     Ok(attachment)
 }
 
-pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
+fn validate_managed_relative(attachment: &Attachment) -> Result<&Path, String> {
     let relative = Path::new(&attachment.relative_path);
     let mut parts = relative.components();
     if parts.next() != Some(Component::Normal("attachments".as_ref()))
@@ -196,10 +196,10 @@ pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, Stri
     {
         return Err("Invalid managed attachment path.".into());
     }
-    let expected = data_dir.join(relative);
-    if !expected.is_file() {
-        let _ = crate::remote_storage::ensure_remote_attachment(data_dir, attachment);
-    }
+    Ok(relative)
+}
+
+fn canonicalize_managed_file(data_dir: &Path, relative: &Path) -> Result<PathBuf, String> {
     let root = data_dir.join("attachments");
     if fs::symlink_metadata(&root)
         .map_err(|e| format!("Attachment folder is unavailable: {e}"))?
@@ -219,6 +219,26 @@ pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, Stri
         return Err("Attachment must be a regular file inside its managed folder.".into());
     }
     Ok(path)
+}
+
+/// Resolve an attachment from local disk or the local content-addressed cache
+/// without making any network requests.
+pub fn resolve_local(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
+    let relative = validate_managed_relative(attachment)?;
+    let expected = data_dir.join(relative);
+    if !expected.is_file() {
+        crate::remote_storage::ensure_cached_attachment_locally(data_dir, attachment)?;
+    }
+    canonicalize_managed_file(data_dir, relative)
+}
+
+pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
+    let relative = validate_managed_relative(attachment)?;
+    let expected = data_dir.join(relative);
+    if !expected.is_file() {
+        crate::remote_storage::ensure_remote_attachment(data_dir, attachment)?;
+    }
+    canonicalize_managed_file(data_dir, relative)
 }
 
 #[cfg(test)]

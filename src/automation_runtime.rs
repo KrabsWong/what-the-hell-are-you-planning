@@ -297,26 +297,6 @@ impl Store {
         Ok(commit)
     }
 
-    /// Advance the cursor without materializing an occurrence. Used when
-    /// another device holds the cross-device lease for this exact trigger.
-    pub fn yield_automation_tick(&mut self, plan: &TickPlan, now: i64) -> Result<(), String> {
-        let TickAction::Run { decision, .. } = &plan.action else {
-            return Ok(());
-        };
-        let definition = self
-            .automation(plan.automation_id)
-            .ok_or("Automation not found.")?;
-        if definition.version != plan.definition_version {
-            return Err("The automation changed while its schedule was being evaluated.".into());
-        }
-        let definition = self
-            .automation_mut(plan.automation_id)
-            .ok_or("Automation not found.")?;
-        definition.cursor = Some(decision.next_cursor);
-        definition.updated_at = now;
-        Ok(())
-    }
-
     /// Manual runs use a separate request key and never move the schedule cursor.
     pub fn request_manual_occurrence(
         &mut self,
@@ -1929,7 +1909,17 @@ impl TaskApp {
         if self.automation_timer_armed {
             return;
         }
-        if self.store.next_automation_due().is_none() {
+        let next_due = self.store.next_automation_due();
+        let now_instant = std::time::Instant::now();
+        let next_lease_renew = self
+            .remote_leases
+            .values()
+            .map(|(_, renew_at)| {
+                let remaining = renew_at.saturating_duration_since(now_instant);
+                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+            })
+            .min();
+        if next_due.is_none() && next_lease_renew.is_none() {
             self.automation_timer_armed = false;
             return;
         }
@@ -1937,14 +1927,19 @@ impl TaskApp {
         self.automation_generation = self.automation_generation.wrapping_add(1);
         let generation = self.automation_generation;
         let now = Self::automation_now();
-        let mut delay = self
-            .store
-            .next_automation_due()
+        let mut delay = next_due
             .map(|due| (due - now).max(0) as u64)
-            .unwrap_or(30)
+            .unwrap_or(600)
             .clamp(0, 30);
+        if let Some(lease_delay) = next_lease_renew {
+            delay = if next_due.is_some() {
+                delay.min(lease_delay.clamp(1, 600))
+            } else {
+                lease_delay.clamp(1, 600)
+            };
+        }
         if let Some(until) = self.automation_backoff_until {
-            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            let remaining = until.saturating_duration_since(now_instant);
             delay = delay.max(remaining.as_secs() + (remaining.subsec_nanos() > 0) as u64);
         }
         cx.spawn(async move |this, cx| {
@@ -1975,8 +1970,11 @@ impl TaskApp {
         if self.workspace_required || self.storage.is_none() || !self.storage_error.is_empty() {
             return;
         }
-        self.maintain_remote_leases();
+        self.maintain_remote_leases(cx);
         let now = Self::automation_now();
+        let now_instant = std::time::Instant::now();
+        self.remote_lease_yielded
+            .retain(|_, until| *until > now_instant);
         let plans = self.store.plan_automation_ticks(now);
         if !plans.is_empty() {
             if let Err(error) = self.live_reserve_auxiliary(4096 + 16 * plans.len()) {
@@ -2005,23 +2003,61 @@ impl TaskApp {
                     (&remote, &plan.action)
                 {
                     let key = scheduled_trigger_key(automation, decision.trigger);
-                    match crate::remote_storage::acquire_scheduled_lease(
-                        api, *device_id, automation, &key,
-                    ) {
-                        Ok(true) => acquired_leases.push((key, automation)),
-                        Ok(false) => {
-                            if let Err(error) = self.store.yield_automation_tick(plan, now) {
-                                failure = Some(error);
+                    if let Some((ready_automation, lease_result)) =
+                        self.remote_lease_ready.remove(&key)
+                        && ready_automation == automation
+                    {
+                        match lease_result {
+                            Ok(true) => acquired_leases.push((key, automation)),
+                            Ok(false) => {
+                                // Peer holds this period's lease: do not commit a
+                                // local `automation` mutation that could overwrite
+                                // the peer's cursor on 409 retry; wake refresh.
+                                self.remote_lease_yielded.insert(
+                                    key,
+                                    std::time::Instant::now() + std::time::Duration::from_secs(60),
+                                );
+                                if let Some(refresh) = &self.remote_refresh {
+                                    refresh.wake_now();
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                failure = Some(format!(
+                                    "The cross-device automation lease could not be claimed: {error}"
+                                ));
                                 break;
                             }
-                            continue;
                         }
-                        Err(error) => {
-                            failure = Some(format!(
-                                "The cross-device automation lease could not be claimed: {error}"
-                            ));
-                            break;
+                    } else {
+                        if !self.remote_lease_acquiring.contains(&key)
+                            && !self.remote_lease_yielded.contains_key(&key)
+                        {
+                            self.remote_lease_acquiring.insert(key.clone());
+                            let api = api.clone();
+                            let device_id = *device_id;
+                            let lease_key = key.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::remote_storage::acquire_scheduled_lease(
+                                            &api,
+                                            device_id,
+                                            automation,
+                                            &lease_key,
+                                        )
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.remote_lease_acquiring.remove(&key);
+                                    this.remote_lease_ready.insert(key, (automation, result));
+                                    this.poll_automations(cx);
+                                });
+                            })
+                            .detach();
                         }
+                        continue;
                     }
                 }
                 match self.store.commit_automation_tick(plan, now) {
@@ -2045,7 +2081,7 @@ impl TaskApp {
                     }
                 }
             }
-            if failure.is_none() {
+            if failure.is_none() && !commits.is_empty() {
                 let mut queued = Vec::new();
                 let mut superseded = Vec::new();
                 for commit in &commits {
@@ -2067,12 +2103,20 @@ impl TaskApp {
             if let Some(error) = failure {
                 if let Some((api, device_id)) = remote.as_ref() {
                     for (key, automation) in &acquired_leases {
-                        crate::remote_storage::release_scheduled_lease(
-                            api,
-                            *device_id,
-                            *automation,
-                            key,
-                        );
+                        let api = api.clone();
+                        let device_id = *device_id;
+                        let automation = *automation;
+                        let key = key.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                crate::remote_storage::release_scheduled_lease(
+                                    &api,
+                                    device_id,
+                                    automation,
+                                    &key,
+                                );
+                            })
+                            .detach();
                     }
                 }
                 // Nothing may be dispatched and no in-memory cursor may survive
@@ -2088,7 +2132,7 @@ impl TaskApp {
                 cx.notify();
                 return;
             }
-            let renew_at = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let renew_at = std::time::Instant::now() + std::time::Duration::from_secs(600);
             for (key, automation) in acquired_leases {
                 self.remote_leases.insert(key, (automation, renew_at));
             }
@@ -2103,7 +2147,7 @@ impl TaskApp {
         self.arm_automation_timer(cx);
     }
 
-    fn maintain_remote_leases(&mut self) {
+    fn maintain_remote_leases(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let Some(runtime) = self.remote_attach.clone() else {
             return;
         };
@@ -2117,45 +2161,80 @@ impl TaskApp {
                 .store
                 .automation_occurrence_by_key(&key)
                 .map(|occurrence| occurrence.status);
-            if status.is_some_and(|status| {
-                status.is_terminal() || status == OccurrenceStatus::Interrupted
-            }) {
-                crate::remote_storage::release_scheduled_lease(
-                    &runtime.api,
-                    runtime.config.device_id,
-                    automation,
-                    &key,
-                );
+            let should_release = match status {
+                None => true,
+                Some(status) => status.is_terminal() || status == OccurrenceStatus::Interrupted,
+            };
+            if should_release {
                 self.remote_leases.remove(&key);
+                self.remote_lease_renewing.remove(&key);
+                let api = runtime.api.clone();
+                let device_id = runtime.config.device_id;
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::remote_storage::release_scheduled_lease(
+                            &api,
+                            device_id,
+                            automation,
+                            &key,
+                        );
+                    })
+                    .detach();
                 continue;
             }
             let due = self
                 .remote_leases
                 .get(&key)
-                .is_none_or(|(_, renew_at)| std::time::Instant::now() >= *renew_at);
-            if due {
-                match crate::remote_storage::renew_scheduled_lease(
-                    &runtime.api,
-                    runtime.config.device_id,
-                    automation,
-                    &key,
-                ) {
-                    Ok(true) => {
-                        if let Some((_, renew_at)) = self.remote_leases.get_mut(&key) {
-                            *renew_at =
-                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                .is_some_and(|(_, renew_at)| std::time::Instant::now() >= *renew_at);
+            if due && !self.remote_lease_renewing.contains(&key) {
+                self.remote_lease_renewing.insert(key.clone());
+                let api = runtime.api.clone();
+                let device_id = runtime.config.device_id;
+                let lease_key = key.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::remote_storage::renew_scheduled_lease(
+                                &api,
+                                device_id,
+                                automation,
+                                &lease_key,
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.remote_lease_renewing.remove(&key);
+                        match result {
+                            Ok(true) => {
+                                if let Some((_, renew_at)) = this.remote_leases.get_mut(&key) {
+                                    *renew_at = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(600);
+                                }
+                            }
+                            Ok(false) => {
+                                this.remote_leases.remove(&key);
+                                if this
+                                    .store
+                                    .automation_occurrence_by_key(&key)
+                                    .is_some_and(|occurrence| occurrence.status.is_active())
+                                {
+                                    this.toast =
+                                        "Cross-device automation lease was lost or superseded."
+                                            .into();
+                                    cx.notify();
+                                }
+                            }
+                            Err(_) => {
+                                if let Some((_, renew_at)) = this.remote_leases.get_mut(&key) {
+                                    *renew_at = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(15);
+                                }
+                            }
                         }
-                    }
-                    Ok(false) => {
-                        self.remote_leases.remove(&key);
-                    }
-                    Err(_) => {
-                        if let Some((_, renew_at)) = self.remote_leases.get_mut(&key) {
-                            *renew_at =
-                                std::time::Instant::now() + std::time::Duration::from_secs(15);
-                        }
-                    }
-                }
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -2938,6 +3017,12 @@ impl TaskApp {
     /// Startup reconciliation. Unknown session state never triggers a replay.
     pub(crate) fn recover_automations(&mut self, cx: &mut gpui_kit::Context<Self>) {
         if self.stop_journal_error.is_some() {
+            return;
+        }
+        if self.remote_attach.is_some() {
+            // Another device may hold active leases for in-flight occurrences.
+            self.arm_automation_timer(cx);
+            cx.notify();
             return;
         }
         let now = Self::automation_now();

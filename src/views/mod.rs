@@ -779,14 +779,10 @@ impl Render for TaskApp {
                                                     cx.notify();
                                                     return;
                                                 }
-                                                let id = this
-                                                    .store
-                                                    .projects()
-                                                    .iter()
-                                                    .map(|p| p.id)
-                                                    .max()
-                                                    .unwrap_or(0)
-                                                    + 1;
+                                                let id = match this.store.allocate_project_id() {
+                                                    Ok(id) => id,
+                                                    Err(error) => { this.error = error; cx.notify(); return; }
+                                                };
                                                 let directory = match this.managed_project_directory(id) {
                                                     Ok(path) => path,
                                                     Err(error) => { this.error = error; cx.notify(); return; }
@@ -794,6 +790,7 @@ impl Render for TaskApp {
                                                 let name = name.trim().to_string();
                                                 if let Some(outcome) = this.apply_domain_command_undoable(
                                                     crate::scoped_domain::DomainCommand::ProjectCreate {
+                                                        id: Some(id),
                                                         name,
                                                         directory,
                                                     },

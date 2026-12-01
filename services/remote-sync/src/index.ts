@@ -12,9 +12,10 @@ import type {
   SyncTable,
 } from "./types.ts";
 
-const ID_EPOCH_MS = 1704067200000; // 2024-01-01T00:00:00Z
+const ID_EPOCH_MS = 1767225600000; // 2026-01-01T00:00:00Z
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_MIGRATE_BATCH_ROWS = 50;
+const MAX_MIGRATE_BATCH_BYTES = 409600;
 const DEFAULT_LEASE_TTL_SEC = 300;
 const MAX_LEASE_TTL_SEC = 3600;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -50,7 +51,9 @@ const VERIFY_TABLES: SyncTable[] = [
 ];
 
 function isSyncTable(value: unknown): value is SyncTable {
-  return typeof value === "string" && value in PRIMARY_KEY_BY_TABLE;
+  return (
+    typeof value === "string" && Object.hasOwn(PRIMARY_KEY_BY_TABLE, value)
+  );
 }
 
 function nowSec(): number {
@@ -302,20 +305,21 @@ async function handleDeviceRegister(
       ? body.platform.trim().slice(0, 64)
       : "macos";
 
-  const meta = await readServerMeta(env.DB);
-  if (meta.next_device_id > 1023) {
+  const ts = nowSec();
+  const allocated = await env.DB.prepare(
+    "UPDATE server_meta SET next_device_id = next_device_id + 1, updated_at = ?1 WHERE id = 1 AND next_device_id <= 1023 RETURNING next_device_id - 1 AS device_id",
+  )
+    .bind(ts)
+    .first<{ device_id: number }>();
+  if (!allocated) {
     return jsonResponse({ error: "Device slot limit (1023) reached" }, 409);
   }
-  const deviceId = meta.next_device_id;
-  const ts = nowSec();
-  await env.DB.batch([
-    env.DB.prepare(
-      "UPDATE server_meta SET next_device_id = next_device_id + 1, updated_at = ?1 WHERE id = 1",
-    ).bind(ts),
-    env.DB.prepare(
-      "INSERT OR REPLACE INTO devices (device_id, name, platform, last_seen_at) VALUES (?1, ?2, ?3, ?4)",
-    ).bind(deviceId, name, platform, ts),
-  ]);
+  const deviceId = Number(allocated.device_id);
+  await env.DB.prepare(
+    "INSERT INTO devices (device_id, name, platform, last_seen_at) VALUES (?1, ?2, ?3, ?4)",
+  )
+    .bind(deviceId, name, platform, ts)
+    .run();
 
   return jsonResponse({
     device_id: deviceId,
@@ -415,7 +419,7 @@ async function handleChanges(url: URL, env: Env): Promise<Response> {
   ).first<{ min_rev: number | null; cnt: number }>();
 
   const minRev = bounds?.min_rev ?? null;
-  if (minRev !== null && since + 1 < minRev) {
+  if (minRev === null || since + 1 < minRev) {
     return jsonResponse({
       server_rev: meta.server_rev,
       full_refresh: true,
@@ -437,8 +441,23 @@ async function handleChanges(url: URL, env: Env): Promise<Response> {
       committed_at: number;
     }>();
 
+  if (commitsRes.results.length === 0) {
+    return jsonResponse({
+      server_rev: meta.server_rev,
+      full_refresh: true,
+      commits: [],
+      entities: [],
+      deleted_keys: [],
+    });
+  }
+
   const upsertsByTable = new Map<SyncTable, Set<string | number>>();
-  const deletedKeys: Array<{ table: SyncTable; key: string | number }> = [];
+  const deletedKeysMap = new Map<
+    string,
+    { table: SyncTable; key: string | number }
+  >();
+  const keyToken = (table: SyncTable, key: string | number): string =>
+    `${table}\0${typeof key}:${String(key)}`;
 
   for (const commit of commitsRes.results) {
     let parsed: {
@@ -462,28 +481,46 @@ async function handleChanges(url: URL, env: Env): Promise<Response> {
         upsertsByTable.set(item.table, new Set());
       }
       upsertsByTable.get(item.table)!.add(item.key);
+      deletedKeysMap.delete(keyToken(item.table, item.key));
     }
     for (const del of parsed.deletions ?? []) {
       if (!isSyncTable(del.table)) continue;
       upsertsByTable.get(del.table)?.delete(del.key);
-      deletedKeys.push({ table: del.table, key: del.key });
+      deletedKeysMap.set(keyToken(del.table, del.key), {
+        table: del.table,
+        key: del.key,
+      });
     }
   }
 
-  const entities: Array<{ table: SyncTable; row: Record<string, unknown> }> =
-    [];
+  const lookupSpecs: Array<{
+    table: SyncTable;
+    statement: D1PreparedStatementLike;
+  }> = [];
   for (const [table, keys] of upsertsByTable.entries()) {
     const pk = PRIMARY_KEY_BY_TABLE[table];
     for (const key of keys) {
-      const row = await env.DB.prepare(
-        `SELECT * FROM ${table} WHERE ${pk} = ?1`,
-      )
-        .bind(key)
-        .first<Record<string, unknown>>();
-      if (row) {
-        entities.push({ table, row });
-      }
+      lookupSpecs.push({
+        table,
+        statement: env.DB.prepare(
+          `SELECT * FROM ${table} WHERE ${pk} = ?1`,
+        ).bind(key),
+      });
     }
+  }
+  const entities: Array<{ table: SyncTable; row: Record<string, unknown> }> =
+    [];
+  for (let offset = 0; offset < lookupSpecs.length; offset += 50) {
+    const chunk = lookupSpecs.slice(offset, offset + 50);
+    const batchResults = await env.DB.batch<Record<string, unknown>>(
+      chunk.map((item) => item.statement),
+    );
+    chunk.forEach((item, index) => {
+      const row = batchResults[index]?.results?.[0];
+      if (row) {
+        entities.push({ table: item.table, row });
+      }
+    });
   }
 
   return jsonResponse({
@@ -491,7 +528,7 @@ async function handleChanges(url: URL, env: Env): Promise<Response> {
     full_refresh: false,
     commits: commitsRes.results,
     entities,
-    deleted_keys: deletedKeys,
+    deleted_keys: Array.from(deletedKeysMap.values()),
   });
 }
 
@@ -697,7 +734,33 @@ async function handleCommit(request: Request, env: Env): Promise<Response> {
     ),
   );
 
-  await env.DB.batch(statements);
+  try {
+    await env.DB.batch(statements);
+  } catch (error) {
+    const retryExisting = await env.DB.prepare(
+      "SELECT server_rev FROM server_commits WHERE device_id = ?1 AND client_gen = ?2",
+    )
+      .bind(deviceId, clientGen)
+      .first<{ server_rev: number }>();
+    if (retryExisting) {
+      return jsonResponse({
+        server_rev: Number(retryExisting.server_rev),
+        already_durable: true,
+      });
+    }
+    const latestMeta = await readServerMeta(env.DB);
+    if (latestMeta.server_rev !== expectedRev) {
+      return jsonResponse(
+        {
+          error: "Stale expected_rev",
+          server_rev: latestMeta.server_rev,
+          expected_rev: expectedRev,
+        },
+        409,
+      );
+    }
+    throw error;
+  }
 
   return jsonResponse({
     server_rev: nextRev,
@@ -801,8 +864,8 @@ async function handleAutomationActivity(
     url.searchParams.has("cursor_rank") ||
     url.searchParams.has("cursor_id");
   const sql = hasCursor
-    ? "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND activity_seq <= ?2 AND (activity_utc, activity_rank, id) < (?3, ?4, ?5) ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?6"
-    : "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND activity_seq <= ?2 ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?3";
+    ? "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND rev <= ?2 AND (activity_utc, activity_rank, id) < (?3, ?4, ?5) ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?6"
+    : "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND rev <= ?2 ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?3";
   const statement = hasCursor
     ? env.DB.prepare(sql).bind(
         automationId,
@@ -810,11 +873,13 @@ async function handleAutomationActivity(
         cursorUtc,
         cursorRank,
         cursorId,
-        limit,
+        limit + 1,
       )
-    : env.DB.prepare(sql).bind(automationId, watermark, limit);
+    : env.DB.prepare(sql).bind(automationId, watermark, limit + 1);
   const result = await statement.all<OccurrencePageRow>();
-  const rows = result.results.map((row) => {
+  const hasMore = result.results.length > limit;
+  const pageRows = hasMore ? result.results.slice(0, limit) : result.results;
+  const rows = pageRows.map((row) => {
     let runIds: number[] = [];
     try {
       const payload = JSON.parse(row.payload) as { run_ids?: unknown };
@@ -839,7 +904,7 @@ async function handleAutomationActivity(
     };
   });
   const next =
-    rows.length === limit && rows.length > 0
+    hasMore && rows.length > 0
       ? {
           activity_utc: rows[rows.length - 1].activity_utc,
           activity_rank: rows[rows.length - 1].activity_rank,
@@ -989,6 +1054,16 @@ async function handleAttachmentGet(
   return new Response(obj.body, { status: 200, headers });
 }
 
+function parseTtlSec(raw: unknown): number | null {
+  if (raw === undefined || raw === null) {
+    return DEFAULT_LEASE_TTL_SEC;
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return null;
+  }
+  return Math.min(Math.max(Math.trunc(raw), 10), MAX_LEASE_TTL_SEC);
+}
+
 async function handleLeaseAcquire(
   request: Request,
   env: Env,
@@ -1002,15 +1077,13 @@ async function handleLeaseAcquire(
   const automationId = Number(body.automation_id);
   const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
   const deviceId = Number(body.device_id);
-  const ttlSec = Math.min(
-    Math.max(Number(body.ttl_sec ?? DEFAULT_LEASE_TTL_SEC), 10),
-    MAX_LEASE_TTL_SEC,
-  );
+  const ttlSec = parseTtlSec(body.ttl_sec);
   if (
     !Number.isInteger(automationId) ||
     !triggerKey ||
     !Number.isInteger(deviceId) ||
-    deviceId < 1
+    deviceId < 1 ||
+    ttlSec === null
   ) {
     return jsonResponse({ error: "Invalid lease request" }, 400);
   }
@@ -1032,18 +1105,16 @@ async function handleLeaseAcquire(
 
   const now = nowSec();
   const expiresAt = now + ttlSec;
-  await env.DB.prepare(
-    "INSERT INTO automation_leases (automation_id, trigger_key, device_id, expires_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(automation_id, trigger_key) DO UPDATE SET device_id = excluded.device_id, expires_at = excluded.expires_at WHERE automation_leases.expires_at <= ?5 OR automation_leases.device_id = excluded.device_id",
-  )
-    .bind(automationId, triggerKey, deviceId, expiresAt, now)
-    .run();
+  const [, readback] = await env.DB.batch<{ device_id: number; expires_at: number }>([
+    env.DB.prepare(
+      "INSERT INTO automation_leases (automation_id, trigger_key, device_id, expires_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(automation_id, trigger_key) DO UPDATE SET device_id = excluded.device_id, expires_at = excluded.expires_at WHERE automation_leases.expires_at <= ?5 OR automation_leases.device_id = excluded.device_id",
+    ).bind(automationId, triggerKey, deviceId, expiresAt, now),
+    env.DB.prepare(
+      "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
+    ).bind(automationId, triggerKey),
+  ]);
 
-  const current = await env.DB.prepare(
-    "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
-  )
-    .bind(automationId, triggerKey)
-    .first<{ device_id: number; expires_at: number }>();
-
+  const current = readback?.results?.[0] ?? null;
   const acquired = Number(current?.device_id) === deviceId;
   return jsonResponse({
     acquired,
@@ -1062,27 +1133,28 @@ async function handleLeaseRenew(request: Request, env: Env): Promise<Response> {
   const automationId = Number(body.automation_id);
   const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
   const deviceId = Number(body.device_id);
-  const ttlSec = Math.min(
-    Math.max(Number(body.ttl_sec ?? DEFAULT_LEASE_TTL_SEC), 10),
-    MAX_LEASE_TTL_SEC,
-  );
-  if (!Number.isInteger(automationId) || !triggerKey || !Number.isInteger(deviceId)) {
+  const ttlSec = parseTtlSec(body.ttl_sec);
+  if (
+    !Number.isInteger(automationId) ||
+    !triggerKey ||
+    !Number.isInteger(deviceId) ||
+    deviceId < 1 ||
+    ttlSec === null
+  ) {
     return jsonResponse({ error: "Invalid lease renew request" }, 400);
   }
 
   const expiresAt = nowSec() + ttlSec;
-  await env.DB.prepare(
-    "UPDATE automation_leases SET expires_at = ?1 WHERE automation_id = ?2 AND trigger_key = ?3 AND device_id = ?4",
-  )
-    .bind(expiresAt, automationId, triggerKey, deviceId)
-    .run();
+  const [, readback] = await env.DB.batch<{ device_id: number; expires_at: number }>([
+    env.DB.prepare(
+      "UPDATE automation_leases SET expires_at = ?1 WHERE automation_id = ?2 AND trigger_key = ?3 AND device_id = ?4",
+    ).bind(expiresAt, automationId, triggerKey, deviceId),
+    env.DB.prepare(
+      "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
+    ).bind(automationId, triggerKey),
+  ]);
 
-  const current = await env.DB.prepare(
-    "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
-  )
-    .bind(automationId, triggerKey)
-    .first<{ device_id: number; expires_at: number }>();
-
+  const current = readback?.results?.[0] ?? null;
   return jsonResponse({
     renewed: Number(current?.device_id) === deviceId,
     holder_device_id: current ? Number(current.device_id) : null,
@@ -1103,7 +1175,12 @@ async function handleLeaseRelease(
   const automationId = Number(body.automation_id);
   const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
   const deviceId = Number(body.device_id);
-  if (!Number.isInteger(automationId) || !triggerKey || !Number.isInteger(deviceId)) {
+  if (
+    !Number.isInteger(automationId) ||
+    !triggerKey ||
+    !Number.isInteger(deviceId) ||
+    deviceId < 1
+  ) {
     return jsonResponse({ error: "Invalid lease release request" }, 400);
   }
 
@@ -1120,9 +1197,16 @@ async function handleMigrateBatch(
   request: Request,
   env: Env,
 ): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  if (rawBody.byteLength > MAX_MIGRATE_BATCH_BYTES) {
+    return jsonResponse(
+      { error: `Batch payload exceeds ${MAX_MIGRATE_BATCH_BYTES} bytes` },
+      413,
+    );
+  }
   let body: MigrateBatchRequest;
   try {
-    body = (await request.json()) as MigrateBatchRequest;
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as MigrateBatchRequest;
   } catch {
     return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
@@ -1166,7 +1250,7 @@ async function handleMigrateVerify(env: Env): Promise<Response> {
   const statements = VERIFY_TABLES.map((table) => {
     const col = table === "run_bodies" ? "body" : "payload";
     return env.DB.prepare(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(${col})), 0) AS bytes FROM ${table}`,
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(CAST(${col} AS BLOB))), 0) AS bytes FROM ${table}`,
     );
   });
   const results = await env.DB.batch<{ cnt: number; bytes: number }>(statements);

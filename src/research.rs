@@ -1503,10 +1503,7 @@ pub fn prepare_report_regeneration(
         .and_then(|automation| store.automation(automation))
         .is_some_and(|definition| definition.shape.is_quick());
     let mut run = source.clone();
-    run.id = std::cmp::max(
-        store.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1,
-        store.run_id_floor(),
-    );
+    run.id = store.next_run_id();
     run.agent = store.research_agent(ResearchKind::Advise).into();
     run.model = store.research_model(ResearchKind::Advise).into();
     run.status = "Running".into();
@@ -1696,10 +1693,7 @@ pub fn prepare_run(store: &Store, id: u64) -> Result<AgentRun, String> {
         auto_retry_attempt: 0,
         retry_not_before: None,
         project_plan: None,
-        id: std::cmp::max(
-            store.runs().iter().map(|r| r.id).max().unwrap_or(0) + 1,
-            store.run_id_floor(),
-        ),
+        id: store.next_run_id(),
         task_id: id,
         task_title: task.title.clone(),
         directory: project.directory.clone(),

@@ -17,6 +17,8 @@ from migrate_remote_db import (
     compact_json,
     slim_logs,
     split_batches,
+    upload_attachments,
+    verify_remote,
 )
 
 
@@ -356,6 +358,181 @@ class MigrationPlanTests(unittest.TestCase):
             canonical_snapshot_hash(snapshot),
             canonical_snapshot_hash({"values": [1, 2], "objective": "Track"}),
         )
+
+    def test_model_unavailable_log_is_protected(self) -> None:
+        lines = ["[error] {\"status\": 429, \"message\": \"rate limit\"}"]
+        lines.extend(f"[stderr] line {index}" for index in range(20))
+        result = slim_logs(lines)
+        self.assertEqual(len(result), 16)
+        self.assertIn(lines[0], result)
+
+    def test_legacy_attachment_without_sha256_backfilled_and_unreferenced_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "attachments").mkdir()
+            (root / "attachments/.DS_Store").write_bytes(b"junk")
+            (root / "attachments/legacy.png").write_bytes(b"png-bytes")
+            db = root / "workspace.sqlite3"
+            write_v4(db, root)
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "UPDATE tasks SET payload=? WHERE id=3",
+                (
+                    compact_json(
+                        {
+                            "id": 3,
+                            "title": "Goal",
+                            "project_id": 4,
+                            "topic_id": 1,
+                            "stage": "Done",
+                            "archived": False,
+                            "attachments": [
+                                {
+                                    "name": "legacy.png",
+                                    "relative_path": "./attachments/legacy.png",
+                                    "media_type": "image/x-custom",
+                                    "size": 999,
+                                }
+                            ],
+                        }
+                    ),
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            plan = build_plan(db, root)
+            self.assertEqual(len(plan.attachments), 1)
+            self.assertEqual(plan.attachments[0].relative_path, "attachments/legacy.png")
+            task = json.loads(plan.tables["tasks"][0]["payload"])
+            att = task["attachments"][0]
+            self.assertEqual(att["relative_path"], "attachments/legacy.png")
+            self.assertEqual(att["media_type"], "image/x-custom")
+            self.assertEqual(att["size"], 9)
+            self.assertEqual(att["content_sha256"], plan.attachments[0].sha256)
+
+    def test_v3_snapshots_count_refs_accurately(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = root / "workspace.sqlite3"
+            write_v3(db)
+            conn = sqlite3.connect(db)
+            snap = {"prompt": "Check", "dir": f"{root}/projects/project-1"}
+            for pos in range(2):
+                conn.execute(
+                    "INSERT INTO automation_occurrences(position,payload) VALUES (?,?)",
+                    (
+                        pos,
+                        compact_json(
+                            {
+                                "id": pos + 1,
+                                "automation_id": 10,
+                                "status": "Succeeded",
+                                "reference_time": 100 + pos,
+                                "trigger_key": f"10:{100 + pos}",
+                                "snapshot": snap,
+                            }
+                        ),
+                    ),
+                )
+            conn.commit()
+            conn.close()
+
+            plan = build_plan(db, root)
+            snaps = plan.tables["occurrence_snapshots"]
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(snaps[0]["refs"], 2)
+            self.assertNotIn(str(root), snaps[0]["payload"])
+
+    def test_verify_remote_checks_attachment_bytes_and_deduplicates_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "attachments").mkdir()
+            payload = b"%PDF-shared"
+            (root / "attachments/paper.pdf").write_bytes(payload)
+            (root / "attachments/copy.pdf").write_bytes(payload)
+            db = root / "workspace.sqlite3"
+            write_v4(db, root)
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "UPDATE tasks SET payload=? WHERE id=3",
+                (
+                    compact_json(
+                        {
+                            "id": 3,
+                            "title": "Goal",
+                            "project_id": 4,
+                            "topic_id": 1,
+                            "stage": "Done",
+                            "archived": False,
+                            "attachments": [
+                                {
+                                    "name": "paper.pdf",
+                                    "relative_path": "attachments/paper.pdf",
+                                    "media_type": "application/pdf",
+                                    "size": len(payload),
+                                },
+                                {
+                                    "name": "copy.pdf",
+                                    "relative_path": "attachments/copy.pdf",
+                                    "media_type": "application/pdf",
+                                    "size": len(payload),
+                                },
+                            ],
+                        }
+                    ),
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            plan = build_plan(db, root)
+            self.assertEqual(len(plan.attachments), 2)
+
+            class FakeClient:
+                def __init__(self, corrupted: bool = False) -> None:
+                    self.r2: dict[str, bytes] = {}
+                    self.corrupted = corrupted
+
+                def head_attachment(self, sha: str) -> bool:
+                    return sha in self.r2
+
+                def put_attachment(self, attachment) -> None:
+                    self.r2[attachment.sha256] = attachment.source.read_bytes()
+
+                def get_attachment(self, sha: str) -> bytes:
+                    return b"corrupt" if self.corrupted else self.r2[sha]
+
+                def json(self, method: str, path: str, value=None):
+                    if path == "/v1/bootstrap":
+                        return {
+                            table: rows
+                            for table, rows in plan.tables.items()
+                            if table != "run_bodies"
+                        }
+                    if path == "/v1/migrate/verify":
+                        return {
+                            "server_rev": 1,
+                            "tables": {"run_bodies": {"rows": len(plan.tables["run_bodies"])}},
+                            "attachments": {"rows": len(self.r2)},
+                        }
+                    if path.startswith("/v1/runs/") and path.endswith("/body"):
+                        run_id = int(path.split("/")[3])
+                        for row in plan.tables["run_bodies"]:
+                            if row["run_id"] == run_id:
+                                return {"run_id": run_id, "body": row["body"]}
+                    raise AssertionError(f"Unexpected {method} {path}")
+
+            client = FakeClient()
+            upload_attachments(client, plan.attachments)
+            self.assertEqual(len(client.r2), 1)
+            verify_remote(client, plan)
+
+            corrupt_client = FakeClient(corrupted=True)
+            corrupt_client.r2 = dict(client.r2)
+            with self.assertRaises(MigrationError) as captured:
+                verify_remote(corrupt_client, plan)
+            self.assertIn("byte mismatch", str(captured.exception))
 
 
 if __name__ == "__main__":

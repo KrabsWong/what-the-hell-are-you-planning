@@ -31,6 +31,30 @@ impl RemoteError {
     pub(crate) fn is_conflict(&self) -> bool {
         self.status == Some(409)
     }
+
+    fn is_transient(&self) -> bool {
+        self.status.is_none_or(is_transient_status)
+    }
+}
+
+fn is_transient_status(code: u16) -> bool {
+    matches!(code, 429 | 502..=504 | 520..=526)
+}
+
+fn retry_transient<T>(
+    mut op: impl FnMut() -> Result<T, RemoteError>,
+) -> Result<T, RemoteError> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < 2 && error.is_transient() => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_secs(u64::from(attempt)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,7 +73,7 @@ impl RemoteApi {
         }
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(180))
             .gzip(true)
             .user_agent("what-the-hell-are-you-planning")
             .build()
@@ -107,10 +131,12 @@ impl RemoteApi {
         path: &str,
         timeout: Duration,
     ) -> Result<T, RemoteError> {
-        let response = self.send(self.client.get(self.url(path)).timeout(timeout))?;
-        response.json::<T>().map_err(|error| RemoteError {
-            status: None,
-            message: format!("Invalid remote response for {path}: {error}"),
+        retry_transient(|| {
+            let response = self.send(self.client.get(self.url(path)).timeout(timeout))?;
+            response.json::<T>().map_err(|error| RemoteError {
+                status: None,
+                message: format!("Invalid remote response for {path}: {error}"),
+            })
         })
     }
 
@@ -144,14 +170,15 @@ impl RemoteApi {
     }
 
     pub(crate) fn register_device(&self, name: &str, platform: &str) -> Result<Value, RemoteError> {
-        self.post_json(
+        self.post_json_timeout(
             "/v1/devices/register",
             &serde_json::json!({ "name": name, "platform": platform }),
+            Duration::from_secs(15),
         )
     }
 
     pub(crate) fn bootstrap(&self) -> Result<Value, RemoteError> {
-        self.get_value("/v1/bootstrap")
+        self.get_json_timeout("/v1/bootstrap", Duration::from_secs(180))
     }
 
     pub(crate) fn changes(&self, since: u64) -> Result<Value, RemoteError> {
@@ -162,7 +189,7 @@ impl RemoteApi {
     }
 
     pub(crate) fn commit(&self, body: &Value) -> Result<CommitResponse, RemoteError> {
-        self.post_json("/v1/commit", body)
+        retry_transient(|| self.post_json("/v1/commit", body))
     }
 
     pub(crate) fn run_body(&self, run_id: u64) -> Result<Value, RemoteError> {
@@ -229,37 +256,43 @@ impl RemoteApi {
     }
 
     pub(crate) fn attachment_head(&self, sha256: &str) -> Result<bool, RemoteError> {
-        let response = self
-            .client
-            .head(self.url(&format!("/v1/attachments/{sha256}")))
-            .bearer_auth(&self.token)
-            .send()
-            .map_err(|error| RemoteError {
-                status: error.status().map(|status| status.as_u16()),
-                message: format!("Remote request failed: {error}"),
-            })?;
-        match response.status().as_u16() {
-            200..=299 => Ok(true),
-            404 => Ok(false),
-            code => Err(RemoteError {
-                status: Some(code),
-                message: format!("Remote attachment probe failed with HTTP {code}."),
-            }),
-        }
+        retry_transient(|| {
+            let response = self
+                .client
+                .head(self.url(&format!("/v1/attachments/{sha256}")))
+                .timeout(Duration::from_secs(15))
+                .bearer_auth(&self.token)
+                .send()
+                .map_err(|error| RemoteError {
+                    status: error.status().map(|status| status.as_u16()),
+                    message: format!("Remote request failed: {error}"),
+                })?;
+            match response.status().as_u16() {
+                200..=299 => Ok(true),
+                404 => Ok(false),
+                code => Err(RemoteError {
+                    status: Some(code),
+                    message: format!("Remote attachment probe failed with HTTP {code}."),
+                }),
+            }
+        })
     }
 
     pub(crate) fn attachment_get(&self, sha256: &str) -> Result<Vec<u8>, RemoteError> {
-        let response = self.send(
-            self.client
-                .get(self.url(&format!("/v1/attachments/{sha256}"))),
-        )?;
-        response
-            .bytes()
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| RemoteError {
-                status: None,
-                message: format!("Cannot read remote attachment: {error}"),
-            })
+        retry_transient(|| {
+            let response = self.send(
+                self.client
+                    .get(self.url(&format!("/v1/attachments/{sha256}")))
+                    .timeout(Duration::from_secs(120)),
+            )?;
+            response
+                .bytes()
+                .map(|bytes| bytes.to_vec())
+                .map_err(|error| RemoteError {
+                    status: None,
+                    message: format!("Cannot read remote attachment: {error}"),
+                })
+        })
     }
 
     pub(crate) fn attachment_put(
@@ -269,12 +302,15 @@ impl RemoteApi {
         media_type: &str,
         extension: &str,
     ) -> Result<(), RemoteError> {
-        let request = self
-            .client
-            .put(self.url(&format!("/v1/attachments/{sha256}")))
-            .header("Content-Type", media_type)
-            .header("X-Attachment-Ext", extension)
-            .body(bytes.to_vec());
-        self.send(request).map(|_| ())
+        retry_transient(|| {
+            let request = self
+                .client
+                .put(self.url(&format!("/v1/attachments/{sha256}")))
+                .timeout(Duration::from_secs(120))
+                .header("Content-Type", media_type)
+                .header("X-Attachment-Ext", extension)
+                .body(bytes.to_vec());
+            self.send(request).map(|_| ())
+        })
     }
 }

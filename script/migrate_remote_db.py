@@ -850,7 +850,7 @@ class RemoteClient:
                     return status, payload, response_headers
             except urllib.error.HTTPError as error:
                 payload = error.read()
-                if error.code in (429, 500, 502, 503, 504) and attempt < 3:
+                if (error.code in (429, 500, 502, 503, 504) or 520 <= error.code <= 526) and attempt < 3:
                     time.sleep(2**attempt)
                     continue
                 if error.code in accepted:

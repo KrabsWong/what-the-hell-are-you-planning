@@ -1097,6 +1097,21 @@ fn remote_id_allocator_produces_disjoint_monotonic_js_safe_ids_across_devices() 
     assert!(next_a > highest_a);
 }
 
+#[test]
+fn normalize_topics_keeps_topicless_quick_automation_tasks() {
+    let mut store = Store::empty();
+    let project = store.projects()[0].id;
+    let id = store
+        .create_root_task_without_topic("Quick check", project, Stage::InProgress)
+        .unwrap();
+    store.task_mut(id).unwrap().automation_id = Some(99);
+    store.clear_all_tracking();
+    store.normalize_topics();
+    assert!(store.topics().is_empty());
+    assert_eq!(store.task(id).unwrap().topic_id, None);
+    assert!(!store.has_tracked_changes());
+}
+
 #[cfg(test)]
 mod activity_time_tests {
 use super::*;

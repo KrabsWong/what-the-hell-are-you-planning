@@ -877,7 +877,7 @@ impl Store {
         let roots: Vec<_> = self
             .tasks
             .iter()
-            .filter(|t| t.parent_id.is_none())
+            .filter(|t| t.parent_id.is_none() && !(t.automation_id.is_some() && t.topic_id.is_none()))
             .map(|t| (t.id, t.project_id, t.topic_id))
             .collect();
         for (id, project, topic) in roots {

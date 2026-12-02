@@ -39,6 +39,205 @@ impl Graphic {
     }
 }
 
+fn estimate_text_width_pt(text: &str, font_size_pt: f64) -> f64 {
+    let mut units = 0.0;
+    for ch in text.chars() {
+        units += if !ch.is_ascii() {
+            1.02
+        } else if ch.is_ascii_uppercase() || matches!(ch, 'M' | 'W' | 'm' | 'w') {
+            0.66
+        } else if ch.is_ascii_alphanumeric() {
+            0.52
+        } else if matches!(ch, ' ' | ':' | '.' | ',' | '/' | '-') {
+            0.34
+        } else {
+            0.55
+        };
+    }
+    (units * font_size_pt + 1.5).max(font_size_pt * 0.4)
+}
+
+fn needs_text_fallback(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_ascii() || ch == ':')
+}
+
+fn rewrite_latex_text_blocks(source: &str, font_size_pt: f64) -> Option<(String, Vec<String>)> {
+    let mut out = String::with_capacity(source.len());
+    let mut replacements = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if source[i..].starts_with(r"\text{") {
+            let content_start = i + r"\text{".len();
+            let mut depth = 1usize;
+            let mut j = content_start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let content = &source[content_start..j - 1];
+                if needs_text_fallback(content) {
+                    let width_pt = estimate_text_width_pt(content, font_size_pt);
+                    // Reserve horizontal advance using upright ASCII sentinel glyphs (`q` + `i`s)
+                    // that are guaranteed to exist in STIX Two Math, then swap them for <text>.
+                    let i_count = ((width_pt / (font_size_pt * 0.28)).round() as usize).max(2);
+                    out.push_str(r"\text{q");
+                    for _ in 0..i_count {
+                        out.push('i');
+                    }
+                    out.push('q');
+                    out.push('}');
+                    replacements.push(content.to_string());
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = source[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (!replacements.is_empty()).then_some((out, replacements))
+}
+
+fn escape_svg_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn parse_translate(tag: &str) -> Option<(f64, f64)> {
+    let needle = "transform=\"translate(";
+    let start = tag.find(needle)? + needle.len();
+    let end = tag[start..].find(')')? + start;
+    let mut parts = tag[start..end].split_whitespace();
+    let x = parts.next()?.parse::<f64>().ok()?;
+    let y = parts.next()?.parse::<f64>().ok()?;
+    Some((x, y))
+}
+
+fn inject_text_placeholders(
+    svg: &str,
+    replacements: &[String],
+    font_size_pt: f64,
+    fill: &str,
+) -> String {
+    let mut result = svg.to_string();
+    // Each placeholder was emitted as `q` + `i`s + `q`. Locate consecutive runs where
+    // the first and last <path> share the same `d` (upright `q`) and all inner <path>s
+    // share the same `d` (upright `i`), remove those <path> tags, and insert <text>.
+    for content in replacements {
+        let width_pt = estimate_text_width_pt(content, font_size_pt);
+        let i_count = ((width_pt / (font_size_pt * 0.28)).round() as usize).max(2);
+        let run_len = i_count + 2;
+
+        let mut paths: Vec<(usize, usize, String, f64, f64)> = Vec::new();
+        let mut cursor = 0;
+        while let Some(rel) = result[cursor..].find("<path ") {
+            let start = cursor + rel;
+            let Some(end_rel) = result[start..].find("/>") else {
+                break;
+            };
+            let end = start + end_rel + 2;
+            let tag = &result[start..end];
+            if let (Some(d_start), Some((x, y))) = (tag.find("d=\""), parse_translate(tag)) {
+                let d_val_start = d_start + 3;
+                if let Some(d_end) = tag[d_val_start..].find('"') {
+                    paths.push((start, end, tag[d_val_start..d_val_start + d_end].to_string(), x, y));
+                }
+            }
+            cursor = end;
+        }
+
+        if let Some(window) = paths.windows(run_len).find(|w| {
+            let q_d = &w[0].2;
+            let i_d = &w[1].2;
+            q_d != i_d
+                && &w[run_len - 1].2 == q_d
+                && w[1..run_len - 1].iter().all(|p| &p.2 == i_d)
+        }) {
+            let remove_start = window[0].0;
+            let remove_end = window[run_len - 1].1;
+            let x = window[0].3;
+            let y = window[0].4;
+            let text_el = format!(
+                r#"<text x="{x:.3}" y="{y:.3}" font-family=".AppleSystemUIFont, sans-serif" font-size="{font_size_pt:.2}pt" fill="{fill}">{}</text>"#,
+                escape_svg_text(content)
+            );
+            result.replace_range(remove_start..remove_end, &text_el);
+        }
+    }
+    result
+}
+
+fn render_latex_pair(
+    source: &str,
+    font: &latex_rust::MathFont,
+    options: &mut latex_rust::SvgOptions,
+) -> Result<(String, String, f32), String> {
+    let style = if options.display {
+        latex_rust::MathStyle::Display
+    } else {
+        latex_rust::MathStyle::Text
+    };
+    let ast = latex_rust::parse(source).map_err(|e| e.to_string())?;
+    match latex_rust::layout_with_em_size_pt(&ast, font, style, &options.font_size_pt) {
+        Ok(math_box) => {
+            let baseline = f32::from_bits(math_box.height.to_ieee32_bits()) * 16.;
+            let light =
+                latex_rust::render_svg(&math_box, font, options).map_err(|e| e.to_string())?;
+            options.color = latex_rust::Color::rgb(235, 235, 235);
+            let dark =
+                latex_rust::render_svg(&math_box, font, options).map_err(|e| e.to_string())?;
+            Ok((light, dark, baseline))
+        }
+        Err(err) => {
+            let font_size_pt = f32::from_bits(options.font_size_pt.to_ieee32_bits()) as f64;
+            let Some((rewritten, replacements)) =
+                rewrite_latex_text_blocks(source, font_size_pt)
+            else {
+                return Err(err.to_string());
+            };
+            let ast = latex_rust::parse(&rewritten).map_err(|e| e.to_string())?;
+            let math_box = latex_rust::layout_with_em_size_pt(&ast, font, style, &options.font_size_pt)
+                .map_err(|e| e.to_string())?;
+            let baseline = f32::from_bits(math_box.height.to_ieee32_bits()) * 16.;
+            let light_raw =
+                latex_rust::render_svg(&math_box, font, options).map_err(|e| e.to_string())?;
+            options.color = latex_rust::Color::rgb(235, 235, 235);
+            let dark_raw =
+                latex_rust::render_svg(&math_box, font, options).map_err(|e| e.to_string())?;
+            let light = inject_text_placeholders(
+                &light_raw,
+                &replacements,
+                font_size_pt,
+                "#111111",
+            );
+            let dark = inject_text_placeholders(
+                &dark_raw,
+                &replacements,
+                font_size_pt,
+                "#ebebeb",
+            );
+            Ok((light, dark, baseline))
+        }
+    }
+}
+
 fn prepare(source: &str, diagram: bool, display: bool) -> Result<Graphic, String> {
     let limit = if diagram { 16_384 } else { 4_096 };
     if source.len() > limit || (diagram && source.lines().count() > 256) {
@@ -53,21 +252,7 @@ fn prepare(source: &str, diagram: bool, display: bool) -> Result<Graphic, String
             display,
             ..Default::default()
         };
-        let ast = latex_rust::parse(source).map_err(|e| e.to_string())?;
-        let style = if display {
-            latex_rust::MathStyle::Display
-        } else {
-            latex_rust::MathStyle::Text
-        };
-        let math_box =
-            latex_rust::layout_with_em_size_pt(&ast, &font, style, &options.font_size_pt)
-                .map_err(|e| e.to_string())?;
-        let baseline = f32::from_bits(math_box.height.to_ieee32_bits()) * 16.;
-        let light =
-            latex_rust::render_svg(&math_box, &font, &options).map_err(|e| e.to_string())?;
-        options.color = latex_rust::Color::rgb(235, 235, 235);
-        let dark = latex_rust::render_svg(&math_box, &font, &options).map_err(|e| e.to_string())?;
-        (light, dark, baseline)
+        render_latex_pair(source, &font, &mut options)?
     };
     let tree =
         usvg::Tree::from_str(&light, &usvg::Options::default()).map_err(|e| e.to_string())?;
@@ -297,6 +482,24 @@ mod tests {
             g.dark
                 .to_image_data(SvgRenderer::new(Arc::new(())))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn renders_cjk_and_colon_in_latex_text_blocks() {
+        for (formula, expect_fallback_text) in [
+            (r"\text{美股: TTM} = Q_1 + Q_2 + Q_3 + Q_4", true),
+            (r"\text{A/H: TTM} = L + FY - P", false),
+            (r"\text{A/H：TTM} = L + FY - P", true),
+            (r"\text{只有半年报: TTM} = H1 + FY - H1_{\text{prior}}", true),
+        ] {
+            let graphic = prepare(formula, false, true).expect("formula should render");
+            let light = std::str::from_utf8(&graphic.light.bytes).unwrap();
+            let dark = std::str::from_utf8(&graphic.dark.bytes).unwrap();
+            if expect_fallback_text {
+                assert!(light.contains("<text "), "expected injected text in {light}");
+                assert!(dark.contains("<text "), "expected injected text in {dark}");
+            }
         }
     }
 

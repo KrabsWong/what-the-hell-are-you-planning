@@ -461,7 +461,7 @@ impl TaskApp {
             .gap_3()
             .cursor_pointer()
             .hover(|d| d.bg(rgb(colors.hover)).rounded(px(CONTROL_RADIUS)))
-            .on_click(cx.listener(move |this, _, w, cx| this.request_task(id, false, w, cx)))
+            .on_click(cx.listener(move |this, _, w, cx| this.request_task_result_first(id, w, cx)))
             .child(
                 div()
                     .w(px(if archived { 96. } else { 112. }))

@@ -786,7 +786,7 @@ impl TaskApp {
                     self.missing_search_target(cx);
                     return;
                 }
-                crate::navigation_context::NavigationTarget::ResearchTask(id)
+                crate::navigation_context::NavigationTarget::ResearchTaskResult(id)
             }
             SearchTarget::Automation(id) => {
                 if self.store.automation(id).is_none() {

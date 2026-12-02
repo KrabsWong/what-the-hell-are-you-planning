@@ -874,7 +874,7 @@ impl TaskApp {
             self.show_action_error(error, cx);
             return;
         }
-        if let Err(error) = self.prepare_topic_publication_bodies(topic) {
+        if let Err(error) = self.prepare_topic_publication_bodies(topic, true) {
             self.show_action_error(error, cx);
             return;
         }
@@ -961,7 +961,28 @@ impl TaskApp {
         }
     }
 
-    fn prepare_topic_publication_bodies(&mut self, topic: u64) -> Result<(), String> {
+    fn hydrate_publication_run_body(&mut self, run_id: u64, body: Option<String>) -> Result<(), String> {
+        let Some(body) = body else {
+            return Err(format!(
+                "The saved result body for run {run_id} is missing from durable storage. Open that result to verify it, or rerun the step."
+            ));
+        };
+        if !self.store.hydrate_run_body(run_id, body) {
+            return Err(
+                "The saved final report changed while it was loading. Try publishing again."
+                    .into(),
+            );
+        }
+        self.run_body_state
+            .insert(run_id, crate::history_reader::BodyLoad::Loaded);
+        Ok(())
+    }
+
+    fn prepare_topic_publication_bodies(
+        &mut self,
+        topic: u64,
+        allow_remote_network: bool,
+    ) -> Result<(), String> {
         let targets = self
             .store
             .topic_publication_result_run_ids(topic)
@@ -977,31 +998,59 @@ impl TaskApp {
         if targets.is_empty() {
             return Ok(());
         }
-        let Some((path, root, incarnation)) = self.live_attach.clone() else {
+        if let Some((path, root, incarnation)) = self.live_attach.clone() {
+            let database = crate::sqlite_v4::SqliteV4::open(&path, &root, incarnation)
+                .map_err(|error| format!("Could not open saved report content: {error}"))?;
+            for run_id in targets {
+                let body = database.body(run_id).map_err(|error| {
+                    format!("Could not load saved research result {run_id}: {error}")
+                })?;
+                self.hydrate_publication_run_body(run_id, body)?;
+            }
+            return Ok(());
+        }
+        let Some(runtime) = self.remote_attach.clone() else {
             return Err(
                 "Saved final report content is not loaded. Reopen the workspace and try again."
                     .into(),
             );
         };
-        let database = crate::sqlite_v4::SqliteV4::open(&path, &root, incarnation)
-            .map_err(|error| format!("Could not open saved report content: {error}"))?;
+        let mut local_db: Option<crate::sqlite_v4::SqliteV4> = None;
         for run_id in targets {
-            let Some(body) = database.body(run_id).map_err(|error| {
-                format!("Could not load saved research result {run_id}: {error}")
-            })?
-            else {
-                return Err(format!(
-                    "The saved result body for run {run_id} is missing from durable storage. Open that result to verify it, or rerun the step."
-                ));
-            };
-            if !self.store.hydrate_run_body(run_id, body) {
+            let is_local_automation = self
+                .store
+                .runs()
+                .iter()
+                .find(|run| run.id == run_id)
+                .is_some_and(|run| self.store.run_is_automation_owned(run));
+            let body = if is_local_automation {
+                let db = match local_db.as_ref() {
+                    Some(db) => db,
+                    None => {
+                        let opened = crate::sqlite_v4::SqliteV4::open(
+                            &runtime.local_automations_db,
+                            &runtime.data_dir,
+                            runtime.local_automations_incarnation,
+                        )
+                        .map_err(|error| format!("Could not open saved report content: {error}"))?;
+                        local_db = Some(opened);
+                        local_db.as_ref().expect("local automation db")
+                    }
+                };
+                db.body(run_id).map_err(|error| {
+                    format!("Could not load saved research result {run_id}: {error}")
+                })?
+            } else if allow_remote_network {
+                crate::history_reader::remote_body(&runtime.api, run_id).map_err(|error| {
+                    format!("Could not load saved research result {run_id}: {error}")
+                })?
+            } else {
                 return Err(
-                    "The saved final report changed while it was loading. Try publishing again."
+                    "Remote report content is not loaded yet. Open the report to load it."
                         .into(),
                 );
-            }
-            self.run_body_state
-                .insert(run_id, crate::history_reader::BodyLoad::Loaded);
+            };
+            self.hydrate_publication_run_body(run_id, body)?;
         }
         Ok(())
     }
@@ -1075,6 +1124,10 @@ impl TaskApp {
                 Err(mpsc::TryRecvError::Empty) => None,
             });
         if let Some((id, event)) = event {
+            if matches!(event, PublishEvent::Complete(_)) {
+                self.publishing_job = None;
+                self.publishing_scan_requested = true;
+            }
             let mut online_publication = None;
             if let Some(p) = self.store.publication_mut(&id) {
                 match event {
@@ -1090,8 +1143,6 @@ impl TaskApp {
                         };
                     }
                     PublishEvent::Complete(outcome) => {
-                        self.publishing_job = None;
-                        self.publishing_scan_requested = true;
                         p.commit = outcome.commit.or(p.commit.take());
                         let (status, message) = match outcome.page {
                             Some(PageCheck::Online) => ("Online", String::new()),
@@ -1157,7 +1208,7 @@ impl TaskApp {
             {
                 continue;
             }
-            if self.prepare_topic_publication_bodies(topic).is_err() {
+            if self.prepare_topic_publication_bodies(topic, false).is_err() {
                 continue;
             }
             let Some((title, markdown)) = self
@@ -1302,7 +1353,18 @@ impl TaskApp {
         } else {
             action.label()
         };
-        let tooltip = blocker.unwrap_or_else(|| action.help().into());
+        let disabled = match &action {
+            PublicationAction::Open(_) => false,
+            PublicationAction::Publish(_) => self.publishing_job.is_some() || !ready,
+            PublicationAction::Retry(_) | PublicationAction::Verify(_) => {
+                self.publishing_job.is_some()
+            }
+        };
+        let tooltip = if !busy && self.publishing_job.is_some() && disabled {
+            "Another report is currently being published.".to_string()
+        } else {
+            blocker.unwrap_or_else(|| action.help().into())
+        };
         let control = if !busy
             && ready
             && matches!(action, PublicationAction::Publish(_) | PublicationAction::Retry(_))
@@ -1316,10 +1378,7 @@ impl TaskApp {
             .when(busy, |b| b.icon(assets::IconName::Loader))
             .loading_icon(assets::IconName::Loader)
             .loading(busy)
-            .disabled(
-                self.publishing_job.is_some()
-                    || (!ready && matches!(action, PublicationAction::Publish(_))),
-            )
+            .disabled(disabled)
             .tooltip(crate::i18n::tr(tooltip))
             .on_click(cx.listener(move |a, _, _, cx| match &action {
                 PublicationAction::Publish(_) => a.request_topic_publication(topic, cx),

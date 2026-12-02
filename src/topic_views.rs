@@ -17,24 +17,21 @@ use gpui_kit::{
     *,
 };
 
-pub(crate) fn topic_copy_tag(id: impl Into<SharedString>, cx: &App) -> AnyElement {
-    chip("Copy", palette(cx).muted, cx)
+pub(crate) fn no_report_dot(id: impl Into<SharedString>, cx: &App) -> AnyElement {
+    div()
         .id(id.into())
         .role(Role::Label)
-        .aria_label(crate::i18n::tr("Copy of another topic"))
-        .bg(rgb(palette(cx).tag_surface))
-        .border_1()
-        .border_color(rgb(palette(cx).border_strong))
-        .font_weight(FontWeight::NORMAL)
+        .aria_label(crate::i18n::tr("No final report yet"))
+        .w(px(4.))
+        .h(px(4.))
+        .rounded_full()
         .flex_shrink_0()
-        .whitespace_nowrap()
+        .bg(rgb(palette(cx).muted))
+        .opacity(0.45)
         .tooltip(|w, cx| {
-            component::tooltip::Tooltip::new(
-                "Created from another topic; open the topic to view its source.",
-            )
-            .build(w, cx)
+            component::tooltip::Tooltip::new(crate::i18n::tr("No final report yet")).build(w, cx)
         })
-        .map(observed)
+        .into_any_element()
 }
 
 fn topic_intake_tag(
@@ -96,7 +93,6 @@ impl gpui_kit::base::text::MarkdownPlugin for TopicTitleTags {
             return None;
         };
         match link.url.as_str() {
-            "topic-tag:copy" => Some(MarkdownNode::new(self.name(), true).text("Copy")),
             "topic-tag:status" => self.0.map(|status| {
                 MarkdownNode::new(self.name(), false).text(crate::i18n::tr_string(status.label()))
             }),
@@ -106,16 +102,12 @@ impl gpui_kit::base::text::MarkdownPlugin for TopicTitleTags {
 
     fn render_inline(
         &self,
-        node: &gpui_kit::base::text::MarkdownNode,
+        _node: &gpui_kit::base::text::MarkdownNode,
         _: &gpui_kit::base::text::InlineRenderContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Option<gpui_kit::base::text::InlineElement> {
-        let tag = if *node.data::<bool>()? {
-            topic_copy_tag("topic-copy-indicator", cx)
-        } else {
-            topic_intake_tag("topic-intake-status", self.0?, false, cx)
-        };
+        let tag = topic_intake_tag("topic-intake-status", self.0?, false, cx);
         Some(gpui_kit::base::text::InlineElement::new(tag))
     }
 }
@@ -125,9 +117,6 @@ fn topic_inline_title(
     status: Option<crate::request_planning::TopicIntakeStatus>,
 ) -> AnyElement {
     let mut text = String::new();
-    if topic.replanned_from.is_some() {
-        text.push_str("[Copy](topic-tag:copy) ");
-    }
     if let Some(status) = status {
         text.push_str(&format!(
             "[{}](topic-tag:status) ",
@@ -465,11 +454,6 @@ impl TaskApp {
     }
 
     pub(crate) fn topic_plan_action(&self, topic: u64, cx: &mut Context<Self>) -> AnyElement {
-        if self.store.can_replan_topic(topic) {
-            return button("replan-topic", "Replan")
-                .on_click(cx.listener(move |a, _, w, cx| a.open_topic_replan(topic, w, cx)))
-                .into_any_element();
-        }
         let requests: Vec<_> = self
             .store
             .research_requests()
@@ -539,19 +523,25 @@ impl TaskApp {
                 .and_then(|id| self.store.task_topic(id))
                 .is_some_and(|t| t.id == id);
         let status = self.store.topic_intake_status(id);
+        let has_final_report = self.store.topic_has_final_report(id);
         let goal_execution = single_goal.map(|gid| self.display_task_status(gid).execution);
+        let status_note = status
+            .map(|status| format!(" · {}", crate::i18n::tr_string(status.label())))
+            .unwrap_or_else(|| {
+                if has_final_report {
+                    String::new()
+                } else {
+                    format!(" · {}", crate::i18n::tr("No final report yet"))
+                }
+            });
         let description = format!(
-            "{}{}{}",
-            if topic.replanned_from.is_some() {
-                "Copy · "
-            } else {
-                ""
-            },
+            "{}{}",
             topic.display_name(),
-            status
-                .map(|status| format!(" · {}", crate::i18n::tr_string(status.label())))
-                .unwrap_or_default()
+            status_note,
         );
+        let show_no_report_dot = !has_final_report
+            && status.is_none()
+            && !goal_execution.is_some_and(|exec| exec.shows_dot());
         row()
             .items_center()
             .gap_0()
@@ -570,9 +560,11 @@ impl TaskApp {
                     .accessibility_label(crate::i18n::tr(description))
                     .child(
                         row()
+                            .relative()
                             .w_full()
                             .min_w_0()
-                            .gap_1()
+                            .items_center()
+                            .gap_1p5()
                             .when_some(
                                 goal_execution.filter(|exec| exec.shows_dot()),
                                 |d, exec| {
@@ -581,8 +573,17 @@ impl TaskApp {
                                     )
                                 },
                             )
-                            .when(topic.replanned_from.is_some(), |d| {
-                                d.child(topic_copy_tag(format!("topic-copy-{id}"), cx))
+                            .when(show_no_report_dot, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-7.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(no_report_dot(format!("topic-no-report-{id}"), cx)),
+                                )
                             })
                             .when_some(status, |d, status| {
                                 d.child(topic_intake_tag(
@@ -906,12 +907,6 @@ impl TaskApp {
                     format!("{} research goals", goals.len())
                 }, cx)
                     .id("topic-goal-count"))))
-            .when_some(topic.replanned_from, |d, source| d.child(row().px_6().pb_2()
-                .child(link_button("replan-source", self.store.topics().iter().find(|t| t.id == source)
-                    .map(|t| format!("From {} · Open original topic", t.display_name()))
-                    .unwrap_or_else(|| "Original topic unavailable".into()))
-                    .disabled(!self.store.topics().iter().any(|t| t.id == source))
-                    .on_click(cx.listener(move |a, _, w, cx| a.navigate(Scope::Topic(source), w, cx))))))
             .child(self.topic_publication_panel(id, cx))
             .when_some(planning_status, |d, _| d.child(
                 col().id("topic-planning-panel").px_6().py_3().gap_2()

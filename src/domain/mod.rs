@@ -193,7 +193,7 @@ pub struct Topic {
 }
 impl Topic {
     pub fn display_name(&self) -> String {
-        format!("#{}", self.name.trim_start_matches('#'))
+        self.name.trim_start_matches('#').to_string()
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

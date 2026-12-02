@@ -2481,7 +2481,7 @@ mod tests {
                 .find(|t| t.id == topic)
                 .unwrap()
                 .display_name(),
-            "#Renamed research"
+            "Renamed research"
         );
         let ids: Vec<u64> = s
             .tasks()
@@ -2545,7 +2545,7 @@ mod tests {
             serde_json::from_str(r#"{"id":1,"project_id":1,"name":"Original","archived":false}"#)
                 .unwrap();
         assert_eq!(legacy.replanned_from, None);
-        assert_eq!(legacy.display_name(), "#Original");
+        assert_eq!(legacy.display_name(), "Original");
         let mut s = store();
         let goal = s
             .create_research_goal("Goal".into(), "Scope".into(), 1)

@@ -464,7 +464,7 @@ enum Backend {
     },
 }
 
-fn remote_body(api: &RemoteApi, run_id: u64) -> Result<Option<String>, String> {
+pub(crate) fn remote_body(api: &RemoteApi, run_id: u64) -> Result<Option<String>, String> {
     match api.run_body(run_id) {
         Ok(value) => Ok(value
             .get("body")

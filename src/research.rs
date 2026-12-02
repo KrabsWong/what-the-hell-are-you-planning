@@ -923,6 +923,27 @@ impl Store {
         self.research_result_present(id).is_some()
     }
 
+    /// Whether any active goal in `topic_id` has a current final report result.
+    pub(crate) fn topic_has_final_report(&self, topic_id: u64) -> bool {
+        self.tasks().iter().any(|goal| {
+            goal.parent_id.is_none()
+                && goal.topic_id == Some(topic_id)
+                && !self.task_is_archived(goal.id)
+                && goal
+                    .research
+                    .as_ref()
+                    .is_some_and(|r| r.kind == ResearchKind::Goal)
+                && self.research_children(goal.id).into_iter().any(|child| {
+                    self.task(child).is_some_and(|t| {
+                        !self.task_is_archived(t.id)
+                            && t.research
+                                .as_ref()
+                                .is_some_and(|r| r.kind == ResearchKind::Advise)
+                    }) && self.research_result_available_or_pending(child)
+                })
+        })
+    }
+
     pub(crate) fn research_result_present(&self, id: u64) -> Option<&AgentRun> {
         self.research_result_present_checked(id, &mut vec![], &mut Validation::default())
     }
@@ -3252,5 +3273,46 @@ mod tests {
         );
         assert!(lazy.research_result_present(steps[1]).is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn topic_has_final_report_tracks_advise_completion() {
+        let mut store = Store::empty();
+        store.project_at_mut(0).unwrap().directory =
+            std::env::temp_dir().to_string_lossy().into_owned();
+        store.set_default_model("test/model".into());
+        let goal = store
+            .create_research_goal("Test topic".into(), "Scope".into(), 1)
+            .unwrap();
+        let topic_id = store.task(goal).unwrap().topic_id.unwrap();
+        assert!(!store.topic_has_final_report(topic_id));
+
+        let steps = store
+            .apply_research_plan(
+                goal,
+                r#"{"tasks":[{"title":"Collect","instructions":"C","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"A","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"R","kind":"advise","depends_on":[1]}]}"#,
+            )
+            .unwrap();
+        assert!(!store.topic_has_final_report(topic_id));
+
+        let mut collect_run = store.prepare_run(steps[0]).unwrap();
+        collect_run.status = "Succeeded".into();
+        collect_run.output = "Evidence".into();
+        store.push_run(collect_run);
+        store.task_mut(steps[0]).unwrap().stage = crate::domain::Stage::Done;
+        assert!(!store.topic_has_final_report(topic_id));
+
+        let mut analyze_run = store.prepare_run(steps[1]).unwrap();
+        analyze_run.status = "Succeeded".into();
+        analyze_run.output = "Analysis".into();
+        store.push_run(analyze_run);
+        store.task_mut(steps[1]).unwrap().stage = crate::domain::Stage::Done;
+        assert!(!store.topic_has_final_report(topic_id));
+
+        let mut report_run = store.prepare_run(steps[2]).unwrap();
+        report_run.status = "Succeeded".into();
+        report_run.output = "Final report".into();
+        store.push_run(report_run);
+        assert!(store.topic_has_final_report(topic_id));
     }
 }

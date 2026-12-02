@@ -453,6 +453,12 @@ impl TaskApp {
             .unwrap_or_else(|| crate::i18n::tr_string(status.execution.label()));
         let child_count = t.child_count;
         let done = t.done_count;
+        let missing_report = t.stage != Stage::Cancelled
+            && self
+                .store
+                .task(id)
+                .and_then(|task| task.topic_id)
+                .is_some_and(|topic_id| !self.store.topic_has_final_report(topic_id));
         row()
             .id(format!("task-row-{id}"))
             .w_full()
@@ -479,14 +485,30 @@ impl TaskApp {
                     .when(t.has_parent, |d| d.pl_5())
                     .child(
                         row()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .items_center()
                             .when(archived, |d| d.w_full())
                             .id(format!("task-title-container-{id}"))
+                            .when(missing_report, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-7.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(crate::topic_views::no_report_dot(
+                                            format!("task-no-report-{id}"),
+                                            cx,
+                                        )),
+                                )
+                            })
                             .child(
                                 single_line_text(format!("task-title-{id}"), t.title.clone())
-                                    .when(matches!(t.stage, Stage::Done | Stage::Cancelled), |d| {
+                                    .when(t.stage == Stage::Cancelled, |d| {
                                         d.text_color(rgb(colors.muted))
                                     })
                                     .when(child_count > 0, |d| d.font_weight(FontWeight::MEDIUM)),
@@ -740,24 +762,6 @@ impl TaskApp {
             .then(|| self.store.task_topic(id).cloned())
             .flatten()
             .filter(|_| !automation_owned);
-        let replan_source_link = goal_topic.as_ref().and_then(|topic| {
-            topic.replanned_from.map(|source| {
-                let text = self
-                    .store
-                    .topics()
-                    .iter()
-                    .find(|t| t.id == source)
-                    .map(|t| format!("From {} · Open original topic", t.display_name()))
-                    .unwrap_or_else(|| "Original topic unavailable".into());
-                let target_goal = self
-                    .store
-                    .tasks()
-                    .iter()
-                    .find(|t| t.parent_id.is_none() && t.topic_id == Some(source))
-                    .map(|t| t.id);
-                (source, text, target_goal)
-            })
-        });
         let metadata = row()
             .gap_2()
             .items_center()
@@ -788,12 +792,6 @@ impl TaskApp {
                         .map(observed),
                 )
             })
-            .when(
-                goal_topic
-                    .as_ref()
-                    .is_some_and(|topic| topic.replanned_from.is_some()),
-                |d| d.child(crate::topic_views::topic_copy_tag("goal-copy-tag", cx)),
-            )
             .child(
                 row().gap_2().items_center().child(
                     div()
@@ -828,8 +826,6 @@ impl TaskApp {
             .child(metadata);
         let in_modal = self.task_detail_modal == Some(id);
         let menu_topic = goal_topic.as_ref().map(|topic| (topic.id, topic.project_id));
-        let can_replan = menu_topic
-            .is_some_and(|(topic_id, _)| self.store.can_replan_topic(topic_id));
         let regenerate_request = menu_topic.and_then(|(topic_id, _)| {
             self.store
                 .research_requests()
@@ -954,19 +950,8 @@ impl TaskApp {
                                 if let Some((topic_id, topic_project)) = menu_topic {
                                     let rename = task_menu_entity.clone();
                                     let moving = task_menu_entity.clone();
-                                    let replan = task_menu_entity.clone();
                                     menu = menu.separator();
-                                    if can_replan {
-                                        menu = menu.item(
-                                            PopupMenuItem::new(crate::i18n::tr("Replan"))
-                                                .icon(assets::IconName::RefreshCw)
-                                                .on_click(move |_, w, cx| {
-                                                    let _ = replan.update(cx, |a, cx| {
-                                                        a.open_topic_replan(topic_id, w, cx);
-                                                    });
-                                                }),
-                                        );
-                                    } else if let Some(req_id) = regenerate_request {
+                                    if let Some(req_id) = regenerate_request {
                                         let regen = task_menu_entity.clone();
                                         menu = menu.item(
                                             PopupMenuItem::new(crate::i18n::tr("Regenerate"))
@@ -1048,21 +1033,6 @@ impl TaskApp {
             .gap_3()
             .px_6()
             .py_4()
-            .when_some(replan_source_link, |d, (source, text, target_goal)| {
-                d.child(
-                    row().child(
-                        link_button("goal-replan-source", text)
-                            .disabled(target_goal.is_none() && !self.store.topics().iter().any(|t| t.id == source))
-                            .on_click(cx.listener(move |a, _, w, cx| {
-                                if let Some(goal_id) = target_goal {
-                                    a.request_task_result_first(goal_id, w, cx);
-                                } else {
-                                    a.navigate(Scope::Topic(source), w, cx);
-                                }
-                            })),
-                    ),
-                )
-            })
             .child(
                 div()
                     .text_xl()

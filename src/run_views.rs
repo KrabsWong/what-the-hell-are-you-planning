@@ -484,7 +484,6 @@ impl TaskApp {
             } else {
                 None
             };
-            let can_replan = result_topic.is_some_and(|t| self.store.can_replan_topic(t));
             let regenerate_request = result_topic.and_then(|topic_id| {
                 self.store
                     .research_requests()
@@ -580,22 +579,7 @@ impl TaskApp {
                         if is_topic_level
                             && let Some((topic_id, topic_project)) = result_topic_info
                         {
-                            if can_replan {
-                                let replan_entity = entity.clone();
-                                menu = menu.item(
-                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
-                                        "Replan",
-                                    ))
-                                    .icon(assets::IconName::RefreshCw)
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            let _ = replan_entity.update(cx, |a, cx| {
-                                                a.open_topic_replan(topic_id, w, cx);
-                                            });
-                                        },
-                                    ),
-                                );
-                            } else if let Some(req_id) = regenerate_request {
+                            if let Some(req_id) = regenerate_request {
                                 let regen_entity = entity.clone();
                                 menu = menu.item(
                                     gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(

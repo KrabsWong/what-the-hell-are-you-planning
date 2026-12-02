@@ -10125,7 +10125,7 @@ dependencies = [
 
 [[package]]
 name = "what-the-hell-are-you-planning"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "chrono",
  "chrono-tz",

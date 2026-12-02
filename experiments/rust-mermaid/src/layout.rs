@@ -520,6 +520,54 @@ fn align(nodes: &mut [PositionedNode], edges: &mut [PositionedEdge], dir: &str) 
         }
     }
 }
+fn pad_groups(nodes: &[PositionedNode], groups: &mut [PositionedGroup]) {
+    const MIN_PAD: f64 = 12.0;
+    const PAD: f64 = 16.0;
+    const TOP_PAD: f64 = 44.0;
+    for g in groups {
+        pad_groups(nodes, &mut g.children);
+        let mut left = g.x;
+        let mut right = g.x + g.width;
+        let mut top = g.y;
+        let mut bottom = g.y + g.height;
+        for n in nodes {
+            let cx = n.x + n.width / 2.0;
+            let cy = n.y + n.height / 2.0;
+            if cx >= g.x && cx <= g.x + g.width && cy >= g.y && cy <= g.y + g.height {
+                if n.x - left < MIN_PAD {
+                    left = n.x - PAD;
+                }
+                if right - (n.x + n.width) < MIN_PAD {
+                    right = n.x + n.width + PAD;
+                }
+                if n.y - top < TOP_PAD - 4.0 {
+                    top = n.y - TOP_PAD;
+                }
+                if bottom - (n.y + n.height) < MIN_PAD {
+                    bottom = n.y + n.height + PAD;
+                }
+            }
+        }
+        for c in &g.children {
+            if c.x - left < MIN_PAD {
+                left = c.x - PAD;
+            }
+            if right - (c.x + c.width) < MIN_PAD {
+                right = c.x + c.width + PAD;
+            }
+            if c.y - top < TOP_PAD - 4.0 {
+                top = c.y - TOP_PAD;
+            }
+            if bottom - (c.y + c.height) < MIN_PAD {
+                bottom = c.y + c.height + PAD;
+            }
+        }
+        g.x = left;
+        g.y = top;
+        g.width = right - left;
+        g.height = bottom - top;
+    }
+}
 fn containing<'a>(
     x: f64,
     y: f64,
@@ -566,6 +614,70 @@ fn forward(s: &PositionedNode, t: &PositionedNode, dir: &str) -> bool {
         _ => t.y > s.y + s.height,
     }
 }
+fn avoid_node_overlaps(nodes: &[PositionedNode], edges: &mut [PositionedEdge]) {
+    const PAD: f64 = 10.0;
+    const CLEAR: f64 = 12.0;
+    for edge in edges {
+        if edge.points.len() < 3 {
+            continue;
+        }
+        let mut i = 1;
+        while i + 1 < edge.points.len() {
+            let a = edge.points[i];
+            let b = edge.points[i + 1];
+            let is_last_leg = i + 2 == edge.points.len();
+            if (a.y - b.y).abs() < 1.0 {
+                let y = a.y;
+                let (x_min, x_max) = (a.x.min(b.x), a.x.max(b.x));
+                if let Some(n) = nodes.iter().find(|n| {
+                    n.id != edge.source
+                        && n.id != edge.target
+                        && x_max > n.x - 6.0
+                        && x_min < n.x + n.width + 6.0
+                        && y > n.y - PAD
+                        && y < n.y + n.height + PAD
+                }) {
+                    let new_y = if y >= n.y + n.height * 0.5 {
+                        n.y + n.height + CLEAR
+                    } else {
+                        n.y - CLEAR
+                    };
+                    if !is_last_leg {
+                        edge.points[i].y = new_y;
+                        edge.points[i + 1].y = new_y;
+                    } else if b.x > a.x + 24.0 && n.x + n.width + CLEAR < b.x {
+                        let detour_end = n.x + n.width + CLEAR;
+                        edge.points[i].y = new_y;
+                        edge.points.insert(i + 1, Point { x: detour_end, y: new_y });
+                        edge.points.insert(i + 2, Point { x: detour_end, y });
+                        i += 2;
+                    }
+                }
+            } else if (a.x - b.x).abs() < 1.0 && !is_last_leg {
+                let x = a.x;
+                let (y_min, y_max) = (a.y.min(b.y), a.y.max(b.y));
+                if let Some(n) = nodes.iter().find(|n| {
+                    n.id != edge.source
+                        && n.id != edge.target
+                        && y_max > n.y - 6.0
+                        && y_min < n.y + n.height + 6.0
+                        && x > n.x - PAD
+                        && x < n.x + n.width + PAD
+                }) {
+                    let new_x = if x >= n.x + n.width * 0.5 {
+                        n.x + n.width + CLEAR
+                    } else {
+                        n.x - CLEAR
+                    };
+                    edge.points[i].x = new_x;
+                    edge.points[i + 1].x = new_x;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 fn bundle(
     edges: &mut [PositionedEdge],
     nodes: &[PositionedNode],
@@ -835,7 +947,9 @@ pub fn extract_layout(result: &Value, graph: &Graph) -> Result<PositionedGraph, 
         return Err("ELK did not return every requested edge".into());
     }
     align(&mut nodes, &mut edges, &graph.direction);
+    pad_groups(&nodes, &mut groups);
     bundle(&mut edges, &nodes, &groups, &graph.direction);
+    avoid_node_overlaps(&nodes, &mut edges);
     for edge in &mut edges {
         if let Some(node) = nodes.iter().find(|n| n.id == edge.source) {
             clip(&mut edge.points, node, true);

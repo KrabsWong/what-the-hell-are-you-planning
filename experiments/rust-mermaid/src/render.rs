@@ -127,14 +127,24 @@ pub(crate) fn text(
     out
 }
 fn marker(out: &mut String, id: &str, color: &str) {
-    write!(out,r#"<marker id="{id}" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0, 8 2.5, 0 5" fill="{color}" stroke="{color}" stroke-width="0.75" stroke-linejoin="round"/></marker><marker id="{id}-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse"><polygon points="8 0, 0 2.5, 8 5" fill="{color}" stroke="{color}" stroke-width="0.75" stroke-linejoin="round"/></marker>"#).unwrap();
+    write!(out,r#"<marker id="{id}" markerWidth="7" markerHeight="5" refX="6.5" refY="2.5" orient="auto"><polygon points="0 0, 7 2.5, 0 5" fill="{color}" stroke="{color}" stroke-width="0.6" stroke-linejoin="round"/></marker><marker id="{id}-start" markerWidth="7" markerHeight="5" refX="0.5" refY="2.5" orient="auto-start-reverse"><polygon points="7 0, 0 2.5, 7 5" fill="{color}" stroke="{color}" stroke-width="0.6" stroke-linejoin="round"/></marker>"#).unwrap();
 }
 fn group(out: &mut String, g: &PositionedGroup, p: &Palette) {
-    write!(out,r#"<g class="subgraph" data-id="{}" data-label="{}"><rect x="{}" y="{}" width="{}" height="{}" rx="0" ry="0" fill="{}" stroke="{}" stroke-width="1"/><rect x="{}" y="{}" width="{}" height="28" rx="0" ry="0" fill="{}" stroke="{}" stroke-width="1"/>"#,escape(&g.id),escape(&g.label),g.x,g.y,g.width,g.height,p.bg,p.node_stroke,g.x,g.y,g.width,p.group_header,p.node_stroke).unwrap();
+    let r = 10.0;
+    let (x, y, w, h) = (g.x, g.y, g.width, g.height);
+    write!(
+        out,
+        r#"<g class="subgraph" data-id="{}" data-label="{}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}" fill="{}" fill-opacity="0.55" stroke="{}" stroke-width="1"/>"#,
+        escape(&g.id),
+        escape(&g.label),
+        p.group_header,
+        p.inner_stroke,
+    )
+    .unwrap();
     out.push_str(&text(
         &g.label,
-        g.x + 12.0,
-        g.y + 14.0,
+        g.x + 14.0,
+        g.y + 18.0,
         12.0,
         600,
         &p.secondary,
@@ -144,6 +154,44 @@ fn group(out: &mut String, g: &PositionedGroup, p: &Palette) {
         group(out, child, p)
     }
     out.push_str("</g>");
+}
+
+pub(crate) fn rounded_polyline_path(points: &[Point], radius: f64) -> String {
+    if points.is_empty() {
+        return String::new();
+    }
+    if points.len() == 1 {
+        return format!("M {},{}", points[0].x, points[0].y);
+    }
+    let mut d = format!("M {},{}", points[0].x, points[0].y);
+    for i in 1..points.len() - 1 {
+        let prev = points[i - 1];
+        let curr = points[i];
+        let next = points[i + 1];
+        let dx1 = curr.x - prev.x;
+        let dy1 = curr.y - prev.y;
+        let dx2 = next.x - curr.x;
+        let dy2 = next.y - curr.y;
+        let len1 = dx1.hypot(dy1);
+        let len2 = dx2.hypot(dy2);
+        if len1 < 1e-3 || len2 < 1e-3 {
+            continue;
+        }
+        let cross = (dx1 * dy2 - dy1 * dx2).abs();
+        if cross / (len1 * len2) < 1e-3 {
+            write!(d, " L {},{}", curr.x, curr.y).unwrap();
+            continue;
+        }
+        let r = radius.min(len1 * 0.45).min(len2 * 0.45);
+        let in_x = curr.x - (dx1 / len1) * r;
+        let in_y = curr.y - (dy1 / len1) * r;
+        let out_x = curr.x + (dx2 / len2) * r;
+        let out_y = curr.y + (dy2 / len2) * r;
+        write!(d, " L {in_x},{in_y} Q {},{} {out_x},{out_y}", curr.x, curr.y).unwrap();
+    }
+    let last = points[points.len() - 1];
+    write!(d, " L {},{}", last.x, last.y).unwrap();
+    d
 }
 fn midpoint(points: &[Point]) -> Point {
     let Some(first) = points.first() else {
@@ -167,12 +215,21 @@ fn midpoint(points: &[Point]) -> Point {
 fn node_shape(n: &PositionedNode, p: &Palette) -> Result<String, String> {
     let (x, y, w, h) = (n.x, n.y, n.width, n.height);
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-    let fill = style_color(&n.inline_style, "fill", &p.node_fill)?;
-    let stroke = style_color(&n.inline_style, "stroke", &p.node_stroke)?;
-    let sw = stroke_width(&n.inline_style, 0.75)?;
+    let (default_fill, default_stroke) = match n.shape.as_str() {
+        "stadium" | "circle" | "doublecircle" => (&p.anchor_fill, &p.anchor_stroke),
+        "diamond" | "hexagon" => (&p.decision_fill, &p.decision_stroke),
+        "cylinder" | "subroutine" => (&p.data_fill, &p.data_stroke),
+        _ => (&p.node_fill, &p.node_stroke),
+    };
+    let fill = style_color(&n.inline_style, "fill", default_fill)?;
+    let stroke = style_color(&n.inline_style, "stroke", default_stroke)?;
+    let sw = stroke_width(&n.inline_style, 1.1)?;
     let attrs = format!("fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"");
     let rect = |r: f64| {
-        format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}" {attrs}/>"#)
+        format!(
+            r##"<rect x="{x}" y="{}" width="{w}" height="{h}" rx="{r}" ry="{r}" fill="#000000" fill-opacity="0.06" stroke="none"/><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" ry="{r}" {attrs}/>"##,
+            y + 1.5
+        )
     };
     let polygon = |points: &[(f64, f64)]| {
         format!(
@@ -185,7 +242,7 @@ fn node_shape(n: &PositionedNode, p: &Palette) -> Result<String, String> {
         )
     };
     Ok(match n.shape.as_str() {
-        "rectangle" => rect(0.0),
+        "rectangle" => rect(6.0),
         "rounded" => rect(6.0),
         "stadium" => rect(h / 2.0),
         "diamond" => polygon(&[(cx, y), (x + w, cy), (cx, y + h), (x, cy)]),
@@ -200,7 +257,7 @@ fn node_shape(n: &PositionedNode, p: &Palette) -> Result<String, String> {
         ),
         "subroutine" => format!(
             r#"{}<line x1="{}" y1="{y}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="{sw}"/><line x1="{}" y1="{y}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="{sw}"/>"#,
-            rect(0.0),
+            rect(6.0),
             x + 8.0,
             x + 8.0,
             y + h,
@@ -266,6 +323,55 @@ fn node_shape(n: &PositionedNode, p: &Palette) -> Result<String, String> {
     })
 }
 
+fn normalized_edge_points(
+    edge: &PositionedEdge,
+    nodes: &[PositionedNode],
+    out_counts: &BTreeMap<&str, usize>,
+) -> Vec<Point> {
+    let mut points = edge.points.clone();
+    if points.len() < 2
+        || out_counts.get(edge.source.as_str()).copied().unwrap_or(0) != 1
+    {
+        return points;
+    }
+    let Some(src) = nodes.iter().find(|n| n.id == edge.source) else {
+        return points;
+    };
+    let Some(dst) = nodes.iter().find(|n| n.id == edge.target) else {
+        return points;
+    };
+    if src.shape == "diamond" || dst.y <= src.y + src.height + 4.0 {
+        return points;
+    }
+    let sx = src.x + src.width * 0.5;
+    let sy = src.y + src.height;
+    let on_bottom = (points[0].y - sy).abs() <= 2.0
+        && points[0].x >= src.x - 1.0
+        && points[0].x <= src.x + src.width + 1.0;
+    let has_diagonal = points
+        .windows(2)
+        .any(|w| (w[0].x - w[1].x).abs() > 1.5 && (w[0].y - w[1].y).abs() > 1.5);
+    if !on_bottom || has_diagonal {
+        let last = *points.last().unwrap();
+        if (last.y - sy) > 8.0 {
+            if (sx - last.x).abs() < 2.0 {
+                return vec![Point { x: sx, y: sy }, Point { x: sx, y: last.y }];
+            }
+            let mid_y = sy + ((last.y - sy) * 0.45).max(16.0).min(last.y - sy - 12.0);
+            return vec![
+                Point { x: sx, y: sy },
+                Point { x: sx, y: mid_y },
+                Point { x: last.x, y: mid_y },
+                last,
+            ];
+        }
+    } else if points.len() >= 3 && (points[0].x - points[1].x).abs() < 1.5 {
+        points[0].x = sx;
+        points[1].x = sx;
+    }
+    points
+}
+
 /// Render positioned geometry to standalone SVG with resolved native colors.
 ///
 /// No remote resources are imported. Use a locally installed font for stable
@@ -280,7 +386,7 @@ pub fn render_svg(graph: &PositionedGraph, options: &RenderOptions) -> Result<St
     }
     let p = theme::resolve(&options.colors)?;
     let mut out = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" width="{}" height="{}" font-family="{}, system-ui, sans-serif">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" width="{}" height="{}" font-family="{}, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', sans-serif">"#,
         graph.width,
         graph.height,
         graph.width,
@@ -307,6 +413,10 @@ pub fn render_svg(graph: &PositionedGraph, options: &RenderOptions) -> Result<St
     for g in &graph.groups {
         group(&mut out, g, &p)
     }
+    let mut out_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for edge in &graph.edges {
+        *out_counts.entry(edge.source.as_str()).or_insert(0) += 1;
+    }
     for edge in &graph.edges {
         if edge.points.len() < 2 {
             continue;
@@ -314,20 +424,16 @@ pub fn render_svg(graph: &PositionedGraph, options: &RenderOptions) -> Result<St
         let color = style_color(&edge.inline_style, "stroke", &p.line)?;
         let width = stroke_width(
             &edge.inline_style,
-            if edge.style == "thick" { 2.0 } else { 1.0 },
+            if edge.style == "thick" { 2.2 } else { 1.25 },
         )?;
         let id = if edge.inline_style.contains_key("stroke") {
             markers.get(&color).unwrap().as_str()
         } else {
             "arrowhead"
         };
-        let points = edge
-            .points
-            .iter()
-            .map(|p| format!("{},{}", p.x, p.y))
-            .collect::<Vec<_>>()
-            .join(" ");
-        write!(out,r#"<polyline class="edge" data-from="{}" data-to="{}" data-style="{}" data-arrow-start="{}" data-arrow-end="{}" points="{points}" fill="none" stroke="{color}" stroke-width="{width}""#,escape(&edge.source),escape(&edge.target),escape(&edge.style),edge.has_arrow_start,edge.has_arrow_end).unwrap();
+        let normalized = normalized_edge_points(edge, &graph.nodes, &out_counts);
+        let path = rounded_polyline_path(&normalized, 9.0);
+        write!(out,r#"<path class="edge" data-from="{}" data-to="{}" data-style="{}" data-arrow-start="{}" data-arrow-end="{}" d="{path}" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round""#,escape(&edge.source),escape(&edge.target),escape(&edge.style),edge.has_arrow_start,edge.has_arrow_end).unwrap();
         if let Some(label) = &edge.label {
             write!(out, " data-label=\"{}\"", escape(label)).unwrap()
         }
@@ -350,8 +456,8 @@ pub fn render_svg(graph: &PositionedGraph, options: &RenderOptions) -> Result<St
             .label_position
             .unwrap_or_else(|| midpoint(&edge.points));
         let metrics = measure_multiline_text(label, 11.0, 400);
-        let (w, h) = (metrics.width + 16.0, metrics.height + 16.0);
-        write!(out,r#"<g class="edge-label" data-from="{}" data-to="{}" data-label="{}"><rect x="{}" y="{}" width="{w}" height="{h}" rx="2" ry="2" fill="{}" stroke="{}" stroke-width="1"/>"#,escape(&edge.source),escape(&edge.target),escape(label),middle.x-w/2.0,middle.y-h/2.0,p.bg,p.inner_stroke).unwrap();
+        let (w, h) = (metrics.width + 14.0, metrics.height + 10.0);
+        write!(out,r#"<g class="edge-label" data-from="{}" data-to="{}" data-label="{}"><rect x="{}" y="{}" width="{w}" height="{h}" rx="4" ry="4" fill="{}" fill-opacity="0.92" stroke="none"/>"#,escape(&edge.source),escape(&edge.target),escape(label),middle.x-w/2.0,middle.y-h/2.0,p.group_header).unwrap();
         out.push_str(&text(
             label,
             middle.x,

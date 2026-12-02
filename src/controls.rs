@@ -92,6 +92,22 @@ pub fn select_button(
         .toggled(selected)
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SingleLineShapeKey {
+    title: SharedString,
+    width_bits: u32,
+    font_size_bits: u32,
+    font_weight_bits: u32,
+    color_bits: [u32; 4],
+    font_family: SharedString,
+}
+
+thread_local! {
+    static SINGLE_LINE_SHAPE_CACHE: std::cell::RefCell<
+        std::collections::HashMap<SingleLineShapeKey, std::rc::Rc<ShapedLine>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 // Measure shaped glyphs, including CJK fallback fonts, before adding an ellipsis.
 pub fn single_line_text(id: impl Into<ElementId>, title: impl Into<String>) -> Stateful<Div> {
     let title = title.into();
@@ -110,6 +126,24 @@ pub fn single_line_text(id: impl Into<ElementId>, title: impl Into<String>) -> S
                     move |bounds, window, _| {
                         let style = window.text_style();
                         let font_size = style.font_size.to_pixels(window.rem_size());
+                        let key = SingleLineShapeKey {
+                            title: title.clone(),
+                            width_bits: f32::from(bounds.size.width).to_bits(),
+                            font_size_bits: f32::from(font_size).to_bits(),
+                            font_weight_bits: style.font_weight.0.to_bits(),
+                            color_bits: [
+                                style.color.h.to_bits(),
+                                style.color.s.to_bits(),
+                                style.color.l.to_bits(),
+                                style.color.a.to_bits(),
+                            ],
+                            font_family: style.font_family.clone(),
+                        };
+                        if let Some(cached) = SINGLE_LINE_SHAPE_CACHE
+                            .with(|cache| cache.borrow().get(&key).cloned())
+                        {
+                            return cached;
+                        }
                         let shape = |text: SharedString| {
                             window.text_system().shape_line(
                                 text.clone(),
@@ -118,33 +152,47 @@ pub fn single_line_text(id: impl Into<ElementId>, title: impl Into<String>) -> S
                                 None,
                             )
                         };
-                        let full = shape(title.clone());
-                        if full.width <= bounds.size.width {
-                            return full;
-                        }
-                        // GPUI's per-character ellipsis estimate can undercount
-                        // mixed CJK text. Fit the actual shaped glyphs instead.
-                        let suffix = shape("…".into());
-                        if suffix.width > bounds.size.width {
-                            return shape("".into());
-                        }
-                        let mut end = full
-                            .index_for_x(bounds.size.width - suffix.width)
-                            .unwrap_or(title.len());
-                        loop {
-                            let candidate = shape(format!("{}…", title[..end].trim_end()).into());
-                            if candidate.width <= bounds.size.width || end == 0 {
-                                return candidate;
+                        let shaped = {
+                            let full = shape(title.clone());
+                            if full.width <= bounds.size.width {
+                                full
+                            } else {
+                                // GPUI's per-character ellipsis estimate can undercount
+                                // mixed CJK text. Fit the actual shaped glyphs instead.
+                                let suffix = shape("…".into());
+                                if suffix.width > bounds.size.width {
+                                    shape("".into())
+                                } else {
+                                    let mut end = full
+                                        .index_for_x(bounds.size.width - suffix.width)
+                                        .unwrap_or(title.len());
+                                    loop {
+                                        let candidate =
+                                            shape(format!("{}…", title[..end].trim_end()).into());
+                                        if candidate.width <= bounds.size.width || end == 0 {
+                                            break candidate;
+                                        }
+                                        end = full
+                                            .runs
+                                            .iter()
+                                            .flat_map(|run| &run.glyphs)
+                                            .map(|glyph| glyph.index)
+                                            .filter(|&index| index < end)
+                                            .max()
+                                            .unwrap_or(0);
+                                    }
+                                }
                             }
-                            end = full
-                                .runs
-                                .iter()
-                                .flat_map(|run| &run.glyphs)
-                                .map(|glyph| glyph.index)
-                                .filter(|&index| index < end)
-                                .max()
-                                .unwrap_or(0);
-                        }
+                        };
+                        let shaped = std::rc::Rc::new(shaped);
+                        SINGLE_LINE_SHAPE_CACHE.with(|cache| {
+                            let mut cache = cache.borrow_mut();
+                            if cache.len() >= 1024 {
+                                cache.clear();
+                            }
+                            cache.insert(key, shaped.clone());
+                        });
+                        shaped
                     }
                 },
                 |bounds, line, window, cx| {

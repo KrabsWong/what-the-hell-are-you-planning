@@ -15,6 +15,12 @@ pub(crate) struct Palette {
     pub arrow: String,
     pub node_fill: String,
     pub node_stroke: String,
+    pub anchor_fill: String,
+    pub anchor_stroke: String,
+    pub decision_fill: String,
+    pub decision_stroke: String,
+    pub data_fill: String,
+    pub data_stroke: String,
     pub group_header: String,
     pub inner_stroke: String,
 }
@@ -64,6 +70,20 @@ pub(crate) fn resolve(colors: &DiagramColors) -> Result<Palette, String> {
         Some(value) => color(value),
         None => Ok(mix(fg, bg, weight)),
     };
+    let arrow = role(&colors.accent, 0.85)?;
+    let arrow_rgb = rgb(&arrow)?;
+    let is_dark =
+        (0.299 * f64::from(bg[0]) + 0.587 * f64::from(bg[1]) + 0.114 * f64::from(bg[2])) < 128.0;
+    let sage = if is_dark {
+        [0x80, 0xb8, 0xa0]
+    } else {
+        [0x2c, 0x71, 0x53]
+    };
+    let slate = if is_dark {
+        [0xbc, 0xa1, 0xdf]
+    } else {
+        [0x76, 0x53, 0x98]
+    };
     Ok(Palette {
         bg: hex(bg),
         text: hex(fg),
@@ -72,9 +92,15 @@ pub(crate) fn resolve(colors: &DiagramColors) -> Result<Palette, String> {
         text_faint: mix(fg, bg, 0.25),
         key_badge: mix(fg, bg, 0.10),
         line: role(&colors.line, 0.50)?,
-        arrow: role(&colors.accent, 0.85)?,
+        arrow,
         node_fill: role(&colors.surface, 0.03)?,
         node_stroke: role(&colors.border, 0.20)?,
+        anchor_fill: mix(arrow_rgb, bg, 0.14),
+        anchor_stroke: mix(arrow_rgb, bg, 0.52),
+        decision_fill: mix(sage, bg, 0.10),
+        decision_stroke: mix(sage, bg, 0.44),
+        data_fill: mix(slate, bg, 0.09),
+        data_stroke: mix(slate, bg, 0.40),
         group_header: mix(fg, bg, 0.05),
         inner_stroke: mix(fg, bg, 0.12),
     })

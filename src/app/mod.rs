@@ -564,6 +564,7 @@ pub struct TaskApp {
         std::collections::HashMap<u64, crate::execution_status::ExecutionStatus>,
     >,
     pub render_status_epoch: std::cell::Cell<u64>,
+    pub collection_cache: std::cell::RefCell<Option<crate::views::CollectionRowsCache>>,
     pub automation_ui: crate::automation_views::AutomationUi,
     /// T10 return context and recent-surface memory.
     pub(crate) navigation: crate::navigation_context_app::NavigationState,
@@ -1127,6 +1128,7 @@ impl TaskApp {
             render_statuses: Default::default(),
             render_executions: Default::default(),
             render_status_epoch: Default::default(),
+            collection_cache: Default::default(),
             automation_ui,
             navigation: crate::navigation_context_app::NavigationState::new(),
             automation_generation: 0,

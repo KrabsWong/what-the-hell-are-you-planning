@@ -8,18 +8,23 @@ fn diagram_options(dark: bool) -> RenderOptions {
         colors.bg = "#303234".into();
         colors.fg = "#f0f0f1".into();
         colors.muted = Some("#c2c3c5".into());
-        colors.surface = Some("#414345".into());
-        colors.border = Some("#777a7e".into());
-        colors.line = Some("#a0a2a5".into());
-        colors.accent = Some("#c8a875".into());
+        colors.surface = Some("#3c3e42".into());
+        colors.border = Some("#7e7a70".into());
+        colors.line = Some("#9ea2a8".into());
+        colors.accent = Some("#d4b072".into());
     } else {
-        colors.muted = Some("#57606a".into());
-        colors.border = Some("#b6c2cf".into());
-        colors.line = Some("#73849a".into());
+        // Warm parchment node tint + crisp contrast against the light card panel.
+        colors.bg = "#ffffff".into();
+        colors.fg = "#252724".into();
+        colors.muted = Some("#5b615a".into());
+        colors.surface = Some("#f5f0e6".into());
+        colors.border = Some("#c4b496".into());
+        colors.line = Some("#6f746d".into());
+        colors.accent = Some("#795822".into());
     }
     RenderOptions {
         colors,
-        transparent: dark,
+        transparent: true,
         ..RenderOptions::default()
     }
 }
@@ -72,6 +77,12 @@ mod tests {
             assert!(light.contains("<svg"));
         }
         assert!(render_pair("pie\n\"Complete\" : 2\n\"Pending\" : 1").is_ok());
+        let dotted_compact = "flowchart TD\nA[FOMC] -.确认而非改变预期.-> B[Target]";
+        let (_, dark_dotted) = render_pair(dotted_compact).unwrap();
+        assert_eq!(
+            dark_dotted,
+            beautiful_mermaid_rs::render(dotted_compact, &diagram_options(true)).unwrap()
+        );
         assert!(render_pair("invalid diagram").is_err());
     }
 }

@@ -559,7 +559,7 @@ pub fn render_positioned(
         write!(out,r#"<rect class="activation" data-actor="{}" x="{}" y="{}" width="{}" height="{}" fill="{}" stroke="{}" stroke-width="0.75"/>"#,escape(&a.actor_id),a.x,a.top_y,a.width,a.bottom_y-a.top_y,p.node_fill,p.node_stroke).unwrap();
     }
     for b in &d.blocks {
-        write!(out,r#"<g class="block" data-type="{}" data-label="{}"><rect x="{}" y="{}" width="{}" height="{}" rx="0" ry="0" fill="none" stroke="{}" stroke-width="1"/>"#,escape(&b.kind),escape(&b.label),b.x,b.y,b.width,b.height,p.node_stroke).unwrap();
+        write!(out,r#"<g class="block" data-type="{}" data-label="{}"><rect x="{}" y="{}" width="{}" height="{}" rx="6" ry="6" fill="none" stroke="{}" stroke-width="1"/>"#,escape(&b.kind),escape(&b.label),b.x,b.y,b.width,b.height,p.node_stroke).unwrap();
         let label = if b.label.is_empty() {
             b.kind.clone()
         } else {

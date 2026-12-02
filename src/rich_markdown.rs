@@ -130,66 +130,72 @@ impl MarkdownPlugin for RichBlock {
             .data::<Result<Graphic, String>>()
             .expect("rich block data")
         {
-            Ok(graphic) => div()
-                .w_full()
-                .py_2()
-                .child(
-                    div()
-                        .w_full()
-                        .when(graphic.diagram_svg.is_some(), |d| {
-                            d.border_1()
-                                .border_color(rgb(crate::appearance::palette(cx).border_strong))
-                                .rounded(px(crate::appearance::GROUP_RADIUS))
-                                .overflow_hidden()
-                        })
-                        .children(graphic.diagram_svg.as_ref().map(|(light, dark)| {
-                            let (light, dark) = (light.clone(), dark.clone());
-                            let (width, height) = (graphic.width, graphic.height);
-                            div()
-                                .flex()
-                                .justify_end()
-                                .items_center()
-                                .px_2()
-                                .pt_1()
-                                .child(
-                                    crate::controls::tool_icon(
-                                        format!("open-diagram-{}", node.as_text()),
-                                        assets::IconName::Expand,
-                                        "Open diagram",
-                                    )
-                                    .secondary()
-                                    .outline()
-                                    .flex_shrink_0()
-                                    .tooltip(crate::i18n::tr("Open diagram: zoom and pan"))
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            crate::diagram_viewer::open(
-                                                light.clone(),
-                                                dark.clone(),
-                                                width,
-                                                height,
-                                                cx,
-                                            )
-                                        },
+            Ok(graphic) => {
+                let colors = crate::appearance::palette(cx);
+                let is_diagram = graphic.diagram_svg.is_some();
+                div()
+                    .w_full()
+                    .py_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .relative()
+                            .when(is_diagram, |d| {
+                                d.bg(rgb(colors.panel))
+                                    .border_1()
+                                    .border_color(rgb(colors.line))
+                                    .rounded(px(crate::appearance::GROUP_RADIUS))
+                                    .p_4()
+                                    .overflow_hidden()
+                            })
+                            .child(
+                                div()
+                                    .w(px(graphic.width))
+                                    .max_w_full()
+                                    .when(is_diagram, |d| d.mx_auto())
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(
+                                        img(graphic.image(cx))
+                                            .w(px(graphic.width))
+                                            .max_w_full()
+                                            .aspect_ratio(graphic.width / graphic.height)
+                                            .object_fit(ObjectFit::Contain),
                                     ),
-                                )
-                        }))
-                        .child(
-                            div()
-                                .w(px(graphic.width))
-                                .max_w_full()
-                                .rounded_md()
-                                .overflow_hidden()
-                                .child(
-                                    img(graphic.image(cx))
-                                        .w(px(graphic.width))
-                                        .max_w_full()
-                                        .aspect_ratio(graphic.width / graphic.height)
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                            )
+                            .children(graphic.diagram_svg.as_ref().map(|(light, dark)| {
+                                let (light, dark) = (light.clone(), dark.clone());
+                                let (width, height) = (graphic.width, graphic.height);
+                                div()
+                                    .absolute()
+                                    .top_2()
+                                    .right_2()
+                                    .child(
+                                        crate::controls::tool_icon(
+                                            format!("open-diagram-{}", node.as_text()),
+                                            assets::IconName::Expand,
+                                            "Open diagram",
+                                        )
+                                        .secondary()
+                                        .outline()
+                                        .flex_shrink_0()
+                                        .tooltip(crate::i18n::tr("Open diagram: zoom and pan"))
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                crate::diagram_viewer::open(
+                                                    light.clone(),
+                                                    dark.clone(),
+                                                    width,
+                                                    height,
+                                                    cx,
+                                                )
+                                            },
+                                        ),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
             Err(error) => div()
                 .w_full()
                 .p_3()

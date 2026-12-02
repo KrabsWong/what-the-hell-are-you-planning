@@ -362,11 +362,12 @@ pub fn render(source: &str, options: &RenderOptions) -> Result<String, String> {
     let mut s = root(d.width, d.height, options, &p);
     for r in &d.relationships {
         let rel = &r.relationship;
-        writeln!(s,r#"<polyline class="er-relationship" data-entity1="{}" data-entity2="{}" data-cardinality1="{}" data-cardinality2="{}" points="{}" fill="none" stroke="{}" stroke-width="1"{}/>"#,escape(&rel.entity1),escape(&rel.entity2),rel.cardinality1,rel.cardinality2,r.points.iter().map(|p|format!("{},{}",p.x,p.y)).collect::<Vec<_>>().join(" "),p.line,if rel.identifying{""}else{" stroke-dasharray=\"6 4\""}).unwrap();
+        let path = crate::render::rounded_polyline_path(&r.points, 6.0);
+        writeln!(s,r#"<path class="er-relationship" data-entity1="{}" data-entity2="{}" data-cardinality1="{}" data-cardinality2="{}" d="{path}" fill="none" stroke="{}" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"{}/>"#,escape(&rel.entity1),escape(&rel.entity2),rel.cardinality1,rel.cardinality2,p.line,if rel.identifying{""}else{" stroke-dasharray=\"6 4\""}).unwrap();
     }
     for e in &d.entities {
         let (x, y, w, h) = (e.x, e.y, e.width, e.height);
-        write!(s,r#"<g class="entity" data-id="{}"><rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{}" stroke="{}" stroke-width="1"/><rect x="{x}" y="{y}" width="{w}" height="34" fill="{}" stroke="{}" stroke-width="1"/>"#,escape(&e.entity.id),p.node_fill,p.node_stroke,p.group_header,p.node_stroke).unwrap();
+        write!(s,r#"<g class="entity" data-id="{}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" ry="6" fill="{}" stroke="{}" stroke-width="1.1"/><rect x="{x}" y="{y}" width="{w}" height="34" rx="6" ry="6" fill="{}" stroke="{}" stroke-width="1.1"/>"#,escape(&e.entity.id),p.node_fill,p.node_stroke,p.group_header,p.node_stroke).unwrap();
         s.push_str(&text(
             &e.entity.label,
             x + w / 2.0,

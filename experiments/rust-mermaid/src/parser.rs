@@ -12,7 +12,10 @@ static CLASS: LazyLock<Regex> =
 static ARROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(<)?(-->|-\.->|==>|---|-\.-|===)(?:\|([^|]*)\|)?").unwrap());
 static TEXT_ARROW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(<)?(--|-\.|==)\s+(.+?)\s+(-->|---|\.->|-\.-|==>|===)").unwrap()
+    Regex::new(
+        r"^(<)?(?:(-\.)\s*(.+?)\s*(\.->|-\.-)|(--|==)\s+(.+?)\s+(-->|---|\.->|-\.-|==>|===))",
+    )
+    .unwrap()
 });
 static SUBGRAPH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_-]+)\s*\[(.+)\]$").unwrap());
@@ -142,13 +145,18 @@ fn edge_line(text: &str, graph: &mut Graph, stack: &mut [Subgraph]) -> Result<()
                 c[0].len(),
             )
         } else if let Some(c) = TEXT_ARROW.captures(rest) {
+            let (open, label_m, close) = if c.get(2).is_some() {
+                (&c[2], &c[3], &c[4])
+            } else {
+                (&c[5], &c[6], &c[7])
+            };
             (
                 c.get(1).is_some(),
-                c[4].ends_with('>'),
-                Some(normalize_br_tags(c[3].trim())),
-                if c[2].contains('.') || c[4].contains('.') {
+                close.ends_with('>'),
+                Some(normalize_br_tags(label_m.trim())),
+                if open.contains('.') || close.contains('.') {
                     "dotted"
-                } else if c[2].contains('=') || c[4].contains('=') {
+                } else if open.contains('=') || close.contains('=') {
                     "thick"
                 } else {
                     "solid"

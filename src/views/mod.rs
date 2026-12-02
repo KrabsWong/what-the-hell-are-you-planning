@@ -306,6 +306,7 @@ fn section(title: &str, cx: &App) -> Div {
 
 mod chrome;
 mod content;
+pub(crate) use content::CollectionRowsCache;
 
 #[cfg(feature = "qa")]
 struct LiveRenderGuard(std::time::Instant, usize);

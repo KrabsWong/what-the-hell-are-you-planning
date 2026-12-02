@@ -507,11 +507,12 @@ pub fn render(source: &str, options: &RenderOptions) -> Result<String, String> {
             "aggregation" => "cls-aggregation",
             _ => "cls-arrow",
         };
-        write!(s,r#"<polyline class="class-relationship" data-from="{}" data-to="{}" data-type="{}" data-marker-at="{}" points="{}" fill="none" stroke="{}" stroke-width="1"{} marker-{}="url(#{marker})"/>"#,escape(&rel.from),escape(&rel.to),rel.kind,rel.marker_at,r.points.iter().map(|p|format!("{},{}",p.x,p.y)).collect::<Vec<_>>().join(" "),p.line,if rel.kind=="dependency"||rel.kind=="realization"{" stroke-dasharray=\"6 4\""}else{""},if rel.marker_at=="from"{"start"}else{"end"}).unwrap();
+        let path = crate::render::rounded_polyline_path(&r.points, 6.0);
+        write!(s,r#"<path class="class-relationship" data-from="{}" data-to="{}" data-type="{}" data-marker-at="{}" d="{path}" fill="none" stroke="{}" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"{} marker-{}="url(#{marker})"/>"#,escape(&rel.from),escape(&rel.to),rel.kind,rel.marker_at,p.line,if rel.kind=="dependency"||rel.kind=="realization"{" stroke-dasharray=\"6 4\""}else{""},if rel.marker_at=="from"{"start"}else{"end"}).unwrap();
     }
     for c in &d.classes {
         let (x, y, w, h) = (c.x, c.y, c.width, c.height);
-        write!(s,r#"<g class="class-node" data-id="{}"><rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{}" stroke="{}" stroke-width="1"/><rect x="{x}" y="{y}" width="{w}" height="{}" fill="{}" stroke="{}" stroke-width="1"/>"#,escape(&c.class.id),p.node_fill,p.node_stroke,c.header_height,p.group_header,p.node_stroke).unwrap();
+        write!(s,r#"<g class="class-node" data-id="{}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" ry="6" fill="{}" stroke="{}" stroke-width="1.1"/><rect x="{x}" y="{y}" width="{w}" height="{}" rx="6" ry="6" fill="{}" stroke="{}" stroke-width="1.1"/>"#,escape(&c.class.id),p.node_fill,p.node_stroke,c.header_height,p.group_header,p.node_stroke).unwrap();
         let mut name_y = y + c.header_height / 2.0;
         if let Some(a) = &c.class.annotation {
             write!(s,r#"<text x="{}" y="{}" text-anchor="middle" dy="3.5" font-size="10" font-weight="500" font-style="italic" fill="{}">&lt;&lt;{}&gt;&gt;</text>"#,x+w/2.0,y+12.0,p.text_muted,escape(a)).unwrap();

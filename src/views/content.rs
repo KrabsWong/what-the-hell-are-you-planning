@@ -1,4 +1,40 @@
 use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) struct CachedTaskRow {
+    id: u64,
+    identifier: String,
+    title: String,
+    stage: Stage,
+    has_parent: bool,
+    archived: bool,
+    child_count: usize,
+    done_count: usize,
+    due_label: String,
+    due_overdue: bool,
+    created_label: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum CachedCollectionRow {
+    Task(CachedTaskRow),
+    Topic(Option<u64>, String, usize),
+    Project(u64, String, usize),
+}
+
+pub(crate) struct CollectionRowsCache {
+    epoch: u64,
+    batch_key: Option<(usize, usize, usize)>,
+    scope: Scope,
+    all_status: AllStatus,
+    query: String,
+    show_done: bool,
+    collapsed: Vec<u64>,
+    task_count: usize,
+    rows: Arc<Vec<CachedCollectionRow>>,
+}
 
 impl TaskApp {
     pub(crate) fn main_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -19,12 +55,135 @@ impl TaskApp {
             }
         }
     }
+    fn cached_collection_rows(&self) -> (usize, Arc<Vec<CachedCollectionRow>>) {
+        let epoch = self.store.dirty_epoch();
+        let batch_key = self
+            .todo_batch
+            .as_ref()
+            .map(|b| (b.items.len(), b.completed, b.failed_items.len()));
+        let scope = self.scope().clone();
+        let all_status = self.all_status;
+        let query = self.query();
+        let show_done = self.show_done;
+        if let Some(cached) = self.collection_cache.borrow().as_ref()
+            && cached.epoch == epoch
+            && cached.batch_key == batch_key
+            && cached.scope == scope
+            && cached.all_status == all_status
+            && cached.query == query
+            && cached.show_done == show_done
+            && cached.collapsed == self.collapsed
+        {
+            return (cached.task_count, cached.rows.clone());
+        }
+
+        let tasks = self.visible_tasks();
+        let task_count = tasks.len();
+        let ordered = self.order_visible_tasks(&tasks);
+        let grouped = !matches!(scope, Scope::Project(_));
+        let mut topic_counts: HashMap<Option<u64>, usize> = HashMap::new();
+        let mut project_counts: HashMap<u64, usize> = HashMap::new();
+        for t in &tasks {
+            if !grouped && t.parent_id.is_none() {
+                let tid = self.store.task_topic(t.id).map(|topic| topic.id);
+                *topic_counts.entry(tid).or_insert(0) += 1;
+            }
+            if grouped {
+                *project_counts.entry(t.project_id).or_insert(0) += 1;
+            }
+        }
+        let mut child_stats: HashMap<u64, (usize, usize)> = HashMap::new();
+        for c in self.store.tasks() {
+            if let Some(pid) = c.parent_id
+                && !c.archived
+            {
+                let entry = child_stats.entry(pid).or_insert((0, 0));
+                entry.0 += 1;
+                if self.display_task_status(c.id).phase == Stage::Done {
+                    entry.1 += 1;
+                }
+            }
+        }
+        let today = chrono::Local::now().date_naive().to_string();
+        let mut rows = Vec::with_capacity(ordered.len() + 8);
+        let mut last_project = None;
+        let mut last_topic = None;
+        for task in ordered {
+            if !grouped {
+                let topic = self.store.task_topic(task.id);
+                let topic_id = topic.map(|t| t.id);
+                if last_topic != Some(topic_id) {
+                    let count = topic_counts.get(&topic_id).copied().unwrap_or(0);
+                    rows.push(CachedCollectionRow::Topic(
+                        topic_id,
+                        topic
+                            .map(|t| t.display_name())
+                            .unwrap_or_else(|| "Unassigned topic".into()),
+                        count,
+                    ));
+                    last_topic = Some(topic_id);
+                }
+            }
+            if grouped && last_project != Some(task.project_id) {
+                let name = self
+                    .store
+                    .projects()
+                    .iter()
+                    .find(|p| p.id == task.project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Unassigned project".into());
+                let count = project_counts.get(&task.project_id).copied().unwrap_or(0);
+                rows.push(CachedCollectionRow::Project(task.project_id, name, count));
+                last_project = Some(task.project_id);
+            }
+            let (child_count, done_count) = child_stats.get(&task.id).copied().unwrap_or((0, 0));
+            let due_overdue =
+                !task.due_date.is_empty() && task.due_date.as_str() < today.as_str();
+            let due_label = if task.due_date.is_empty() {
+                String::new()
+            } else {
+                task.due_date[5..].to_string()
+            };
+            let created_label = if task.created_at.is_empty() {
+                "Not recorded".to_string()
+            } else {
+                crate::time_display::timestamp(&task.created_at)
+            };
+            rows.push(CachedCollectionRow::Task(CachedTaskRow {
+                id: task.id,
+                identifier: self.store.identifier(&task),
+                title: task.title,
+                stage: task.stage,
+                has_parent: task.parent_id.is_some(),
+                archived: self.store.task_is_archived(task.id),
+                child_count,
+                done_count,
+                due_label,
+                due_overdue,
+                created_label,
+            }));
+        }
+        let rows = Arc::new(rows);
+        *self.collection_cache.borrow_mut() = Some(CollectionRowsCache {
+            epoch,
+            batch_key,
+            scope,
+            all_status,
+            query,
+            show_done,
+            collapsed: self.collapsed.clone(),
+            task_count,
+            rows: rows.clone(),
+        });
+        (task_count, rows)
+    }
+
     fn collection(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let tasks = self.visible_tasks();
+        let (task_count, rows) = self.cached_collection_rows();
         let mut main = col()
             .size_full()
-            .child(self.toolbar(tasks.len(), cx))
+            .child(self.toolbar(task_count, cx))
             .child(
                 row()
                     .px_6()
@@ -123,7 +282,7 @@ impl TaskApp {
                     ),
             );
         }
-        if tasks.is_empty() {
+        if task_count == 0 {
             return main
                 .child(
                     col()
@@ -148,7 +307,6 @@ impl TaskApp {
                 )
                 .into_any_element();
         }
-        let ordered = self.order_visible_tasks(&tasks);
         let row_height = if self.scope() == Scope::Archive {
             72.
         } else if self.compact {
@@ -156,49 +314,6 @@ impl TaskApp {
         } else {
             38.
         };
-        let mut rows = Vec::new();
-        let grouped = !matches!(self.scope(), Scope::Project(_));
-        let mut last_project = None;
-        let mut last_topic = None;
-        for task in ordered {
-            if !grouped {
-                let topic = self.store.task_topic(task.id);
-                let topic_id = topic.map(|t| t.id);
-                if last_topic != Some(topic_id) {
-                    let count = tasks
-                        .iter()
-                        .filter(|t| {
-                            self.store.task_topic(t.id).map(|t| t.id) == topic_id
-                                && t.parent_id.is_none()
-                        })
-                        .count();
-                    rows.push(CollectionRow::Topic(
-                        topic_id,
-                        topic
-                            .map(|t| t.display_name())
-                            .unwrap_or_else(|| "Unassigned topic".into()),
-                        count,
-                    ));
-                    last_topic = Some(topic_id);
-                }
-            }
-            if grouped && last_project != Some(task.project_id) {
-                let name = self
-                    .store
-                    .projects()
-                    .iter()
-                    .find(|p| p.id == task.project_id)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "Unassigned project".into());
-                let count = tasks
-                    .iter()
-                    .filter(|t| t.project_id == task.project_id)
-                    .count();
-                rows.push(CollectionRow::Project(task.project_id, name, count));
-                last_project = Some(task.project_id);
-            }
-            rows.push(CollectionRow::Task(Box::new(task)));
-        }
         let archive = self.scope() == Scope::Archive;
         main.child(
             div().id("collection-table-scroll").flex_1().min_h_0().min_w_0()
@@ -222,10 +337,11 @@ impl TaskApp {
             uniform_list(
                 "task-list",
                 rows.len(),
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {                    range
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
                         .map(|i| match &rows[i] {
-                            CollectionRow::Task(task) => this.task_row(task, row_height, cx),
-                            CollectionRow::Topic(id, name, count) => {
+                            CachedCollectionRow::Task(task) => this.task_row(task, row_height, cx),
+                            CachedCollectionRow::Topic(id, name, count) => {
                                 let id = *id;
                                 let key = id.map(|id| id.to_string()).unwrap_or_else(|| "unassigned".into());
                                 row_button(format!("collection-topic-{key}"), "")
@@ -259,7 +375,7 @@ impl TaskApp {
                                         }
                                     })).into_any_element()
                             }
-                            CollectionRow::Project(id, name, count) => {
+                            CachedCollectionRow::Project(id, name, count) => {
                                 let id = *id;
                                 row_button(format!("collection-project-{id}"), "")
                                     .h(px(row_height))
@@ -325,32 +441,18 @@ impl TaskApp {
         }
         ordered
     }
-    fn task_row(&self, t: &Task, height: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn task_row(&self, t: &CachedTaskRow, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let id = t.id;
-        let archived = self.store.task_is_archived(id);
+        let archived = t.archived;
         let status = self.display_task_status(id);
         let full_status_label = crate::i18n::tr_string(status.label());
         let status_label = status
             .display_label
             .clone()
             .unwrap_or_else(|| crate::i18n::tr_string(status.execution.label()));
-        let child_count = self
-            .store
-            .tasks()
-            .iter()
-            .filter(|c| c.parent_id == Some(id) && !c.archived)
-            .count();
-        let done = self
-            .store
-            .tasks()
-            .iter()
-            .filter(|c| {
-                c.parent_id == Some(id)
-                    && !c.archived
-                    && self.display_task_status(c.id).phase == Stage::Done
-            })
-            .count();
+        let child_count = t.child_count;
+        let done = t.done_count;
         row()
             .id(format!("task-row-{id}"))
             .w_full()
@@ -365,14 +467,16 @@ impl TaskApp {
                     .w(px(if archived { 96. } else { 112. }))
                     .flex_shrink_0()
                     .id(format!("task-id-{id}"))
-                    .child(label(self.store.identifier(t), cx).text_color(rgb(colors.muted))),
+                    .text_xs()
+                    .text_color(rgb(colors.muted))
+                    .child(t.identifier.clone()),
             )
             .child(
                 row()
                     .flex_1()
                     .min_w_0()
                     .when(archived, |d| d.flex_col().items_start().gap_1())
-                    .when(t.parent_id.is_some(), |d| d.pl_5())
+                    .when(t.has_parent, |d| d.pl_5())
                     .child(
                         row()
                             .flex_1()
@@ -395,7 +499,7 @@ impl TaskApp {
                                 .text_xs()
                                 .text_color(rgb(colors.muted))
                                 .flex_shrink_0()
-                                .child(selectable(format!("{done}/{child_count} steps"))),
+                                .child(format!("{done}/{child_count} steps")),
                         )
                     }),
             )
@@ -453,21 +557,12 @@ impl TaskApp {
                         .w_16()
                         .flex_shrink_0()
                         .text_xs()
-                        .text_color(rgb(
-                            if !t.due_date.is_empty()
-                                && t.due_date.as_str()
-                                    < chrono::Local::now().date_naive().to_string().as_str()
-                            {
-                                colors.danger
-                            } else {
-                                colors.muted
-                            },
-                        ))
-                        .child(if t.due_date.is_empty() {
-                            "".into()
+                        .text_color(rgb(if t.due_overdue {
+                            colors.danger
                         } else {
-                            t.due_date[5..].to_string()
-                        }),
+                            colors.muted
+                        }))
+                        .child(t.due_label.clone()),
                 )
             })
             .when(!archived, |d| {
@@ -479,13 +574,13 @@ impl TaskApp {
                         .text_xs()
                         .text_color(rgb(colors.muted))
                         .cursor_default()
-                        .child(div().w_full().whitespace_nowrap().text_xs().child(
-                            if t.created_at.is_empty() {
-                                "Not recorded".to_string()
-                            } else {
-                                crate::time_display::timestamp(&t.created_at)
-                            },
-                        )),
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .child(t.created_label.clone()),
+                        ),
                 )
             })
             .map(observed)
@@ -494,28 +589,42 @@ impl TaskApp {
     }
     fn task_context(&self, element: AnyElement, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
-        let archived = self.store.task_is_archived(id);
-        let automation_owned = self
-            .store
-            .task(id)
-            .is_some_and(|task| task.automation_id.is_some());
-        let is_goal = self.store.task(id).is_some_and(|task| {
-            task.research
-                .as_ref()
-                .is_some_and(|research| research.kind == crate::research::ResearchKind::Goal)
-        });
-        let allowed_stages = Stage::ALL
-            .into_iter()
-            .filter(|stage| {
-                self.store
-                    .validate_manual_transition(id, *stage, self.todo_batch.as_ref())
-                    .is_ok()
-            })
-            .collect::<Vec<_>>();
         div()
             .id(format!("task-context-{id}"))
             .child(element)
-            .context_menu(move |mut menu, _, _| {
+            .context_menu(move |mut menu, _, cx| {
+                let Some(app) = entity.upgrade() else {
+                    return menu;
+                };
+                let (archived, automation_owned, is_goal, allowed_stages) =
+                    app.read_with(cx, |this, _| {
+                        let archived = this.store.task_is_archived(id);
+                        let task = this.store.task(id);
+                        let automation_owned =
+                            task.is_some_and(|task| task.automation_id.is_some());
+                        let is_goal = task.is_some_and(|task| {
+                            task.research.as_ref().is_some_and(|research| {
+                                research.kind == crate::research::ResearchKind::Goal
+                            })
+                        });
+                        let allowed_stages = if archived {
+                            Vec::new()
+                        } else {
+                            Stage::ALL
+                                .into_iter()
+                                .filter(|stage| {
+                                    this.store
+                                        .validate_manual_transition(
+                                            id,
+                                            *stage,
+                                            this.todo_batch.as_ref(),
+                                        )
+                                        .is_ok()
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        (archived, automation_owned, is_goal, allowed_stages)
+                    });
                 let target = entity.clone();
                 menu = menu.item(PopupMenuItem::new(crate::i18n::tr("Open task")).on_click(
                     move |_, w, cx| {

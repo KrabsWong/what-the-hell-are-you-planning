@@ -594,16 +594,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "beautiful-mermaid-rs"
-version = "0.1.0"
-dependencies = [
- "elk-layout",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4350,6 +4340,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mermaid-ink-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "714ff17793148fabb8859082345804e56ff1e29b10bdf41de884197837b3c8b2"
+dependencies = [
+ "elk-layout",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8587,7 +8589,6 @@ dependencies = [
 name = "what-the-hell-are-you-planning"
 version = "1.1.0"
 dependencies = [
- "beautiful-mermaid-rs",
  "chrono",
  "chrono-tz",
  "gpui-kit",
@@ -8595,6 +8596,7 @@ dependencies = [
  "latex-rust",
  "libc",
  "markdown",
+ "mermaid-ink-rs",
  "mermaid-rs-renderer",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

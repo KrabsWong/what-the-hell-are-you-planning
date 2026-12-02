@@ -277,7 +277,7 @@ pub fn verify() {
     use gpui_kit::test::{TestEventExt, TestWindowExt};
     std::fs::create_dir_all(".local/diagram-viewer-qa").unwrap();
     let (light, dark) = crate::diagram_renderer::render_pair(include_str!(
-        "../experiments/rust-mermaid/fixtures/gates.mmd"
+        "../fixtures/mermaid/gates.mmd"
     ))
     .unwrap();
     let tree = usvg::Tree::from_str(&light, &usvg::Options::default()).unwrap();

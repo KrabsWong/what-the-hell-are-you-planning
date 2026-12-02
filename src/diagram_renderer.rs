@@ -1,5 +1,5 @@
 //! Shared native diagram rendering for the reader and published reports.
-use beautiful_mermaid_rs::{RenderOptions, theme};
+use mermaid_ink_rs::{RenderOptions, theme};
 
 fn diagram_options(dark: bool) -> RenderOptions {
     let mut colors = theme::theme("github-light").expect("bundled diagram palette");
@@ -38,8 +38,8 @@ pub fn render_pair(source: &str) -> Result<(String, String), String> {
     // Prefer the new renderer. Preserve existing syntax/type support while the
     // independent library expands; a failed render never changes report source.
     if let (Ok(light), Ok(dark)) = (
-        beautiful_mermaid_rs::render(source, &options),
-        beautiful_mermaid_rs::render(source, &dark),
+        mermaid_ink_rs::render(source, &options),
+        mermaid_ink_rs::render(source, &dark),
     ) {
         return Ok((light, dark));
     }
@@ -64,15 +64,15 @@ mod tests {
     #[test]
     fn reader_uses_native_diagram_theme_and_keeps_legacy_types() {
         for source in [
-            include_str!("../experiments/rust-mermaid/fixtures/gates.mmd"),
-            include_str!("../experiments/rust-mermaid/fixtures/state.mmd"),
-            include_str!("../experiments/rust-mermaid/fixtures/sequence.mmd"),
-            include_str!("../experiments/rust-mermaid/fixtures/class.mmd"),
-            include_str!("../experiments/rust-mermaid/fixtures/er.mmd"),
-            include_str!("../experiments/rust-mermaid/fixtures/xychart.mmd"),
+            include_str!("../fixtures/mermaid/gates.mmd"),
+            include_str!("../fixtures/mermaid/state.mmd"),
+            include_str!("../fixtures/mermaid/sequence.mmd"),
+            include_str!("../fixtures/mermaid/class.mmd"),
+            include_str!("../fixtures/mermaid/er.mmd"),
+            include_str!("../fixtures/mermaid/xychart.mmd"),
         ] {
             let (light, dark) = render_pair(source).unwrap();
-            let expected = beautiful_mermaid_rs::render(source, &diagram_options(true)).unwrap();
+            let expected = mermaid_ink_rs::render(source, &diagram_options(true)).unwrap();
             assert_eq!(dark, expected);
             assert!(light.contains("<svg"));
         }
@@ -81,7 +81,7 @@ mod tests {
         let (_, dark_dotted) = render_pair(dotted_compact).unwrap();
         assert_eq!(
             dark_dotted,
-            beautiful_mermaid_rs::render(dotted_compact, &diagram_options(true)).unwrap()
+            mermaid_ink_rs::render(dotted_compact, &diagram_options(true)).unwrap()
         );
         assert!(render_pair("invalid diagram").is_err());
     }

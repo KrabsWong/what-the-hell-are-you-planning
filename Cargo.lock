@@ -8585,7 +8585,7 @@ dependencies = [
 
 [[package]]
 name = "what-the-hell-are-you-planning"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "beautiful-mermaid-rs",
  "chrono",

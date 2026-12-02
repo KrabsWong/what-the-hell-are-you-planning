@@ -870,9 +870,20 @@ impl Store {
         }
     }
     pub fn recover_interrupted_runs(&mut self) {
+        self.recover_interrupted_runs_filtered(false);
+    }
+
+    pub fn recover_interrupted_automation_runs(&mut self) {
+        self.recover_interrupted_runs_filtered(true);
+    }
+
+    fn recover_interrupted_runs_filtered(&mut self, automation_only: bool) {
         let mut interrupted = vec![];
         let count = self.runs.len();
         for i in 0..count {
+            if automation_only && !self.run_is_automation_owned(&self.runs[i]) {
+                continue;
+            }
             let current_id = self.runs[i].id;
             if current_id == 0 {
                 let repaired = (i + 1) as u64;

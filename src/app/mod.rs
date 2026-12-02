@@ -446,12 +446,6 @@ pub struct TaskApp {
     /// Idle `/v1/changes` watcher for cross-device refreshes.
     pub(crate) remote_refresh: Option<crate::remote_refresh::RemoteRefresh>,
     pub(crate) remote_refresh_error: Option<String>,
-    /// Scheduled occurrence leases held by this device, keyed by trigger key.
-    pub(crate) remote_leases: std::collections::BTreeMap<String, (u64, std::time::Instant)>,
-    pub(crate) remote_lease_acquiring: std::collections::BTreeSet<String>,
-    pub(crate) remote_lease_ready: std::collections::BTreeMap<String, (u64, Result<bool, String>)>,
-    pub(crate) remote_lease_renewing: std::collections::BTreeSet<String>,
-    pub(crate) remote_lease_yielded: std::collections::BTreeMap<String, std::time::Instant>,
     pub(crate) remote_attachment_fetches:
         std::cell::RefCell<std::collections::BTreeMap<String, Option<std::time::Instant>>>,
     pub(crate) live_save_inflight_epoch: Option<u64>,
@@ -916,11 +910,6 @@ impl TaskApp {
             remote_attach: None,
             remote_refresh: None,
             remote_refresh_error: None,
-            remote_leases: std::collections::BTreeMap::new(),
-            remote_lease_acquiring: std::collections::BTreeSet::new(),
-            remote_lease_ready: std::collections::BTreeMap::new(),
-            remote_lease_renewing: std::collections::BTreeSet::new(),
-            remote_lease_yielded: std::collections::BTreeMap::new(),
             remote_attachment_fetches: Default::default(),
             live_save_inflight_epoch: None,
             live_command_generation: None,
@@ -2704,9 +2693,9 @@ impl TaskApp {
         self.storage = Some(storage);
         let stop_ready = self.prepare_stop_recovery(cx);
         if stop_ready {
-            // Peer devices may own active occurrences in D1; only arm future
-            // schedule ticks instead of reconciling remote active runs on boot.
-            self.arm_automation_timer(cx);
+            // Automations are device-local in hybrid mode; recover interrupted
+            // local occurrences on startup and arm the schedule timer.
+            self.recover_automations(cx);
         } else {
             self.cancel_automation_timer();
         }
@@ -2727,9 +2716,14 @@ impl TaskApp {
         self.render_statuses.borrow_mut().clear();
         self.render_executions.borrow_mut().clear();
         self.restore_sidebar();
-        if !remote {
+        if remote {
             // Remote workspaces share D1 with other online devices, so local
-            // startup must never mark peer in-flight runs/jobs as interrupted.
+            // startup must never mark peer in-flight research runs/jobs as
+            // interrupted; automations are strictly local to this device.
+            self.store.recover_interrupted_automation_runs();
+            self.recover_automation_publications();
+            self.recover_automation_notifications();
+        } else {
             self.store.recover_interrupted_runs();
             self.recover_publications();
             self.recover_notifications();

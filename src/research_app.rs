@@ -382,6 +382,10 @@ impl TaskApp {
             cx.notify();
             return;
         }
+        let is_automation = self
+            .store
+            .task(id)
+            .is_some_and(|task| self.store.task_is_automation_owned(task));
         let (tx, rx) = mpsc::channel();
         self.attachment_import = Some(rx);
         self.attachment_started = Some(std::time::Instant::now());
@@ -417,8 +421,20 @@ impl TaskApp {
                 let started = std::time::Instant::now();
                 progress("Copying locally");
                 let copied = match source {
-                    Ok(path) => attachments::import_file(&root, &path),
-                    Err(image) => attachments::import_bytes(&root, &name, image.bytes()),
+                    Ok(path) => {
+                        if is_automation {
+                            attachments::import_file_local(&root, &path)
+                        } else {
+                            attachments::import_file(&root, &path)
+                        }
+                    }
+                    Err(image) => {
+                        if is_automation {
+                            attachments::import_bytes_local(&root, &name, image.bytes())
+                        } else {
+                            attachments::import_bytes(&root, &name, image.bytes())
+                        }
+                    }
                 };
                 let result = copied;
                 eprintln!(

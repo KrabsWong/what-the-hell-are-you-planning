@@ -740,22 +740,31 @@ impl TaskApp {
     }
 
     pub(crate) fn recover_publications(&mut self) {
+        self.recover_publications_filtered(false);
+    }
+
+    pub(crate) fn recover_automation_publications(&mut self) {
+        self.recover_publications_filtered(true);
+    }
+
+    fn recover_publications_filtered(&mut self, automation_only: bool) {
         self.publishing_scan_requested = true;
         let ids: Vec<String> = self
             .store
             .publications()
             .iter()
             .filter(|publication| {
-                matches!(
-                    publication.status.as_str(),
-                    "Publishing"
-                        | "Generating HTML"
-                        | "Fetching repository"
-                        | "Preparing report commit"
-                        | "Checking outgoing history"
-                        | "Pushing to GitHub"
-                        | "Pushed · verifying live page"
-                )
+                (!automation_only || self.store.publication_is_automation_owned(publication))
+                    && matches!(
+                        publication.status.as_str(),
+                        "Publishing"
+                            | "Generating HTML"
+                            | "Fetching repository"
+                            | "Preparing report commit"
+                            | "Checking outgoing history"
+                            | "Pushing to GitHub"
+                            | "Pushed · verifying live page"
+                    )
             })
             .map(|publication| publication.id.clone())
             .collect();

@@ -365,6 +365,70 @@ impl SqliteV4 {
         })
     }
 
+    pub(crate) fn read_incarnation(path: &Path) -> Result<u64, String> {
+        let probe = Connection::open_with_flags(
+            immutable_uri(path),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        probe
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| error.to_string())?;
+        let version: i64 = probe
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| format!("cannot read schema version: {error}"))?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported SQLite schema version {version} (expected {SCHEMA_VERSION})"
+            ));
+        }
+        let stored: i64 = probe
+            .query_row(
+                "SELECT incarnation FROM database_identity WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("cannot read database identity: {error}"))?;
+        u64::try_from(stored)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("invalid database incarnation {stored}"))
+    }
+
+    pub(crate) fn open_or_create_local_automations(
+        path: &Path,
+        root: &Path,
+    ) -> Result<(Self, u64), String> {
+        if path.is_file() {
+            let incarnation = Self::read_incarnation(path)?;
+            let database = Self::open(path, root, incarnation)?;
+            return Ok((database, incarnation));
+        }
+        if path.exists() {
+            return Err(format!(
+                "local automations database path is not a regular file: {}",
+                path.display()
+            ));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos() as u64)
+            .unwrap_or(1);
+        let incarnation =
+            ((nanos ^ (u64::from(std::process::id()) << 32) ^ 0x4C4F_4341_4C41_5554)
+                & (i64::MAX as u64))
+                .max(1);
+        let database = Self::create_seeded(
+            path,
+            root,
+            incarnation,
+            &Store::empty_without_default_project(),
+        )?;
+        Ok((database, incarnation))
+    }
+
     pub(crate) fn durable_generation(&self) -> Result<u64, String> {
         let value: i64 = self
             .connection
@@ -559,6 +623,59 @@ impl SqliteV4 {
         Ok(CommitOutcome::Committed {
             generation: group.generation(),
         })
+    }
+
+    pub(crate) fn commit_hybrid_local(
+        &mut self,
+        changes: &[EntityChange],
+        metadata: &[MetadataDelta],
+        dedup_key: &str,
+    ) -> Result<u64, String> {
+        let incarnation_sql = sql_i64(self.incarnation, "incarnation")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin local automation commit: {error}"))?;
+        let existing: Option<i64> = transaction
+            .query_row(
+                "SELECT generation FROM commits WHERE intent_hash=?1",
+                [dedup_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot check local automation dedup key: {error}"))?;
+        if let Some(generation) = existing {
+            drop(transaction);
+            return u64::try_from(generation)
+                .map_err(|_| format!("invalid local automation generation {generation}"));
+        }
+        let durable: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(generation),0) FROM commits",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("cannot read durable local generation: {error}"))?;
+        let next_gen = durable
+            .checked_add(1)
+            .ok_or_else(|| "local automation generation overflow".to_string())?;
+        for change in changes {
+            apply_change(&transaction, change, &self.root, next_gen)?;
+        }
+        for delta in metadata {
+            apply_metadata(&transaction, delta)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO commits(generation,workspace,base,intent_hash,effects,committed_at) VALUES(?1,?2,?3,?4,'[]',?5)",
+                params![next_gen, incarnation_sql, durable, dedup_key, now()],
+            )
+            .map_err(|error| format!("cannot record local automation commit: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("cannot commit local automation changes: {error}"))?;
+        u64::try_from(next_gen)
+            .map_err(|_| format!("invalid local automation generation {next_gen}"))
     }
 
     fn seed_store(&mut self, store: &Store) -> Result<(), String> {

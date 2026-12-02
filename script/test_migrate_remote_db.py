@@ -464,38 +464,220 @@ class MigrationPlanTests(unittest.TestCase):
             self.assertEqual(att["size"], 9)
             self.assertEqual(att["content_sha256"], plan.attachments[0].sha256)
 
-    def test_v3_snapshots_count_refs_accurately(self) -> None:
+    def test_build_plan_excludes_automations_and_automation_attachments(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "attachments").mkdir()
+            (root / "attachments/research.pdf").write_bytes(b"%PDF-research")
+            (root / "attachments/local-only.pdf").write_bytes(b"%PDF-auto")
             db = root / "workspace.sqlite3"
-            write_v3(db)
+            write_v4(db, root)
             conn = sqlite3.connect(db)
-            snap = {"prompt": "Check", "dir": f"{root}/projects/project-1"}
-            for pos in range(2):
-                conn.execute(
-                    "INSERT INTO automation_occurrences(position,payload) VALUES (?,?)",
-                    (
-                        pos,
-                        compact_json(
-                            {
-                                "id": pos + 1,
-                                "automation_id": 10,
-                                "status": "Succeeded",
-                                "reference_time": 100 + pos,
-                                "trigger_key": f"10:{100 + pos}",
-                                "snapshot": snap,
-                            }
-                        ),
+            conn.execute(
+                "UPDATE tasks SET payload=? WHERE id=3",
+                (
+                    compact_json(
+                        {
+                            "id": 3,
+                            "title": "Goal",
+                            "project_id": 4,
+                            "topic_id": 1,
+                            "stage": "Done",
+                            "archived": False,
+                            "attachments": [
+                                {
+                                    "name": "research.pdf",
+                                    "relative_path": "attachments/research.pdf",
+                                    "media_type": "application/pdf",
+                                    "size": 13,
+                                    "content_sha256": "old",
+                                }
+                            ],
+                        }
                     ),
-                )
+                ),
+            )
+            conn.execute(
+                "INSERT INTO projects(position,id,kind,payload) VALUES (?,?,?,?)",
+                (
+                    1,
+                    9,
+                    "automation",
+                    compact_json(
+                        {
+                            "id": 9,
+                            "name": "Automations",
+                            "key": "AUTO9",
+                            "directory": str(root / "automations"),
+                            "kind": "automation",
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    1,
+                    30,
+                    9,
+                    20,
+                    "Done",
+                    0,
+                    10,
+                    compact_json(
+                        {
+                            "id": 30,
+                            "title": "Auto task",
+                            "project_id": 9,
+                            "topic_id": 20,
+                            "stage": "Done",
+                            "archived": False,
+                            "automation_id": 10,
+                            "attachments": [
+                                {
+                                    "name": "local-only.pdf",
+                                    "relative_path": "attachments/local-only.pdf",
+                                    "media_type": "application/pdf",
+                                    "size": 9,
+                                    "content_sha256": "auto",
+                                }
+                            ],
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO automations(position,id,project_id,status,updated_at,payload) "
+                "VALUES (?,?,?,?,?,?)",
+                (0, 10, 9, "enabled", 100, compact_json({"id": 10, "project_id": 9})),
+            )
+            snap = {"prompt": "Check", "dir": f"{root}/automations"}
+            snap_hash = canonical_snapshot_hash(snap)
+            conn.execute(
+                "INSERT INTO occurrence_snapshots(hash,payload,refs) VALUES (?,?,?)",
+                (snap_hash, compact_json(snap), 1),
+            )
+            conn.execute(
+                "INSERT INTO automation_occurrences("
+                "position,id,automation_id,status,unread,activity_utc,activity_rank,"
+                "activity_seq,reference_time,trigger_key,snapshot_hash,payload"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    0,
+                    1,
+                    10,
+                    "Succeeded",
+                    0,
+                    100,
+                    1,
+                    1,
+                    100,
+                    "10:100",
+                    snap_hash,
+                    compact_json({"id": 1, "automation_id": 10, "reference_time": 100}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    1,
+                    50,
+                    30,
+                    1,
+                    "Succeeded",
+                    "Collect",
+                    1,
+                    9,
+                    compact_json(
+                        {
+                            "id": 50,
+                            "task_id": 30,
+                            "automation_occurrence_id": 1,
+                            "status": "Succeeded",
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO run_bodies(run_id,body) VALUES (?,?)",
+                (50, "Auto body"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
+                (
+                    "topics",
+                    compact_json(
+                        [
+                            {"id": 1, "project_id": 4, "name": "Topic", "archived": False},
+                            {
+                                "id": 20,
+                                "project_id": 9,
+                                "name": "Auto Topic",
+                                "archived": False,
+                                "automation_id": 10,
+                            },
+                        ]
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
+                (
+                    "publications",
+                    compact_json(
+                        [
+                            {"id": "pub-r", "topic": 1},
+                            {"id": "pub-a", "topic": 20},
+                        ]
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
+                (
+                    "notification_jobs",
+                    compact_json(
+                        [
+                            {"id": "job-r", "topic": 1, "occurrence": None},
+                            {"id": "job-a", "topic": 20, "occurrence": 1},
+                        ]
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
+                ("automation_schema_version", "1"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
+                ("max_concurrent_automations", "2"),
+            )
             conn.commit()
             conn.close()
 
             plan = build_plan(db, root)
-            snaps = plan.tables["occurrence_snapshots"]
-            self.assertEqual(len(snaps), 1)
-            self.assertEqual(snaps[0]["refs"], 2)
-            self.assertNotIn(str(root), snaps[0]["payload"])
+            self.assertEqual([row["id"] for row in plan.tables["projects"]], [4])
+            self.assertEqual([row["id"] for row in plan.tables["topics"]], [1])
+            self.assertEqual([row["id"] for row in plan.tables["tasks"]], [3])
+            self.assertEqual([row["id"] for row in plan.tables["runs"]], [5])
+            self.assertEqual([row["run_id"] for row in plan.tables["run_bodies"]], [5])
+            self.assertEqual([row["id"] for row in plan.tables["publications"]], ["pub-r"])
+            self.assertEqual(plan.tables["automations"], [])
+            self.assertEqual(plan.tables["occurrence_snapshots"], [])
+            self.assertEqual(plan.tables["automation_occurrences"], [])
+            self.assertEqual(
+                [item.relative_path for item in plan.attachments],
+                ["attachments/research.pdf"],
+            )
+            meta_map = {row["key"]: json.loads(row["payload"]) for row in plan.tables["meta"]}
+            self.assertNotIn("automation_schema_version", meta_map)
+            self.assertNotIn("max_concurrent_automations", meta_map)
+            self.assertEqual(
+                [job["id"] for job in meta_map["notification_jobs"]],
+                ["job-r"],
+            )
 
     def test_verify_remote_checks_attachment_bytes_and_deduplicates_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

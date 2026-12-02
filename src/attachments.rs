@@ -64,6 +64,18 @@ pub fn signature_payload(attachments: &[Attachment]) -> Vec<serde_json::Value> {
 }
 
 pub fn import_file(data_dir: &Path, source: &Path) -> Result<Attachment, String> {
+    import_file_inner(data_dir, source, true)
+}
+
+pub fn import_file_local(data_dir: &Path, source: &Path) -> Result<Attachment, String> {
+    import_file_inner(data_dir, source, false)
+}
+
+fn import_file_inner(
+    data_dir: &Path,
+    source: &Path,
+    upload_remote: bool,
+) -> Result<Attachment, String> {
     let name = source
         .file_name()
         .and_then(|name| name.to_str())
@@ -94,11 +106,28 @@ pub fn import_file(data_dir: &Path, source: &Path) -> Result<Attachment, String>
     if bytes.len() as u64 > MAX_BYTES {
         return Err("Attachments must be 25 MiB or smaller.".into());
     }
-    import_bytes(data_dir, &name, &bytes)
+    import_bytes_inner(data_dir, &name, &bytes, upload_remote)
 }
 
 /// Clipboard images use exactly the same validation and private storage as files.
 pub fn import_bytes(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
+    import_bytes_inner(data_dir, name, bytes, true)
+}
+
+pub fn import_bytes_local(
+    data_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Attachment, String> {
+    import_bytes_inner(data_dir, name, bytes, false)
+}
+
+fn import_bytes_inner(
+    data_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    upload_remote: bool,
+) -> Result<Attachment, String> {
     let source = Path::new(name);
     let extension = source
         .extension()
@@ -179,7 +208,9 @@ pub fn import_bytes(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Attachm
         size: bytes.len() as u64,
         content_sha256: format!("{:x}", Sha256::digest(&bytes)),
     };
-    if let Err(error) = crate::remote_storage::upload_imported_attachment(&attachment, &bytes) {
+    if upload_remote
+        && let Err(error) = crate::remote_storage::upload_imported_attachment(&attachment, &bytes)
+    {
         let _ = fs::remove_file(&destination);
         return Err(error);
     }

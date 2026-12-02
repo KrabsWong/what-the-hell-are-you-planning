@@ -196,65 +196,6 @@ impl RemoteApi {
         self.get_value(&format!("/v1/runs/{run_id}/body"))
     }
 
-    pub(crate) fn automation_activity(&self, path: &str) -> Result<Value, RemoteError> {
-        self.get_value(path)
-    }
-
-    pub(crate) fn acquire_lease(
-        &self,
-        automation_id: u64,
-        trigger_key: &str,
-        device_id: u32,
-        ttl_sec: u64,
-    ) -> Result<Value, RemoteError> {
-        self.post_json_timeout(
-            "/v1/leases/acquire",
-            &serde_json::json!({
-                "automation_id": automation_id,
-                "trigger_key": trigger_key,
-                "device_id": device_id,
-                "ttl_sec": ttl_sec,
-            }),
-            Duration::from_secs(8),
-        )
-    }
-
-    pub(crate) fn renew_lease(
-        &self,
-        automation_id: u64,
-        trigger_key: &str,
-        device_id: u32,
-        ttl_sec: u64,
-    ) -> Result<Value, RemoteError> {
-        self.post_json_timeout(
-            "/v1/leases/renew",
-            &serde_json::json!({
-                "automation_id": automation_id,
-                "trigger_key": trigger_key,
-                "device_id": device_id,
-                "ttl_sec": ttl_sec,
-            }),
-            Duration::from_secs(8),
-        )
-    }
-
-    pub(crate) fn release_lease(
-        &self,
-        automation_id: u64,
-        trigger_key: &str,
-        device_id: u32,
-    ) -> Result<Value, RemoteError> {
-        self.post_json_timeout(
-            "/v1/leases/release",
-            &serde_json::json!({
-                "automation_id": automation_id,
-                "trigger_key": trigger_key,
-                "device_id": device_id,
-            }),
-            Duration::from_secs(8),
-        )
-    }
-
     pub(crate) fn attachment_head(&self, sha256: &str) -> Result<bool, RemoteError> {
         retry_transient(|| {
             let response = self

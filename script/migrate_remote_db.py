@@ -58,9 +58,11 @@ PRIMARY_KEYS = {
 }
 LOCAL_META_KEYS = {
     "appearance",
+    "automation_schema_version",
     "interface_language",
     "last_active_project",
     "liquid_glass",
+    "max_concurrent_automations",
     "opencode_path",
     "recovery_snapshot",
 }
@@ -567,6 +569,121 @@ def build_plan(
             metadata, objects, run_bodies, snapshots = read_v4(connection)
     finally:
         connection.close()
+
+    # Automations remain device-local in local SQLite; strip all automation
+    # data before resolving referenced attachments or building remote rows.
+    auto_project_ids = {
+        int(item["payload"]["id"])
+        for item in objects["projects"]
+        if str(item["payload"].get("kind") or "").lower() == "automation"
+    }
+    raw_topics = metadata.get("topics")
+    if isinstance(raw_topics, list):
+        auto_topic_ids = {
+            int(item["id"])
+            for item in raw_topics
+            if item.get("automation_id") is not None
+            or int(item.get("project_id") or 0) in auto_project_ids
+        }
+        metadata["topics"] = [
+            item for item in raw_topics if int(item["id"]) not in auto_topic_ids
+        ]
+    else:
+        auto_topic_ids = set()
+
+    raw_requests = metadata.get("research_requests")
+    if isinstance(raw_requests, list):
+        auto_request_ids = {
+            int(item["id"])
+            for item in raw_requests
+            if item.get("automation_id") is not None
+            or int(item.get("project_id") or 0) in auto_project_ids
+            or item.get("topic_id") in auto_topic_ids
+        }
+        auto_planning_run_ids = {
+            int(item["planning_run_id"])
+            for item in raw_requests
+            if int(item["id"]) in auto_request_ids
+            and item.get("planning_run_id") is not None
+        }
+        metadata["research_requests"] = [
+            item
+            for item in raw_requests
+            if int(item["id"]) not in auto_request_ids
+        ]
+    else:
+        auto_request_ids = set()
+        auto_planning_run_ids = set()
+
+    auto_task_ids = {
+        int(item["payload"]["id"])
+        for item in objects["tasks"]
+        if item["payload"].get("automation_id") is not None
+        or int(item["payload"].get("project_id") or 0) in auto_project_ids
+        or item["payload"].get("topic_id") in auto_topic_ids
+    }
+
+    def is_automation_run(payload: dict[str, Any]) -> bool:
+        if payload.get("automation_occurrence_id") is not None:
+            return True
+        owner = payload.get("planning_owner")
+        if isinstance(owner, dict) and (
+            owner.get("automation_id") is not None
+            or owner.get("request_id") in auto_request_ids
+        ):
+            return True
+        if payload.get("project_plan") in auto_project_ids:
+            return True
+        if (
+            payload.get("project_plan") is None
+            and int(payload.get("task_id") or 0) in auto_task_ids
+        ):
+            return True
+        return int(payload.get("id") or 0) in auto_planning_run_ids
+
+    objects["projects"] = [
+        item
+        for item in objects["projects"]
+        if int(item["payload"]["id"]) not in auto_project_ids
+    ]
+    objects["tasks"] = [
+        item
+        for item in objects["tasks"]
+        if int(item["payload"]["id"]) not in auto_task_ids
+    ]
+    objects["runs"] = [
+        item for item in objects["runs"] if not is_automation_run(item["payload"])
+    ]
+    kept_run_ids = {int(item["payload"]["id"]) for item in objects["runs"]}
+    run_bodies = {
+        run_id: body
+        for run_id, body in run_bodies.items()
+        if run_id in kept_run_ids
+    }
+    objects["automations"] = []
+    objects["automation_occurrences"] = []
+    snapshots = []
+
+    raw_publications = metadata.get("publications")
+    if isinstance(raw_publications, list):
+        metadata["publications"] = [
+            item
+            for item in raw_publications
+            if item.get("topic") not in auto_topic_ids
+        ]
+    raw_jobs = metadata.get("notification_jobs")
+    if isinstance(raw_jobs, list):
+        metadata["notification_jobs"] = [
+            item
+            for item in raw_jobs
+            if item.get("occurrence") is None
+            and item.get("topic") not in auto_topic_ids
+        ]
+    for key in list(metadata.keys()):
+        if key.startswith("request_plan:"):
+            parts = key.split(":")
+            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) in auto_request_ids:
+                metadata.pop(key, None)
 
     attachments = discover_attachments(workspace_root)
     attachment_map = {item.relative_path: item for item in attachments}

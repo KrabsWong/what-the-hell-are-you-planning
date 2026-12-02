@@ -6,7 +6,7 @@
 
 use crate::automation::AutomationOccurrence;
 use crate::automation_activity::occurrence_activity;
-use crate::domain::Store;
+use crate::domain::{ProjectKind, Store};
 use crate::persistence_journal::{
     CommitSink, EntityChange, EntityKey, EntityPayload, MetadataDelta, StagedGroup,
 };
@@ -14,13 +14,11 @@ use crate::remote_api::{CommitResponse, RemoteApi, RemoteError};
 use crate::remote_config::RemoteConfig;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const LEASE_TTL_SEC: u64 = 3600;
 
 pub(crate) struct RemoteSession {
     pub runtime: RemoteRuntime,
@@ -35,6 +33,8 @@ pub(crate) struct RemoteRuntime {
     pub meta_cache: BTreeMap<String, Value>,
     pub data_dir: PathBuf,
     pub workspace: u64,
+    pub local_automations_db: PathBuf,
+    pub local_automations_incarnation: u64,
 }
 
 impl RemoteRuntime {
@@ -46,9 +46,9 @@ impl RemoteRuntime {
         self.rev.fetch_max(rev, Ordering::Relaxed);
     }
 
-    /// Fetch a complete snapshot and decode it into a clean in-memory store.
-    /// Used by idle cross-device refresh; the disposable SQLite file is removed
-    /// before returning.
+    /// Fetch a complete snapshot and decode it into a clean in-memory store
+    /// containing only remote ordinary research. Used by idle cross-device
+    /// refresh; the disposable SQLite file is removed before returning.
     pub(crate) fn hydrate_from_server(
         &self,
     ) -> Result<(u64, Store, BTreeMap<String, Value>), String> {
@@ -74,10 +74,12 @@ fn decode_remote_bootstrap(
         .and_then(Value::as_u64)
         .ok_or("Remote bootstrap did not include server_rev.")?;
     merge_local_settings(bootstrap, data_dir);
-    let meta_cache = bootstrap_meta(bootstrap);
+    let meta_cache = filter_bootstrap_meta(bootstrap, bootstrap_meta(bootstrap));
     let mut store =
         crate::sqlite_v4::store_from_remote_bootstrap(data_dir, temporary, bootstrap)?;
+    store.strip_automation_data();
     crate::persistence_live::normalize_loaded(&mut store)?;
+    let store = store.into_durably_saved();
     Ok((rev, store, meta_cache))
 }
 
@@ -91,8 +93,16 @@ pub(crate) fn open_session(mut config: RemoteConfig) -> Result<RemoteSession, St
     std::fs::create_dir_all(data_dir.join("cache"))
         .map_err(|error| format!("Cannot create remote workspace cache: {error}"))?;
     let temporary = data_dir.join("cache/remote-bootstrap.sqlite3");
-    let (expected_rev, mut store, meta_cache) =
+    let (expected_rev, remote_store, meta_cache) =
         decode_remote_bootstrap(&data_dir, &temporary, &mut bootstrap)?;
+    let local_db_path = data_dir.join("automations.sqlite3");
+    let (local_db, local_incarnation) =
+        crate::sqlite_v4::SqliteV4::open_or_create_local_automations(&local_db_path, &data_dir)?;
+    let local_store = local_db.load_store_lazy()?;
+    drop(local_db);
+    let mut store = Store::merge_local_automations(remote_store, &local_store)?;
+    crate::persistence_live::normalize_loaded(&mut store)?;
+    let mut store = store.into_durably_saved();
     store.set_remote_device_id(config.device_id, config.id_epoch_ms);
     let workspace = synthetic_workspace();
     configure_attachments(api.clone(), data_dir.join("cache/attachments"))?;
@@ -105,6 +115,8 @@ pub(crate) fn open_session(mut config: RemoteConfig) -> Result<RemoteSession, St
             meta_cache,
             data_dir,
             workspace,
+            local_automations_db: local_db_path,
+            local_automations_incarnation: local_incarnation,
         },
         store,
     })
@@ -275,6 +287,81 @@ fn bootstrap_meta(bootstrap: &Value) -> BTreeMap<String, Value> {
     meta
 }
 
+fn filter_bootstrap_meta(
+    bootstrap: &Value,
+    mut meta: BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut auto_projects = BTreeSet::new();
+    if let Some(rows) = bootstrap.get("projects").and_then(Value::as_array) {
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_u64);
+            let is_auto = row.get("kind").and_then(Value::as_str) == Some("automation")
+                || row
+                    .get("payload")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|val| val.get("kind").and_then(Value::as_str).map(str::to_owned))
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("automation"));
+            if is_auto && let Some(id) = id {
+                auto_projects.insert(id);
+            }
+        }
+    }
+    let mut auto_topics = BTreeSet::new();
+    if let Some(rows) = bootstrap.get("topics").and_then(Value::as_array) {
+        for row in rows {
+            let Some(payload) = row
+                .get("payload")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            else {
+                continue;
+            };
+            let is_auto = payload
+                .get("automation_id")
+                .is_some_and(|value| !value.is_null())
+                || payload
+                    .get("project_id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|pid| auto_projects.contains(&pid));
+            if is_auto && let Some(id) = payload.get("id").and_then(Value::as_u64) {
+                auto_topics.insert(id);
+            }
+        }
+    }
+    if let Some(Value::Array(items)) = meta.get_mut("research_requests") {
+        items.retain(|item| {
+            let has_auto = item
+                .get("automation_id")
+                .is_some_and(|value| !value.is_null());
+            let in_auto_project = item
+                .get("project_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|pid| auto_projects.contains(&pid));
+            !has_auto && !in_auto_project
+        });
+    }
+    if let Some(Value::Array(items)) = meta.get_mut("publications") {
+        items.retain(|item| {
+            !item
+                .get("topic")
+                .and_then(Value::as_u64)
+                .is_some_and(|tid| auto_topics.contains(&tid))
+        });
+    }
+    if let Some(Value::Array(items)) = meta.get_mut("notification_jobs") {
+        items.retain(|item| {
+            let has_occ = item.get("occurrence").is_some_and(|value| !value.is_null());
+            let in_auto_topic = item
+                .get("topic")
+                .and_then(Value::as_u64)
+                .is_some_and(|tid| auto_topics.contains(&tid));
+            !has_occ && !in_auto_topic
+        });
+    }
+    meta
+}
+
 fn bootstrap_table_values(bootstrap: &Value, table: &str) -> Option<Vec<Value>> {
     let rows = bootstrap.get(table)?.as_array()?;
     let mut rows = rows.iter().collect::<Vec<_>>();
@@ -307,6 +394,14 @@ pub(crate) struct RemoteStorage {
     client_seq: u64,
     client_nonce: u64,
     client_generations: BTreeMap<u64, u64>,
+    local_db: Option<crate::sqlite_v4::SqliteV4>,
+    local_keys: BTreeSet<EntityKey>,
+    local_automation_projects: BTreeSet<u64>,
+    local_automation_topics: BTreeSet<u64>,
+    local_automation_requests: BTreeSet<u64>,
+    local_automation_tasks: BTreeSet<u64>,
+    local_publications: Option<Value>,
+    local_notification_jobs: Option<Value>,
 }
 
 trait CommitTransport {
@@ -342,7 +437,69 @@ impl RemoteStorage {
             client_seq: 0,
             client_nonce,
             client_generations: BTreeMap::new(),
+            local_db: None,
+            local_keys: BTreeSet::new(),
+            local_automation_projects: BTreeSet::new(),
+            local_automation_topics: BTreeSet::new(),
+            local_automation_requests: BTreeSet::new(),
+            local_automation_tasks: BTreeSet::new(),
+            local_publications: None,
+            local_notification_jobs: None,
         }
+    }
+
+    pub(crate) fn attach_local_automations(
+        &mut self,
+        database: crate::sqlite_v4::SqliteV4,
+    ) -> Result<(), String> {
+        let local = database.load_store_lazy()?;
+        self.local_keys.clear();
+        self.local_automation_projects.clear();
+        self.local_automation_topics.clear();
+        self.local_automation_requests.clear();
+        self.local_automation_tasks.clear();
+        for project in local.projects() {
+            if project.kind == ProjectKind::Automation {
+                self.local_automation_projects.insert(project.id);
+                self.local_keys.insert(EntityKey::Project(project.id));
+            }
+        }
+        for topic in local.topics() {
+            if local.topic_is_automation_owned(topic) {
+                self.local_automation_topics.insert(topic.id);
+                self.local_keys.insert(EntityKey::Topic(topic.id));
+            }
+        }
+        for request in local.research_requests() {
+            if local.request_is_automation_owned(request) {
+                self.local_automation_requests.insert(request.id);
+                self.local_keys
+                    .insert(EntityKey::ResearchRequest(request.id));
+            }
+        }
+        for task in local.tasks() {
+            if local.task_is_automation_owned(task) {
+                self.local_automation_tasks.insert(task.id);
+                self.local_keys.insert(EntityKey::Task(task.id));
+            }
+        }
+        for run in local.runs() {
+            if local.run_is_automation_owned(run) {
+                self.local_keys.insert(EntityKey::Run(run.id));
+            }
+        }
+        for automation in local.automations() {
+            self.local_keys.insert(EntityKey::Automation(automation.id));
+        }
+        for occurrence in local.all_occurrences() {
+            self.local_keys.insert(EntityKey::Occurrence(occurrence.id));
+        }
+        self.local_publications =
+            Some(serde_json::to_value(local.publications()).map_err(|e| e.to_string())?);
+        self.local_notification_jobs =
+            Some(serde_json::to_value(local.notification_jobs()).map_err(|e| e.to_string())?);
+        self.local_db = Some(database);
+        Ok(())
     }
 
     fn client_generation(&mut self, generation: u64) -> u64 {
@@ -379,7 +536,7 @@ impl RemoteStorage {
             })?;
         self.expected_rev = latest;
         self.rev.fetch_max(latest, Ordering::Relaxed);
-        self.meta_cache = bootstrap_meta(&bootstrap);
+        self.meta_cache = filter_bootstrap_meta(&bootstrap, bootstrap_meta(&bootstrap));
         Ok(())
     }
 
@@ -414,17 +571,299 @@ impl RemoteStorage {
     }
 }
 
-impl CommitSink for RemoteStorage {
-    fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
-        if group.workspace() != self.workspace {
-            return Err("remote storage workspace identity changed".into());
+struct HybridPartition {
+    remote_changes: Vec<EntityChange>,
+    remote_metadata: Vec<MetadataDelta>,
+    local_changes: Vec<EntityChange>,
+    local_metadata: Vec<MetadataDelta>,
+    next_keys: BTreeSet<EntityKey>,
+    next_projects: BTreeSet<u64>,
+    next_topics: BTreeSet<u64>,
+    next_requests: BTreeSet<u64>,
+    next_tasks: BTreeSet<u64>,
+    next_local_publications: Option<Value>,
+    next_local_notification_jobs: Option<Value>,
+}
+
+impl RemoteStorage {
+    fn partition_group(&self, group: &StagedGroup) -> Result<HybridPartition, String> {
+        let mut next_keys = self.local_keys.clone();
+        let mut next_projects = self.local_automation_projects.clone();
+        let mut next_topics = self.local_automation_topics.clone();
+        let mut next_requests = self.local_automation_requests.clone();
+        let mut next_tasks = self.local_automation_tasks.clone();
+
+        // Pass 1A: discover automation projects before dependent rows because
+        // `pending_entity_changes` emits tasks prior to projects/topics.
+        for change in group.changes() {
+            if let EntityChange::Upsert(EntityPayload::Project(project)) = change
+                && project.kind == ProjectKind::Automation
+            {
+                next_projects.insert(project.id);
+                next_keys.insert(EntityKey::Project(project.id));
+            }
         }
+        // Pass 1B: register automation-owned topics, requests, and tasks.
+        for change in group.changes() {
+            if let EntityChange::Upsert(EntityPayload::Topic(topic)) = change
+                && (topic.automation_id.is_some() || next_projects.contains(&topic.project_id))
+            {
+                next_topics.insert(topic.id);
+                next_keys.insert(EntityKey::Topic(topic.id));
+            }
+        }
+        for change in group.changes() {
+            match change {
+                EntityChange::Upsert(EntityPayload::ResearchRequest(request))
+                | EntityChange::EnsureResearchRequest(request) => {
+                    if request.automation_id.is_some()
+                        || next_projects.contains(&request.project_id)
+                        || request
+                            .topic_id
+                            .is_some_and(|tid| next_topics.contains(&tid))
+                    {
+                        next_requests.insert(request.id);
+                        next_keys.insert(EntityKey::ResearchRequest(request.id));
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Task(task)) => {
+                    if task.automation_id.is_some()
+                        || next_projects.contains(&task.project_id)
+                        || task.topic_id.is_some_and(|tid| next_topics.contains(&tid))
+                    {
+                        next_tasks.insert(task.id);
+                        next_keys.insert(EntityKey::Task(task.id));
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Run(run)) => {
+                    if let Some(owner) = run.planning_owner.as_ref()
+                        && (owner.automation_id.is_some()
+                            || run
+                                .project_plan
+                                .is_some_and(|pid| next_projects.contains(&pid)))
+                    {
+                        next_requests.insert(owner.request_id);
+                        next_keys.insert(EntityKey::ResearchRequest(owner.request_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Partition metadata using pre-deletion `next_topics` so any publication
+        // or notification job tied to a topic deleted in the same group still
+        // stays scoped to local automations.
+        let mut remote_metadata = Vec::new();
+        let mut local_metadata = Vec::new();
+        let mut next_local_publications = self.local_publications.clone();
+        let mut next_local_notification_jobs = self.local_notification_jobs.clone();
+        for delta in group.metadata() {
+            match delta {
+                MetadataDelta::Publications(all_pubs) => {
+                    let local_pubs: Vec<_> = all_pubs
+                        .iter()
+                        .filter(|publication| next_topics.contains(&publication.topic))
+                        .cloned()
+                        .collect();
+                    let remote_pubs: Vec<_> = all_pubs
+                        .iter()
+                        .filter(|publication| !next_topics.contains(&publication.topic))
+                        .cloned()
+                        .collect();
+                    let local_val = serde_json::to_value(&local_pubs).map_err(|e| e.to_string())?;
+                    let empty_array = json!([]);
+                    if self.local_publications.as_ref().unwrap_or(&empty_array) != &local_val {
+                        next_local_publications = Some(local_val);
+                        local_metadata.push(MetadataDelta::Publications(local_pubs));
+                    }
+                    let remote_val =
+                        serde_json::to_value(&remote_pubs).map_err(|e| e.to_string())?;
+                    if self.meta_cache.get("publications").unwrap_or(&empty_array) != &remote_val {
+                        remote_metadata.push(MetadataDelta::Publications(remote_pubs));
+                    }
+                }
+                MetadataDelta::NotificationJobs(all_jobs) => {
+                    let local_jobs: Vec<_> = all_jobs
+                        .iter()
+                        .filter(|job| {
+                            job.occurrence.is_some() || next_topics.contains(&job.topic)
+                        })
+                        .cloned()
+                        .collect();
+                    let remote_jobs: Vec<_> = all_jobs
+                        .iter()
+                        .filter(|job| {
+                            job.occurrence.is_none() && !next_topics.contains(&job.topic)
+                        })
+                        .cloned()
+                        .collect();
+                    let local_val = serde_json::to_value(&local_jobs).map_err(|e| e.to_string())?;
+                    let empty_array = json!([]);
+                    if self.local_notification_jobs.as_ref().unwrap_or(&empty_array) != &local_val {
+                        next_local_notification_jobs = Some(local_val);
+                        local_metadata.push(MetadataDelta::NotificationJobs(local_jobs));
+                    }
+                    let remote_val =
+                        serde_json::to_value(&remote_jobs).map_err(|e| e.to_string())?;
+                    if self
+                        .meta_cache
+                        .get("notification_jobs")
+                        .unwrap_or(&empty_array)
+                        != &remote_val
+                    {
+                        remote_metadata.push(MetadataDelta::NotificationJobs(remote_jobs));
+                    }
+                }
+                MetadataDelta::AutomationSchemaVersion(_)
+                | MetadataDelta::MaxConcurrentAutomations(_)
+                | MetadataDelta::RecoverySnapshot(_)
+                | MetadataDelta::NextId(_)
+                | MetadataDelta::RunIdFloor(_) => {
+                    local_metadata.push(delta.clone());
+                }
+                _ => {
+                    remote_metadata.push(delta.clone());
+                }
+            }
+        }
+
+        // Pass 2: route entity changes and record deletions after metadata split.
+        let mut remote_changes = Vec::new();
+        let mut local_changes = Vec::new();
+        let mut deleted_keys = Vec::new();
+        for change in group.changes() {
+            match change {
+                EntityChange::Upsert(EntityPayload::Automation(definition)) => {
+                    next_keys.insert(EntityKey::Automation(definition.id));
+                    local_changes.push(change.clone());
+                }
+                EntityChange::Upsert(EntityPayload::Occurrence(occurrence)) => {
+                    next_keys.insert(EntityKey::Occurrence(occurrence.id));
+                    local_changes.push(change.clone());
+                }
+                EntityChange::Upsert(EntityPayload::Project(project)) => {
+                    if project.kind == ProjectKind::Automation {
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Topic(topic)) => {
+                    if next_topics.contains(&topic.id) {
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::ResearchRequest(request))
+                | EntityChange::EnsureResearchRequest(request) => {
+                    if next_requests.contains(&request.id) {
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Task(task)) => {
+                    if next_tasks.contains(&task.id) {
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Run(run)) => {
+                    let is_local = run.automation_occurrence_id.is_some()
+                        || run.planning_owner.as_ref().is_some_and(|owner| {
+                            owner.automation_id.is_some()
+                                || next_requests.contains(&owner.request_id)
+                        })
+                        || run
+                            .project_plan
+                            .is_some_and(|pid| next_projects.contains(&pid))
+                        || next_tasks.contains(&run.task_id);
+                    if is_local {
+                        next_keys.insert(EntityKey::Run(run.id));
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Upsert(EntityPayload::Policy(_)) => {
+                    remote_changes.push(change.clone());
+                }
+                EntityChange::PlanRequestMapping { request_id, .. } => {
+                    if next_requests.contains(request_id) {
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+                EntityChange::Delete(key) => {
+                    if next_keys.contains(key)
+                        || matches!(key, EntityKey::Automation(_) | EntityKey::Occurrence(_))
+                    {
+                        deleted_keys.push(*key);
+                        local_changes.push(change.clone());
+                    } else {
+                        remote_changes.push(change.clone());
+                    }
+                }
+            }
+        }
+        for key in deleted_keys {
+            next_keys.remove(&key);
+            match key {
+                EntityKey::Project(id) => {
+                    next_projects.remove(&id);
+                }
+                EntityKey::Topic(id) => {
+                    next_topics.remove(&id);
+                }
+                EntityKey::ResearchRequest(id) => {
+                    next_requests.remove(&id);
+                }
+                EntityKey::Task(id) => {
+                    next_tasks.remove(&id);
+                }
+                _ => {}
+            }
+        }
+
+        Ok(HybridPartition {
+            remote_changes,
+            remote_metadata,
+            local_changes,
+            local_metadata,
+            next_keys,
+            next_projects,
+            next_topics,
+            next_requests,
+            next_tasks,
+            next_local_publications,
+            next_local_notification_jobs,
+        })
+    }
+
+    fn commit_remote_payload(
+        &mut self,
+        group: &StagedGroup,
+        remote_changes: &[EntityChange],
+        remote_metadata: &[MetadataDelta],
+    ) -> Result<(), String> {
         // Build the payload exactly once. Rebuilding it after a 409 would
         // recompute collection deletions against the peer's refreshed state
         // and could delete rows another device just created.
         let mut cache = self.meta_cache.clone();
-        let (mut changes, deletions, metadata) =
-            group_payload(group, &self.root, &mut cache, self.expected_rev + 1)?;
+        let (mut changes, deletions, metadata) = group_payload_parts(
+            remote_changes,
+            remote_metadata,
+            &self.root,
+            &mut cache,
+            self.expected_rev + 1,
+        )?;
+        if changes.is_empty() && deletions.is_empty() && metadata.is_empty() {
+            self.meta_cache = cache;
+            return Ok(());
+        }
         let client_gen = self.client_generation(group.generation());
         let mut conflicted = false;
         loop {
@@ -465,8 +904,51 @@ impl CommitSink for RemoteStorage {
     }
 }
 
-fn group_payload(
-    group: &StagedGroup,
+impl CommitSink for RemoteStorage {
+    fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
+        if group.workspace() != self.workspace {
+            return Err("remote storage workspace identity changed".into());
+        }
+        if self.local_db.is_none() {
+            return self.commit_remote_payload(group, group.changes(), group.metadata());
+        }
+        let partition = self.partition_group(group)?;
+        self.commit_remote_payload(
+            group,
+            &partition.remote_changes,
+            &partition.remote_metadata,
+        )?;
+        if !partition.local_changes.is_empty() || !partition.local_metadata.is_empty() {
+            let dedup_key = format!(
+                "hybrid:{}:{}:{}",
+                group.workspace(),
+                group.generation(),
+                crate::sqlite_v4::SqliteV4::group_intent_hash(group)?
+            );
+            let local_db = self
+                .local_db
+                .as_mut()
+                .expect("checked local_db is present");
+            local_db.commit_hybrid_local(
+                &partition.local_changes,
+                &partition.local_metadata,
+                &dedup_key,
+            )?;
+        }
+        self.local_keys = partition.next_keys;
+        self.local_automation_projects = partition.next_projects;
+        self.local_automation_topics = partition.next_topics;
+        self.local_automation_requests = partition.next_requests;
+        self.local_automation_tasks = partition.next_tasks;
+        self.local_publications = partition.next_local_publications;
+        self.local_notification_jobs = partition.next_local_notification_jobs;
+        Ok(())
+    }
+}
+
+fn group_payload_parts(
+    changes_in: &[EntityChange],
+    metadata_in: &[MetadataDelta],
     root: &Path,
     meta_cache: &mut BTreeMap<String, Value>,
     activity_seq: u64,
@@ -474,7 +956,7 @@ fn group_payload(
     let mut changes = Vec::new();
     let mut deletions = Vec::new();
     let mut metadata = Vec::new();
-    for change in group.changes() {
+    for change in changes_in {
         match change {
             EntityChange::Upsert(payload) => {
                 if let EntityPayload::ResearchRequest(request) = payload {
@@ -522,7 +1004,7 @@ fn group_payload(
             }
         }
     }
-    for delta in group.metadata() {
+    for delta in metadata_in {
         let value = crate::sqlite_v4::metadata_value(delta)?;
         if let MetadataDelta::Publications(publications) = delta {
             let previous = meta_cache
@@ -831,45 +1313,6 @@ fn key_value(key: EntityKey) -> Value {
         | EntityKey::Occurrence(id) => json!(id),
         EntityKey::Policy(stage) => json!(stage),
     }
-}
-
-pub(crate) fn acquire_scheduled_lease(
-    api: &RemoteApi,
-    device_id: u32,
-    automation_id: u64,
-    trigger_key: &str,
-) -> Result<bool, String> {
-    let response = api
-        .acquire_lease(automation_id, trigger_key, device_id, LEASE_TTL_SEC)
-        .map_err(|error| error.to_string())?;
-    Ok(response
-        .get("acquired")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
-}
-
-pub(crate) fn renew_scheduled_lease(
-    api: &RemoteApi,
-    device_id: u32,
-    automation_id: u64,
-    trigger_key: &str,
-) -> Result<bool, String> {
-    let response = api
-        .renew_lease(automation_id, trigger_key, device_id, LEASE_TTL_SEC)
-        .map_err(|error| error.to_string())?;
-    Ok(response
-        .get("renewed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
-}
-
-pub(crate) fn release_scheduled_lease(
-    api: &RemoteApi,
-    device_id: u32,
-    automation_id: u64,
-    trigger_key: &str,
-) {
-    let _ = api.release_lease(automation_id, trigger_key, device_id);
 }
 
 #[derive(Clone)]
@@ -1280,6 +1723,21 @@ mod tests {
         }
     }
 
+    fn group_payload(
+        group: &StagedGroup,
+        root: &Path,
+        meta_cache: &mut BTreeMap<String, Value>,
+        activity_seq: u64,
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
+        group_payload_parts(
+            group.changes(),
+            group.metadata(),
+            root,
+            meta_cache,
+            activity_seq,
+        )
+    }
+
     fn fake_storage(
         state: Arc<std::sync::Mutex<FakeState>>,
         expected_rev: u64,
@@ -1296,6 +1754,14 @@ mod tests {
             client_seq: 0,
             client_nonce: 1,
             client_generations: BTreeMap::new(),
+            local_db: None,
+            local_keys: BTreeSet::new(),
+            local_automation_projects: BTreeSet::new(),
+            local_automation_topics: BTreeSet::new(),
+            local_automation_requests: BTreeSet::new(),
+            local_automation_tasks: BTreeSet::new(),
+            local_publications: None,
+            local_notification_jobs: None,
         }
     }
 
@@ -1505,21 +1971,41 @@ mod tests {
         assert!(!session.store.projects().is_empty());
         assert!(!session.store.tasks().is_empty());
         let bootstrap = session.runtime.api.bootstrap().unwrap();
-        let table_len = |key: &str| {
-            bootstrap
-                .get(key)
+        let filtered_meta = filter_bootstrap_meta(&bootstrap, bootstrap_meta(&bootstrap));
+        let non_auto_topics = session
+            .store
+            .topics()
+            .iter()
+            .filter(|topic| !session.store.topic_is_automation_owned(topic))
+            .count();
+        let non_auto_requests = session
+            .store
+            .research_requests()
+            .iter()
+            .filter(|request| !session.store.request_is_automation_owned(request))
+            .count();
+        let non_auto_pubs = session
+            .store
+            .publications()
+            .iter()
+            .filter(|publication| !session.store.publication_is_automation_owned(publication))
+            .count();
+        assert!(non_auto_topics <= bootstrap.get("topics").and_then(Value::as_array).map(Vec::len).unwrap_or(0));
+        assert_eq!(
+            non_auto_requests,
+            filtered_meta
+                .get("research_requests")
                 .and_then(Value::as_array)
                 .map(Vec::len)
                 .unwrap_or(0)
-        };
-        assert_eq!(session.store.topics().len(), table_len("topics"));
-        assert_eq!(
-            session.store.research_requests().len(),
-            table_len("research_requests")
         );
         assert_eq!(
-            session.store.publications().len(),
-            table_len("publications")
+            non_auto_pubs,
+            filtered_meta
+                .get("publications")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
         );
         println!(
             "remote bootstrap: rev={} projects={} topics={} requests={} publications={} tasks={} runs={} automations={}",
@@ -1544,10 +2030,34 @@ mod tests {
         let known_rev = session.runtime.rev();
         let (server_rev, store, _) = session.runtime.hydrate_from_server().unwrap();
         assert!(server_rev >= known_rev);
-        assert_eq!(store.projects().len(), session.store.projects().len());
-        assert_eq!(store.tasks().len(), session.store.tasks().len());
-        assert_eq!(store.runs().len(), session.store.runs().len());
-        assert_eq!(store.automations().len(), session.store.automations().len());
+        assert!(store.automations().is_empty());
+        assert_eq!(
+            store.projects().len(),
+            session
+                .store
+                .projects()
+                .iter()
+                .filter(|project| project.kind != ProjectKind::Automation)
+                .count()
+        );
+        assert_eq!(
+            store.tasks().len(),
+            session
+                .store
+                .tasks()
+                .iter()
+                .filter(|task| !session.store.task_is_automation_owned(task))
+                .count()
+        );
+        assert_eq!(
+            store.runs().len(),
+            session
+                .store
+                .runs()
+                .iter()
+                .filter(|run| !session.store.run_is_automation_owned(run))
+                .count()
+        );
         println!("remote refresh: rev {known_rev} -> {server_rev}");
     }
 
@@ -1559,7 +2069,13 @@ mod tests {
             .expect("remote-config.json");
         let session = open_session(config).unwrap();
         let before = session.runtime.rev();
-        let task = session.store.tasks().first().cloned().expect("task");
+        let task = session
+            .store
+            .tasks()
+            .iter()
+            .find(|task| !session.store.task_is_automation_owned(task))
+            .cloned()
+            .expect("ordinary task");
         let mut journal = ChangeJournal::resume(session.runtime.workspace, 0);
         let group = journal
             .stage(vec![EntityChange::Upsert(EntityPayload::Task(
@@ -1684,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_remote_bootstrap_preserves_peer_active_runs_and_occurrences() {
+    fn decode_remote_bootstrap_strips_automations_and_preserves_peer_active_research_runs() {
         use crate::automation::{
             AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
             AutomationPolicy, AutomationShape, DefinitionStatus, OccurrenceStatus, TimeWindow,
@@ -1703,19 +2219,27 @@ mod tests {
         std::fs::create_dir_all(dir.join("cache")).unwrap();
         let mut seed = Store::empty();
         let project_id = seed.projects()[0].id;
-        let task_id = seed
-            .create_task("T", project_id, crate::domain::Stage::InProgress, None)
+        let auto_project_id = seed
+            .ensure_automation_project(dir.join("automations").display().to_string())
             .unwrap();
-        let run_id = 10;
+        let research_task_id = seed
+            .create_task("Research Task", project_id, crate::domain::Stage::InProgress, None)
+            .unwrap();
+        let auto_task_id = seed
+            .create_task("Auto Task", auto_project_id, crate::domain::Stage::InProgress, None)
+            .unwrap();
+        seed.task_mut(auto_task_id).unwrap().automation_id = Some(5);
+        let research_run_id = 10;
+        let auto_run_id = 11;
         seed.push_run(crate::domain::AgentRun {
-            automation_occurrence_id: Some(77),
+            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
             retry_not_before: None,
             project_plan: None,
-            id: run_id,
-            task_title: "T".into(),
+            id: research_run_id,
+            task_title: "Research Task".into(),
             directory: dir.display().to_string(),
             prompt: "p".into(),
             started_at: "2026-12-01T00:00:00Z".into(),
@@ -1724,7 +2248,36 @@ mod tests {
             ended_at: None,
             session_id: Some("sess-a".into()),
             exit_code: None,
-            task_id,
+            task_id: research_task_id,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: crate::domain::Stage::InProgress,
+            status: "Running".into(),
+            logs: Vec::new(),
+            output: String::new(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Collect),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        });
+        seed.push_run(crate::domain::AgentRun {
+            automation_occurrence_id: Some(77),
+            planning_owner: None,
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: None,
+            id: auto_run_id,
+            task_title: "Auto Task".into(),
+            directory: dir.display().to_string(),
+            prompt: "p".into(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: None,
+            session_id: Some("sess-b".into()),
+            exit_code: None,
+            task_id: auto_task_id,
             agent: "opencode".into(),
             model: "m".into(),
             stage: crate::domain::Stage::InProgress,
@@ -1740,7 +2293,7 @@ mod tests {
         let definition = AutomationDefinition {
             id: 5,
             version: 1,
-            project_id,
+            project_id: auto_project_id,
             shape: AutomationShape::Research,
             name: "Daily".into(),
             objective: "Track topic".into(),
@@ -1790,10 +2343,10 @@ mod tests {
             },
             status: OccurrenceStatus::Running,
             reason: None,
-            research_goal_id: Some(task_id),
-            research_goal_ids: vec![task_id],
+            research_goal_id: Some(auto_task_id),
+            research_goal_ids: vec![auto_task_id],
             research_topic_id: None,
-            run_ids: vec![run_id],
+            run_ids: vec![auto_run_id],
             final_run_id: None,
             unread: true,
             skipped_count: 0,
@@ -1806,12 +2359,20 @@ mod tests {
         let mut bootstrap = json!({
             "server_rev": 3,
             "meta": [],
-            "projects": [{
-                "position": 0,
-                "id": project_id,
-                "kind": "user",
-                "payload": serde_json::to_string(&seed.projects()[0]).unwrap(),
-            }],
+            "projects": [
+                {
+                    "position": 0,
+                    "id": project_id,
+                    "kind": "user",
+                    "payload": serde_json::to_string(&seed.projects()[0]).unwrap(),
+                },
+                {
+                    "position": 1,
+                    "id": auto_project_id,
+                    "kind": "automation",
+                    "payload": serde_json::to_string(&seed.projects()[1]).unwrap(),
+                }
+            ],
             "topics": [{
                 "position": 0,
                 "id": seed.topics()[0].id,
@@ -1819,21 +2380,33 @@ mod tests {
                 "payload": serde_json::to_string(&seed.topics()[0]).unwrap(),
             }],
             "research_requests": [],
-            "tasks": [{
-                "position": 0,
-                "id": task_id,
-                "project_id": project_id,
-                "topic_id": null,
-                "stage": "InProgress",
-                "archived": 0,
-                "automation_id": null,
-                "payload": serde_json::to_string(&seed.tasks()[0]).unwrap(),
-            }],
+            "tasks": [
+                {
+                    "position": 0,
+                    "id": research_task_id,
+                    "project_id": project_id,
+                    "topic_id": null,
+                    "stage": "InProgress",
+                    "archived": 0,
+                    "automation_id": null,
+                    "payload": serde_json::to_string(seed.task(research_task_id).unwrap()).unwrap(),
+                },
+                {
+                    "position": 1,
+                    "id": auto_task_id,
+                    "project_id": auto_project_id,
+                    "topic_id": null,
+                    "stage": "InProgress",
+                    "archived": 0,
+                    "automation_id": 5,
+                    "payload": serde_json::to_string(seed.task(auto_task_id).unwrap()).unwrap(),
+                }
+            ],
             "policies": [],
             "automations": [{
                 "position": 0,
                 "id": definition.id,
-                "project_id": project_id,
+                "project_id": auto_project_id,
                 "status": "enabled",
                 "updated_at": 100,
                 "payload": serde_json::to_string(&definition).unwrap(),
@@ -1857,28 +2430,625 @@ mod tests {
                 "snapshot_hash": "h77",
                 "payload": serde_json::to_string(&temp_occ).unwrap(),
             }],
-            "runs": [{
-                "position": 0,
-                "id": run_id,
-                "task_id": task_id,
-                "occurrence_id": 77,
-                "status": "Running",
-                "research_kind": "Execute",
-                "has_body": 0,
-                "body_bytes": 0,
-                "payload": serde_json::to_string(&seed.runs()[0]).unwrap(),
-            }],
+            "runs": [
+                {
+                    "position": 0,
+                    "id": research_run_id,
+                    "task_id": research_task_id,
+                    "occurrence_id": null,
+                    "status": "Running",
+                    "research_kind": "Collect",
+                    "has_body": 0,
+                    "body_bytes": 0,
+                    "payload": serde_json::to_string(&seed.runs()[0]).unwrap(),
+                },
+                {
+                    "position": 1,
+                    "id": auto_run_id,
+                    "task_id": auto_task_id,
+                    "occurrence_id": 77,
+                    "status": "Running",
+                    "research_kind": "Collect",
+                    "has_body": 0,
+                    "body_bytes": 0,
+                    "payload": serde_json::to_string(&seed.runs()[1]).unwrap(),
+                }
+            ],
             "publications": [],
         });
         let temp_db = dir.join("cache/remote-bootstrap.sqlite3");
         let (rev, decoded, _) = decode_remote_bootstrap(&dir, &temp_db, &mut bootstrap).unwrap();
         assert_eq!(rev, 3);
+        assert_eq!(decoded.runs().len(), 1);
+        assert_eq!(decoded.runs()[0].id, research_run_id);
         assert_eq!(decoded.runs()[0].status, "Running");
-        assert_eq!(
-            decoded.occurrence(77).unwrap().status,
-            OccurrenceStatus::Running
-        );
+        assert!(decoded.automations().is_empty());
+        assert!(decoded.all_occurrences().is_empty());
+        assert!(decoded.automation_project().is_none());
         assert!(!decoded.has_tracked_changes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_storage_routes_automations_locally_and_research_remotely() {
+        use crate::automation::{
+            AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
+            AutomationPolicy, AutomationShape, DefinitionStatus, OccurrenceStatus, TimeWindow,
+            TriggerSource,
+        };
+        use crate::automation_execution::build_template;
+        use crate::automation_schedule::{Schedule, ScheduleSpec};
+        use crate::domain::{AgentRun, PlanningOwner, Project, Stage, Task, Topic};
+        use crate::persistence_journal::ChangeJournal;
+        use crate::request_planning::ResearchRequest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "remote-storage-hybrid-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("automations.sqlite3");
+        let (local_db, local_incarnation) =
+            crate::sqlite_v4::SqliteV4::open_or_create_local_automations(&db_path, &dir).unwrap();
+
+        let state = Arc::new(std::sync::Mutex::new(FakeState::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            for rev in 2..=10 {
+                guard.responses.push_back(Ok(CommitResponse {
+                    server_rev: rev,
+                    already_durable: false,
+                }));
+            }
+        }
+        let mut storage = fake_storage(state.clone(), 1, BTreeMap::new());
+        storage.root = dir.clone();
+        storage.attach_local_automations(local_db).unwrap();
+
+        let mut journal = ChangeJournal::resume(7, 0);
+
+        // 1) Pure automation commit: automation project, definition, topic, task,
+        //    occurrence, run with body, local publication, notification job, and
+        //    NextId/RunIdFloor metadata -> ZERO remote commits!
+        let auto_proj = Project {
+            id: 500,
+            name: "Automations".into(),
+            key: "AUTO500".into(),
+            directory: dir.join("automations").display().to_string(),
+            research_brief: String::new(),
+            kind: ProjectKind::Automation,
+        };
+        let auto_topic = Topic {
+            id: 501,
+            project_id: 500,
+            name: "Daily Topic".into(),
+            archived: false,
+            replanned_from: None,
+            automation_id: Some(600),
+        };
+        let template = build_template("Check feed", "Summary").unwrap();
+        let auto_def = AutomationDefinition {
+            id: 600,
+            version: 1,
+            project_id: 500,
+            shape: AutomationShape::Research,
+            name: "Local Feed".into(),
+            objective: "Check feed".into(),
+            expected_result: "Summary".into(),
+            schedule: Schedule {
+                spec: ScheduleSpec::Daily {
+                    hour: 9,
+                    minute: 0,
+                },
+                timezone: "UTC".into(),
+            },
+            status: DefinitionStatus::Enabled,
+            template: Some(template.clone()),
+            plan_binding: None,
+            approval: None,
+            policy: AutomationPolicy::default(),
+            cursor: None,
+            anchor: None,
+            consecutive_failures: 0,
+            attention_reason: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let auto_task = Task {
+            id: 502,
+            created_at: String::new(),
+            title: "Auto Goal".into(),
+            description: String::new(),
+            project_id: 500,
+            topic_id: Some(501),
+            parent_id: None,
+            stage: Stage::Done,
+            labels: Vec::new(),
+            due_date: String::new(),
+            comments: Vec::new(),
+            attachments: Vec::new(),
+            activity: Vec::new(),
+            research: None,
+            approved_plan: None,
+            archived: false,
+            automation_id: Some(600),
+        };
+        let auto_req = ResearchRequest {
+            id: 503,
+            project_id: 500,
+            topic_id: Some(501),
+            automation_id: Some(600),
+            expected_result: None,
+            revision: 1,
+            provisional_topic_name: None,
+            input: "Plan".into(),
+            submitted_at: "2026-12-01T00:00:00Z".into(),
+            planning_run_id: Some(506),
+            goal_ids: vec![502],
+            brief: None,
+            understanding_required: false,
+            understanding: None,
+            understanding_confirmed: true,
+            understanding_feedback: String::new(),
+            understanding_source_signature: String::new(),
+            understanding_turns: Vec::new(),
+            understanding_draft: String::new(),
+        };
+        let auto_occ = AutomationOccurrence {
+            id: 504,
+            automation_id: 600,
+            definition_version: 1,
+            source: TriggerSource::Scheduled,
+            trigger_key: "scheduled:600:100".into(),
+            scheduled_for: Some(100),
+            requested_at: None,
+            actual_started_at: Some(100),
+            timezone: "UTC".into(),
+            reference_time: 100,
+            data_window: TimeWindow::unresolved("test"),
+            snapshot: AutomationOccurrenceSnapshot {
+                objective: "Check feed".into(),
+                expected_result: "Summary".into(),
+                shape: Some(AutomationShape::Research),
+                template,
+                models: std::array::from_fn(|_| "m".to_string()),
+                agents: Default::default(),
+                materials: Vec::new(),
+                policy: AutomationPolicy::default(),
+                approval_version: 1,
+                approval_signature: "sig".into(),
+            },
+            status: OccurrenceStatus::Succeeded,
+            reason: None,
+            research_goal_id: Some(502),
+            research_goal_ids: vec![502],
+            research_topic_id: Some(501),
+            run_ids: vec![505],
+            final_run_id: Some(505),
+            unread: true,
+            skipped_count: 0,
+            skipped_from: None,
+            skipped_to: None,
+            created_at: 100,
+            deadline_at: None,
+            retry_requested_at: None,
+        };
+        let auto_run = AgentRun {
+            automation_occurrence_id: Some(504),
+            planning_owner: None,
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: None,
+            id: 505,
+            task_title: "Auto Goal".into(),
+            directory: dir.join("automations").display().to_string(),
+            prompt: String::new(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: Some("2026-12-01T00:01:00Z".into()),
+            session_id: None,
+            exit_code: Some(0),
+            task_id: 502,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: Stage::Done,
+            status: "Succeeded".into(),
+            logs: Vec::new(),
+            output: "Local automation body".into(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Advise),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        };
+        let auto_plan_run = AgentRun {
+            automation_occurrence_id: None,
+            planning_owner: Some(PlanningOwner {
+                request_id: 503,
+                revision: 1,
+                automation_id: Some(600),
+            }),
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: Some(500),
+            id: 506,
+            task_title: "Plan".into(),
+            directory: dir.join("automations").display().to_string(),
+            prompt: "Plan prompt".into(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: Some("2026-12-01T00:00:10Z".into()),
+            session_id: None,
+            exit_code: Some(0),
+            task_id: 0,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: Stage::Done,
+            status: "Succeeded".into(),
+            logs: Vec::new(),
+            output: "Plan output".into(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Goal),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        };
+        let mut auto_pub = publication("pub-auto");
+        auto_pub.topic = 501;
+        let auto_job = crate::notification::NotificationJob {
+            id: "job-auto".into(),
+            topic: 501,
+            occurrence: Some(504),
+            status: "pending".into(),
+            title: "Auto done".into(),
+            summary: String::new(),
+            fingerprint: "fp-a".into(),
+            url: String::new(),
+            destination: String::new(),
+            attempts: 0,
+            sent_chunks: 0,
+            last_error: String::new(),
+            created_at: 100,
+            updated_at: 100,
+        };
+        let group1 = journal
+            .stage_with_metadata(
+                vec![
+                    EntityChange::Upsert(EntityPayload::Task(auto_task)),
+                    EntityChange::Upsert(EntityPayload::Project(auto_proj)),
+                    EntityChange::Upsert(EntityPayload::Topic(auto_topic)),
+                    EntityChange::EnsureResearchRequest(auto_req),
+                    EntityChange::Upsert(EntityPayload::Run(auto_run)),
+                    EntityChange::Upsert(EntityPayload::Automation(auto_def)),
+                    EntityChange::Upsert(EntityPayload::Occurrence(auto_occ)),
+                ],
+                vec![
+                    MetadataDelta::NextId(900),
+                    MetadataDelta::RunIdFloor(901),
+                    MetadataDelta::MaxConcurrentAutomations(3),
+                    MetadataDelta::Publications(vec![auto_pub.clone()]),
+                    MetadataDelta::NotificationJobs(vec![auto_job.clone()]),
+                ],
+                vec![],
+            )
+            .unwrap();
+        storage.commit(&group1).unwrap();
+        assert_eq!(state.lock().unwrap().commits.len(), 0);
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 1);
+        let loaded_local = reader_db.load_store().unwrap();
+        assert_eq!(loaded_local.automations().len(), 1);
+        assert_eq!(loaded_local.all_occurrences().len(), 1);
+        assert_eq!(loaded_local.research_requests().len(), 1);
+        assert_eq!(loaded_local.research_requests()[0].id, 503);
+        assert_eq!(loaded_local.publications().len(), 1);
+        assert_eq!(loaded_local.notification_jobs().len(), 1);
+        assert_eq!(
+            loaded_local
+                .runs()
+                .iter()
+                .find(|r| r.id == 505)
+                .unwrap()
+                .output,
+            "Local automation body"
+        );
+        drop(reader_db);
+
+        // 1b) Automation planning runs & `PlanRequestMapping` (both for an
+        //     already-known automation request and for a request only identified
+        //     by its planning run in the same group) -> STILL ZERO remote commits!
+        let mut auto_plan_run_2 = auto_plan_run.clone();
+        auto_plan_run_2.id = 507;
+        auto_plan_run_2.planning_owner = Some(PlanningOwner {
+            request_id: 508,
+            revision: 1,
+            automation_id: Some(600),
+        });
+        let group1b = journal
+            .stage(vec![
+                EntityChange::PlanRequestMapping {
+                    request_id: 503,
+                    revision: 1,
+                    run_id: 506,
+                },
+                EntityChange::Upsert(EntityPayload::Run(auto_plan_run)),
+                EntityChange::PlanRequestMapping {
+                    request_id: 508,
+                    revision: 1,
+                    run_id: 507,
+                },
+                EntityChange::Upsert(EntityPayload::Run(auto_plan_run_2)),
+            ])
+            .unwrap();
+        storage.commit(&group1b).unwrap();
+        assert_eq!(state.lock().unwrap().commits.len(), 0);
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 2);
+        drop(reader_db);
+
+        // 2) Pure ordinary Research commit: remote only, ZERO local SQLite commits!
+        let user_proj = Project {
+            id: 1,
+            name: "Research".into(),
+            key: "RES1".into(),
+            directory: dir.join("projects/project-1").display().to_string(),
+            research_brief: String::new(),
+            kind: ProjectKind::User,
+        };
+        let user_topic = Topic {
+            id: 2,
+            project_id: 1,
+            name: "Topic".into(),
+            archived: false,
+            replanned_from: None,
+            automation_id: None,
+        };
+        let user_task = Task {
+            id: 3,
+            created_at: String::new(),
+            title: "Research Goal".into(),
+            description: String::new(),
+            project_id: 1,
+            topic_id: Some(2),
+            parent_id: None,
+            stage: Stage::Done,
+            labels: Vec::new(),
+            due_date: String::new(),
+            comments: Vec::new(),
+            attachments: Vec::new(),
+            activity: Vec::new(),
+            research: None,
+            approved_plan: None,
+            archived: false,
+            automation_id: None,
+        };
+        let user_req = ResearchRequest {
+            id: 4,
+            project_id: 1,
+            topic_id: Some(2),
+            automation_id: None,
+            expected_result: None,
+            revision: 1,
+            provisional_topic_name: None,
+            input: "Research plan".into(),
+            submitted_at: "2026-12-01T00:00:00Z".into(),
+            planning_run_id: Some(5),
+            goal_ids: vec![3],
+            brief: None,
+            understanding_required: false,
+            understanding: None,
+            understanding_confirmed: true,
+            understanding_feedback: String::new(),
+            understanding_source_signature: String::new(),
+            understanding_turns: Vec::new(),
+            understanding_draft: String::new(),
+        };
+        let user_run = AgentRun {
+            automation_occurrence_id: None,
+            planning_owner: None,
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: None,
+            id: 6,
+            task_title: "Research Goal".into(),
+            directory: dir.join("projects/project-1").display().to_string(),
+            prompt: String::new(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: Some("2026-12-01T00:01:00Z".into()),
+            session_id: None,
+            exit_code: Some(0),
+            task_id: 3,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: Stage::Done,
+            status: "Succeeded".into(),
+            logs: Vec::new(),
+            output: "Remote research body".into(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Advise),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        };
+        let mut user_pub = publication("pub-research");
+        user_pub.topic = 2;
+        let user_job = crate::notification::NotificationJob {
+            id: "job-research".into(),
+            topic: 2,
+            occurrence: None,
+            status: "pending".into(),
+            title: "Research done".into(),
+            summary: String::new(),
+            fingerprint: "fp-r".into(),
+            url: String::new(),
+            destination: String::new(),
+            attempts: 0,
+            sent_chunks: 0,
+            last_error: String::new(),
+            created_at: 100,
+            updated_at: 100,
+        };
+        let group2 = journal
+            .stage_with_metadata(
+                vec![
+                    EntityChange::Upsert(EntityPayload::Project(user_proj)),
+                    EntityChange::Upsert(EntityPayload::Topic(user_topic)),
+                    EntityChange::EnsureResearchRequest(user_req),
+                    EntityChange::Upsert(EntityPayload::Task(user_task)),
+                    EntityChange::Upsert(EntityPayload::Run(user_run)),
+                ],
+                vec![
+                    MetadataDelta::Publications(vec![auto_pub.clone(), user_pub.clone()]),
+                    MetadataDelta::NotificationJobs(vec![auto_job.clone(), user_job.clone()]),
+                ],
+                vec![],
+            )
+            .unwrap();
+        storage.commit(&group2).unwrap();
+        assert_eq!(state.lock().unwrap().commits.len(), 1);
+        {
+            let guard = state.lock().unwrap();
+            let remote_commit = &guard.commits[0];
+            let remote_tables: Vec<&str> = remote_commit["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["table"].as_str())
+                .collect();
+            assert!(remote_tables.contains(&"projects"));
+            assert!(remote_tables.contains(&"research_requests"));
+            assert!(remote_tables.contains(&"publications"));
+            assert!(!remote_tables.contains(&"automations"));
+            // Only the research publication went to remote, not the local automation publication.
+            let pub_rows: Vec<&str> = remote_commit["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["table"] == "publications")
+                .filter_map(|c| c["row"]["id"].as_str())
+                .collect();
+            assert_eq!(pub_rows, vec!["pub-research"]);
+        }
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 2);
+        drop(reader_db);
+
+        // 2b) Ordinary research `PlanRequestMapping` goes to remote metadata only.
+        let group2b = journal
+            .stage(vec![EntityChange::PlanRequestMapping {
+                request_id: 4,
+                revision: 1,
+                run_id: 5,
+            }])
+            .unwrap();
+        storage.commit(&group2b).unwrap();
+        assert_eq!(state.lock().unwrap().commits.len(), 2);
+        {
+            let guard = state.lock().unwrap();
+            let meta_keys: Vec<&str> = guard.commits[1]["metadata"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["key"].as_str())
+                .collect();
+            assert!(meta_keys.contains(&"request_plan:4:1"));
+        }
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 2);
+        drop(reader_db);
+
+        // 3) Mixed group with deletions + retry idempotency:
+        //    delete automation run 505 locally + delete research run 6 remotely.
+        //    First attempt returns transient 503 -> no local write yet; retry succeeds once.
+        state.lock().unwrap().responses.push_front(Err(RemoteError {
+            status: Some(503),
+            message: "unavailable".into(),
+        }));
+        let group3 = journal
+            .stage(vec![
+                EntityChange::Delete(EntityKey::Run(505)),
+                EntityChange::Delete(EntityKey::Run(6)),
+            ])
+            .unwrap();
+        assert!(storage.commit(&group3).is_err());
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 2);
+        drop(reader_db);
+
+        storage.commit(&group3).unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.commits.len(), 4);
+            assert_eq!(guard.commits[2]["client_gen"], guard.commits[3]["client_gen"]);
+            for attempt in [&guard.commits[2], &guard.commits[3]] {
+                let remote_dels: Vec<(&str, u64)> = attempt["deletions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|d| Some((d["table"].as_str()?, d["key"].as_u64()?)))
+                    .collect();
+                assert!(remote_dels.contains(&("runs", 6)));
+                assert!(!remote_dels.contains(&("runs", 505)));
+            }
+        }
+
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 3);
+        let after_del = reader_db.load_store().unwrap();
+        assert!(after_del.runs().iter().all(|r| r.id != 505));
+        assert!(after_del.runs().iter().any(|r| r.id == 506));
+        drop(reader_db);
+
+        // 4) Deleting remaining local automation task/topic/request produces ZERO remote commits.
+        let before_remote_commits = state.lock().unwrap().commits.len();
+        let group4 = journal
+            .stage(vec![
+                EntityChange::Delete(EntityKey::Task(502)),
+                EntityChange::Delete(EntityKey::Topic(501)),
+                EntityChange::Delete(EntityKey::ResearchRequest(503)),
+            ])
+            .unwrap();
+        storage.commit(&group4).unwrap();
+        assert_eq!(state.lock().unwrap().commits.len(), before_remote_commits);
+        let reader_db =
+            crate::sqlite_v4::SqliteV4::open(&db_path, &dir, local_incarnation).unwrap();
+        assert_eq!(reader_db.durable_generation().unwrap(), 4);
+        let final_local = reader_db.load_store().unwrap();
+        assert!(final_local.tasks().is_empty());
+        assert!(final_local.topics().is_empty());
+        assert!(final_local.research_requests().is_empty());
+        drop(reader_db);
+
+        // 5) Direct idempotency check on `SqliteV4::commit_hybrid_local`.
+        drop(storage);
+        let (mut reopened_local, _) =
+            crate::sqlite_v4::SqliteV4::open_or_create_local_automations(&db_path, &dir).unwrap();
+        let gen_a = reopened_local
+            .commit_hybrid_local(&[], &[MetadataDelta::NextId(1234)], "hybrid:dedup:test")
+            .unwrap();
+        let gen_b = reopened_local
+            .commit_hybrid_local(&[], &[MetadataDelta::NextId(1234)], "hybrid:dedup:test")
+            .unwrap();
+        assert_eq!(gen_a, 5);
+        assert_eq!(gen_b, 5);
+        assert_eq!(reopened_local.durable_generation().unwrap(), 5);
+        assert_eq!(reopened_local.load_store().unwrap().next_id(), 1234);
+        drop(reopened_local);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

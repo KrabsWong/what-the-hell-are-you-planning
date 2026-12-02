@@ -1221,6 +1221,384 @@ fn normalize_topics_keeps_topicless_quick_automation_tasks() {
     assert!(!store.has_tracked_changes());
 }
 
+fn hybrid_fixture_stores() -> (Store, Store) {
+    use crate::automation::{
+        AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
+        AutomationPolicy, AutomationShape, DefinitionStatus, OccurrenceStatus, TimeWindow,
+        TriggerSource,
+    };
+    use crate::automation_execution::build_template;
+    use crate::automation_schedule::{Schedule, ScheduleSpec};
+
+    let mut remote = Store::empty();
+    let user_proj = remote.projects()[0].id;
+    let user_topic = 101;
+    remote.push_topic(Topic {
+        id: user_topic,
+        project_id: user_proj,
+        name: "Ordinary Research".into(),
+        archived: false,
+        replanned_from: None,
+        automation_id: None,
+    });
+    let user_task = remote
+        .create_task_in_topic("User Goal", user_proj, Stage::InProgress, None, Some(user_topic))
+        .unwrap();
+    let user_req = ResearchRequest {
+        id: 201,
+        project_id: user_proj,
+        topic_id: Some(user_topic),
+        automation_id: None,
+        expected_result: None,
+        revision: 1,
+        provisional_topic_name: None,
+        input: "Research question".into(),
+        submitted_at: "2026-12-01T00:00:00Z".into(),
+        planning_run_id: None,
+        goal_ids: vec![user_task],
+        brief: None,
+        understanding_required: false,
+        understanding: None,
+        understanding_confirmed: true,
+        understanding_feedback: String::new(),
+        understanding_source_signature: String::new(),
+        understanding_turns: Vec::new(),
+        understanding_draft: String::new(),
+    };
+    remote.push_request(user_req);
+    remote.push_run(AgentRun {
+        automation_occurrence_id: None,
+        planning_owner: None,
+        deadline_at: None,
+        auto_retry_attempt: 0,
+        retry_not_before: None,
+        project_plan: None,
+        id: 301,
+        task_title: "User Goal".into(),
+        directory: "/tmp/research".into(),
+        prompt: "p".into(),
+        started_at: "2026-12-01T00:00:00Z".into(),
+        queued_at: String::new(),
+        workspace_source: None,
+        ended_at: None,
+        session_id: None,
+        exit_code: None,
+        task_id: user_task,
+        agent: "opencode".into(),
+        model: "m".into(),
+        stage: Stage::InProgress,
+        status: "Running".into(),
+        logs: Vec::new(),
+        output: String::new(),
+        attachments: Vec::new(),
+        research_kind: Some(crate::research::ResearchKind::Collect),
+        sources: Vec::new(),
+        input_signature: String::new(),
+    });
+    remote.push_publication(crate::report_publish::Publication {
+        id: "pub-remote".into(),
+        topic: user_topic,
+        fingerprint: "fp-r".into(),
+        config: Default::default(),
+        title: "Remote report".into(),
+        markdown: "# Remote".into(),
+        status: "Online".into(),
+        commit: None,
+        message: String::new(),
+        path_prefix: String::new(),
+    });
+    remote.replace_notification_jobs(vec![crate::notification::NotificationJob {
+        id: "job-remote".into(),
+        topic: user_topic,
+        occurrence: None,
+        status: "pending".into(),
+        title: "Remote job".into(),
+        summary: String::new(),
+        fingerprint: "fp-r".into(),
+        url: String::new(),
+        destination: String::new(),
+        attempts: 0,
+        sent_chunks: 0,
+        last_error: String::new(),
+        created_at: 100,
+        updated_at: 100,
+    }]);
+    remote.set_default_model("remote-model".into());
+    remote.set_max_concurrent_runs(4);
+    let remote = remote.into_durably_saved();
+
+    let mut local = Store::empty_without_default_project();
+    let auto_proj = 500;
+    local.push_project(Project {
+        id: auto_proj,
+        name: "Automations".into(),
+        key: "AUTO500".into(),
+        directory: "/tmp/automations".into(),
+        research_brief: String::new(),
+        kind: ProjectKind::Automation,
+    });
+    let auto_topic = 501;
+    local.push_topic(Topic {
+        id: auto_topic,
+        project_id: auto_proj,
+        name: "Auto Topic".into(),
+        archived: false,
+        replanned_from: None,
+        automation_id: Some(600),
+    });
+    let template = build_template("Check feed", "Summary").unwrap();
+    local.push_automation(AutomationDefinition {
+        id: 600,
+        version: 1,
+        project_id: auto_proj,
+        shape: AutomationShape::Research,
+        name: "Local Feed".into(),
+        objective: "Check feed".into(),
+        expected_result: "Summary".into(),
+        schedule: Schedule {
+            spec: ScheduleSpec::Daily {
+                hour: 9,
+                minute: 0,
+            },
+            timezone: "UTC".into(),
+        },
+        status: DefinitionStatus::Enabled,
+        template: Some(template.clone()),
+        plan_binding: None,
+        approval: None,
+        policy: AutomationPolicy::default(),
+        cursor: None,
+        anchor: None,
+        consecutive_failures: 0,
+        attention_reason: None,
+        created_at: 100,
+        updated_at: 100,
+    });
+    let auto_task = 502;
+    local.push_task(Task {
+        id: auto_task,
+        created_at: String::new(),
+        title: "Auto Goal".into(),
+        description: String::new(),
+        project_id: auto_proj,
+        topic_id: Some(auto_topic),
+        parent_id: None,
+        stage: Stage::InProgress,
+        labels: Vec::new(),
+        due_date: String::new(),
+        comments: Vec::new(),
+        attachments: Vec::new(),
+        activity: Vec::new(),
+        research: None,
+        approved_plan: None,
+        archived: false,
+        automation_id: Some(600),
+    });
+    let auto_req = ResearchRequest {
+        id: 503,
+        project_id: auto_proj,
+        topic_id: Some(auto_topic),
+        automation_id: Some(600),
+        expected_result: None,
+        revision: 1,
+        provisional_topic_name: None,
+        input: "Plan feed".into(),
+        submitted_at: "2026-12-01T00:00:00Z".into(),
+        planning_run_id: None,
+        goal_ids: vec![auto_task],
+        brief: None,
+        understanding_required: false,
+        understanding: None,
+        understanding_confirmed: true,
+        understanding_feedback: String::new(),
+        understanding_source_signature: String::new(),
+        understanding_turns: Vec::new(),
+        understanding_draft: String::new(),
+    };
+    local.push_request(auto_req);
+    local.push_occurrence(AutomationOccurrence {
+        id: 504,
+        automation_id: 600,
+        definition_version: 1,
+        source: TriggerSource::Scheduled,
+        trigger_key: "scheduled:600:100".into(),
+        scheduled_for: Some(100),
+        requested_at: None,
+        actual_started_at: Some(100),
+        timezone: "UTC".into(),
+        reference_time: 100,
+        data_window: TimeWindow::unresolved("test"),
+        snapshot: AutomationOccurrenceSnapshot {
+            objective: "Check feed".into(),
+            expected_result: "Summary".into(),
+            shape: Some(AutomationShape::Research),
+            template,
+            models: std::array::from_fn(|_| "m".to_string()),
+            agents: Default::default(),
+            materials: Vec::new(),
+            policy: AutomationPolicy::default(),
+            approval_version: 1,
+            approval_signature: "sig".into(),
+        },
+        status: OccurrenceStatus::Running,
+        reason: None,
+        research_goal_id: Some(auto_task),
+        research_goal_ids: vec![auto_task],
+        research_topic_id: Some(auto_topic),
+        run_ids: vec![505],
+        final_run_id: None,
+        unread: true,
+        skipped_count: 0,
+        skipped_from: None,
+        skipped_to: None,
+        created_at: 100,
+        deadline_at: None,
+        retry_requested_at: None,
+    });
+    local.push_run(AgentRun {
+        automation_occurrence_id: Some(504),
+        planning_owner: None,
+        deadline_at: None,
+        auto_retry_attempt: 0,
+        retry_not_before: None,
+        project_plan: None,
+        id: 505,
+        task_title: "Auto Goal".into(),
+        directory: "/tmp/automations".into(),
+        prompt: "p".into(),
+        started_at: "2026-12-01T00:00:00Z".into(),
+        queued_at: String::new(),
+        workspace_source: None,
+        ended_at: None,
+        session_id: None,
+        exit_code: None,
+        task_id: auto_task,
+        agent: "opencode".into(),
+        model: "m".into(),
+        stage: Stage::InProgress,
+        status: "Running".into(),
+        logs: Vec::new(),
+        output: String::new(),
+        attachments: Vec::new(),
+        research_kind: Some(crate::research::ResearchKind::Collect),
+        sources: Vec::new(),
+        input_signature: String::new(),
+    });
+    local.mark_lazy_body(505);
+    local.push_publication(crate::report_publish::Publication {
+        id: "pub-local".into(),
+        topic: auto_topic,
+        fingerprint: "fp-l".into(),
+        config: Default::default(),
+        title: "Local report".into(),
+        markdown: "# Local".into(),
+        status: "Online".into(),
+        commit: None,
+        message: String::new(),
+        path_prefix: String::new(),
+    });
+    local.replace_notification_jobs(vec![crate::notification::NotificationJob {
+        id: "job-local".into(),
+        topic: auto_topic,
+        occurrence: Some(504),
+        status: "pending".into(),
+        title: "Local job".into(),
+        summary: String::new(),
+        fingerprint: "fp-l".into(),
+        url: String::new(),
+        destination: String::new(),
+        attempts: 0,
+        sent_chunks: 0,
+        last_error: String::new(),
+        created_at: 100,
+        updated_at: 100,
+    }]);
+    local.set_max_concurrent_automations(5);
+    local.set_default_model("stale-local-model".into());
+    local.set_next_id(999);
+    (remote, local.into_durably_saved())
+}
+
+#[test]
+fn hybrid_partition_extract_merge_and_scoped_recovery() {
+    let (remote, local) = hybrid_fixture_stores();
+    let merged = Store::merge_local_automations(remote, &local).unwrap();
+    assert!(!merged.has_tracked_changes());
+    assert_eq!(merged.default_model(), "remote-model");
+    assert_eq!(merged.max_concurrent_runs(), 4);
+    assert_eq!(merged.max_concurrent_automations(), 5);
+    assert_eq!(merged.next_id(), 999);
+    assert_eq!(merged.projects().len(), 2);
+    assert_eq!(merged.topics().len(), 2);
+    assert_eq!(merged.research_requests().len(), 2);
+    assert_eq!(merged.tasks().len(), 2);
+    assert_eq!(merged.runs().len(), 2);
+    assert_eq!(merged.automations().len(), 1);
+    assert_eq!(merged.all_occurrences().len(), 1);
+    assert_eq!(merged.publications().len(), 2);
+    assert_eq!(merged.notification_jobs().len(), 2);
+    assert!(merged.run_body_is_lazy(505));
+
+    // Automation-scoped recovery interrupts only local automation runs and
+    // leaves remote ordinary research runs untouched.
+    let mut recovering = merged.clone();
+    recovering.recover_interrupted_automation_runs();
+    assert_eq!(
+        recovering.runs().iter().find(|r| r.id == 301).unwrap().status,
+        "Running"
+    );
+    assert_eq!(
+        recovering.runs().iter().find(|r| r.id == 505).unwrap().status,
+        "Interrupted"
+    );
+
+    // Round-trip extraction and stripping keep both sides disjoint and clean.
+    let extracted = merged.extract_automation_store();
+    assert_eq!(extracted.projects().len(), 1);
+    assert_eq!(extracted.projects()[0].id, 500);
+    assert_eq!(extracted.runs().len(), 1);
+    assert_eq!(extracted.runs()[0].id, 505);
+    assert!(extracted.run_body_is_lazy(505));
+
+    let mut stripped = merged.clone();
+    stripped.strip_automation_data();
+    assert!(!stripped.has_tracked_changes());
+    assert_eq!(stripped.projects().len(), 1);
+    assert_eq!(stripped.projects()[0].kind, ProjectKind::User);
+    assert_eq!(stripped.runs().len(), 1);
+    assert_eq!(stripped.runs()[0].id, 301);
+    assert!(stripped.automations().is_empty());
+    assert!(stripped.all_occurrences().is_empty());
+    assert!(!stripped.run_body_is_lazy(505));
+}
+
+#[test]
+fn merge_local_automations_rejects_id_collisions() {
+    let (mut remote, local) = hybrid_fixture_stores();
+    // Inject a colliding task ID (502) into remote ordinary research.
+    remote.push_task(Task {
+        id: 502,
+        created_at: String::new(),
+        title: "Colliding research task".into(),
+        description: String::new(),
+        project_id: remote.projects()[0].id,
+        topic_id: Some(101),
+        parent_id: None,
+        stage: Stage::Backlog,
+        labels: Vec::new(),
+        due_date: String::new(),
+        comments: Vec::new(),
+        attachments: Vec::new(),
+        activity: Vec::new(),
+        research: None,
+        approved_plan: None,
+        archived: false,
+        automation_id: None,
+    });
+    let err = Store::merge_local_automations(remote.into_durably_saved(), &local).unwrap_err();
+    assert!(err.contains("task #502"), "unexpected error: {err}");
+}
+
 #[cfg(test)]
 mod activity_time_tests {
 use super::*;

@@ -1161,6 +1161,41 @@ impl Store {
             self.task_is_archived(run.task_id)
         }
     }
+    pub fn is_automation_project_id(&self, project_id: u64) -> bool {
+        self.projects
+            .iter()
+            .any(|project| project.id == project_id && project.kind == ProjectKind::Automation)
+    }
+    pub fn topic_is_automation_owned(&self, topic: &Topic) -> bool {
+        topic.automation_id.is_some() || self.is_automation_project_id(topic.project_id)
+    }
+    pub fn request_is_automation_owned(
+        &self,
+        request: &crate::request_planning::ResearchRequest,
+    ) -> bool {
+        request.automation_id.is_some() || self.is_automation_project_id(request.project_id)
+    }
+    pub fn task_is_automation_owned(&self, task: &Task) -> bool {
+        task.automation_id.is_some() || self.is_automation_project_id(task.project_id)
+    }
+    pub fn publication_is_automation_owned(
+        &self,
+        publication: &crate::report_publish::Publication,
+    ) -> bool {
+        self.topics
+            .iter()
+            .any(|topic| topic.id == publication.topic && self.topic_is_automation_owned(topic))
+    }
+    pub fn notification_job_is_automation_owned(
+        &self,
+        job: &crate::notification::NotificationJob,
+    ) -> bool {
+        job.occurrence.is_some()
+            || self
+                .topics
+                .iter()
+                .any(|topic| topic.id == job.topic && self.topic_is_automation_owned(topic))
+    }
     /// One ownership predicate for every result-selection surface. Automation
     /// planning attempts belong to their automation; ambiguous legacy attempts
     /// never become ordinary task results by accident.
@@ -1177,22 +1212,20 @@ impl Store {
         }
         if self
             .request_for_run_record(run)
-            .is_some_and(|request| request.automation_id.is_some())
+            .is_some_and(|request| self.request_is_automation_owned(request))
         {
             return true;
         }
-        if run.project_plan.is_some_and(|id| {
-            self.projects
-                .iter()
-                .find(|project| project.id == id)
-                .is_some_and(|project| project.kind == ProjectKind::Automation)
-        }) {
+        if run
+            .project_plan
+            .is_some_and(|id| self.is_automation_project_id(id))
+        {
             return true;
         }
         run.project_plan.is_none()
             && self
                 .task(run.task_id)
-                .is_some_and(|task| task.automation_id.is_some())
+                .is_some_and(|task| self.task_is_automation_owned(task))
     }
     pub fn run_is_ordinary_result(&self, run: &AgentRun) -> bool {
         !self.run_is_automation_owned(run) && !self.run_is_archived(run)
@@ -2304,6 +2337,311 @@ impl Store {
             Err(error) => return Err((self, error)),
         };
         Ok(self)
+    }
+
+    pub(crate) fn empty_without_default_project() -> Self {
+        let mut store = Self::empty();
+        store.projects = project_tracked();
+        store
+    }
+
+    /// Remove all automation-owned entities and collections while keeping
+    /// ordinary research and shared settings untouched.
+    pub(crate) fn strip_automation_data(&mut self) {
+        let projects: Vec<_> = self
+            .projects
+            .iter()
+            .filter(|project| project.kind != ProjectKind::Automation)
+            .cloned()
+            .collect();
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .filter(|topic| !self.topic_is_automation_owned(topic))
+            .cloned()
+            .collect();
+        let requests: Vec<_> = self
+            .research_requests
+            .iter()
+            .filter(|request| !self.request_is_automation_owned(request))
+            .cloned()
+            .collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| !self.task_is_automation_owned(task))
+            .cloned()
+            .collect();
+        let runs: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|run| !self.run_is_automation_owned(run))
+            .cloned()
+            .collect();
+        let kept_run_ids: std::collections::BTreeSet<u64> = runs.iter().map(|run| run.id).collect();
+        let publications: Vec<_> = self
+            .publications
+            .iter()
+            .filter(|publication| !self.publication_is_automation_owned(publication))
+            .cloned()
+            .collect();
+        let notification_jobs: Vec<_> = self
+            .notification_jobs
+            .iter()
+            .filter(|job| !self.notification_job_is_automation_owned(job))
+            .cloned()
+            .collect();
+
+        self.projects = tracked::project_from(projects).expect("unique remaining project ids");
+        self.topics = tracked::topic_from(topics).expect("unique remaining topic ids");
+        self.research_requests =
+            tracked::request_from(requests).expect("unique remaining request ids");
+        self.tasks = tracked::task_from(tasks).expect("unique remaining task ids");
+        self.runs = tracked::run_from(runs).expect("unique remaining run ids");
+        self.automations = automation_tracked();
+        self.automation_occurrences = occurrence_tracked();
+        self.publications = TrackedList::from_vec(publications);
+        self.notification_jobs = TrackedList::from_vec(notification_jobs);
+        self.lazy_bodies.retain(|id| kept_run_ids.contains(id));
+        self.clear_all_tracking();
+    }
+
+    /// Extract only the automation-owned subset of this store into a clean
+    /// standalone `Store` for device-local SQLite persistence and hybrid merging.
+    pub(crate) fn extract_automation_store(&self) -> Self {
+        let mut extracted = Self::empty_without_default_project();
+        let projects: Vec<_> = self
+            .projects
+            .iter()
+            .filter(|project| project.kind == ProjectKind::Automation)
+            .cloned()
+            .collect();
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .filter(|topic| self.topic_is_automation_owned(topic))
+            .cloned()
+            .collect();
+        let requests: Vec<_> = self
+            .research_requests
+            .iter()
+            .filter(|request| self.request_is_automation_owned(request))
+            .cloned()
+            .collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| self.task_is_automation_owned(task))
+            .cloned()
+            .collect();
+        let runs: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|run| self.run_is_automation_owned(run))
+            .cloned()
+            .collect();
+        let run_ids: std::collections::BTreeSet<u64> = runs.iter().map(|run| run.id).collect();
+        let publications: Vec<_> = self
+            .publications
+            .iter()
+            .filter(|publication| self.publication_is_automation_owned(publication))
+            .cloned()
+            .collect();
+        let notification_jobs: Vec<_> = self
+            .notification_jobs
+            .iter()
+            .filter(|job| self.notification_job_is_automation_owned(job))
+            .cloned()
+            .collect();
+
+        extracted.projects =
+            tracked::project_from(projects).expect("unique automation project ids");
+        extracted.topics = tracked::topic_from(topics).expect("unique automation topic ids");
+        extracted.research_requests =
+            tracked::request_from(requests).expect("unique automation request ids");
+        extracted.tasks = tracked::task_from(tasks).expect("unique automation task ids");
+        extracted.runs = tracked::run_from(runs).expect("unique automation run ids");
+        extracted.automations = tracked::automation_from(self.automations.to_vec())
+            .expect("unique automation ids");
+        extracted.automation_occurrences =
+            tracked::occurrence_from(self.automation_occurrences.to_vec())
+                .expect("unique occurrence ids");
+        extracted.publications = TrackedList::from_vec(publications);
+        extracted.notification_jobs = TrackedList::from_vec(notification_jobs);
+        extracted.lazy_bodies = self
+            .lazy_bodies
+            .iter()
+            .copied()
+            .filter(|id| run_ids.contains(id))
+            .collect();
+        extracted
+            .automation_schema_version
+            .load(*self.automation_schema_version.get());
+        extracted
+            .max_concurrent_automations
+            .load(*self.max_concurrent_automations.get());
+        extracted.next_id.load(*self.next_id.get());
+        extracted.run_id_floor.load(*self.run_id_floor.get());
+        extracted
+            .recovery_snapshot
+            .load(self.recovery_snapshot.get().clone());
+        extracted.into_durably_saved()
+    }
+
+    /// Merge remote ordinary research with device-local automations, rejecting
+    /// any ID collision before combining collections.
+    pub(crate) fn merge_local_automations(
+        mut remote_research: Store,
+        local_automations: &Store,
+    ) -> Result<Store, String> {
+        remote_research.strip_automation_data();
+        let local = local_automations.extract_automation_store();
+
+        fn check_u64_collision<A, B>(
+            kind: &str,
+            remote: &[A],
+            local: &[B],
+            remote_id: impl Fn(&A) -> u64,
+            local_id: impl Fn(&B) -> u64,
+        ) -> Result<(), String> {
+            let remote_ids: std::collections::BTreeSet<u64> =
+                remote.iter().map(remote_id).collect();
+            for item in local {
+                let id = local_id(item);
+                if remote_ids.contains(&id) {
+                    return Err(format!(
+                        "Local automation {kind} #{id} collides with remote research {kind} #{id}. Export or remap local automations before opening in hybrid mode."
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn check_str_collision<A, B>(
+            kind: &str,
+            remote: &[A],
+            local: &[B],
+            remote_id: impl Fn(&A) -> &str,
+            local_id: impl Fn(&B) -> &str,
+        ) -> Result<(), String> {
+            let remote_ids: std::collections::BTreeSet<&str> =
+                remote.iter().map(&remote_id).collect();
+            for item in local {
+                let id = local_id(item);
+                if remote_ids.contains(id) {
+                    return Err(format!(
+                        "Local automation {kind} #{id} collides with remote research {kind} #{id}. Export or remap local automations before opening in hybrid mode."
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        check_u64_collision(
+            "project",
+            remote_research.projects(),
+            local.projects(),
+            |p| p.id,
+            |p| p.id,
+        )?;
+        check_u64_collision(
+            "topic",
+            remote_research.topics(),
+            local.topics(),
+            |t| t.id,
+            |t| t.id,
+        )?;
+        check_u64_collision(
+            "request",
+            remote_research.research_requests(),
+            local.research_requests(),
+            |r| r.id,
+            |r| r.id,
+        )?;
+        check_u64_collision(
+            "task",
+            remote_research.tasks(),
+            local.tasks(),
+            |t| t.id,
+            |t| t.id,
+        )?;
+        check_u64_collision(
+            "run",
+            remote_research.runs(),
+            local.runs(),
+            |r| r.id,
+            |r| r.id,
+        )?;
+        check_str_collision(
+            "publication",
+            remote_research.publications(),
+            local.publications(),
+            |p| p.id.as_str(),
+            |p| p.id.as_str(),
+        )?;
+        check_str_collision(
+            "notification",
+            remote_research.notification_jobs(),
+            local.notification_jobs(),
+            |j| j.id.as_str(),
+            |j| j.id.as_str(),
+        )?;
+
+        let mut projects = remote_research.projects.to_vec();
+        projects.extend(local.projects.iter().cloned());
+        remote_research.projects = tracked::project_from(projects)?;
+
+        let mut topics = remote_research.topics.to_vec();
+        topics.extend(local.topics.iter().cloned());
+        remote_research.topics = tracked::topic_from(topics)?;
+
+        let mut requests = remote_research.research_requests.to_vec();
+        requests.extend(local.research_requests.iter().cloned());
+        remote_research.research_requests = tracked::request_from(requests)?;
+
+        let mut tasks = remote_research.tasks.to_vec();
+        tasks.extend(local.tasks.iter().cloned());
+        remote_research.tasks = tracked::task_from(tasks)?;
+
+        let mut runs = remote_research.runs.to_vec();
+        runs.extend(local.runs.iter().cloned());
+        remote_research.runs = tracked::run_from(runs)?;
+
+        remote_research.automations = tracked::automation_from(local.automations.to_vec())?;
+        remote_research.automation_occurrences =
+            tracked::occurrence_from(local.automation_occurrences.to_vec())?;
+
+        let mut publications = remote_research.publications.to_vec();
+        publications.extend(local.publications.iter().cloned());
+        remote_research.publications = TrackedList::from_vec(publications);
+
+        let mut notification_jobs = remote_research.notification_jobs.to_vec();
+        notification_jobs.extend(local.notification_jobs.iter().cloned());
+        remote_research.notification_jobs = TrackedList::from_vec(notification_jobs);
+
+        remote_research
+            .lazy_bodies
+            .extend(local.lazy_bodies.iter().copied());
+        if local.automation_schema_version() > 0 {
+            remote_research
+                .automation_schema_version
+                .load(local.automation_schema_version());
+        }
+        if local.max_concurrent_automations() > 0 {
+            remote_research
+                .max_concurrent_automations
+                .load(local.max_concurrent_automations());
+        }
+        let next_id = (*remote_research.next_id.get()).max(*local.next_id.get());
+        remote_research.next_id.load(next_id);
+        let floor = (*remote_research.run_id_floor.get()).max(*local.run_id_floor.get());
+        remote_research.run_id_floor.load(floor);
+        if !local.recovery_snapshot.get().is_empty() {
+            remote_research
+                .recovery_snapshot
+                .load(local.recovery_snapshot.get().clone());
+        }
+        Ok(remote_research.into_durably_saved())
     }
 
 }

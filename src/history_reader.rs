@@ -7,15 +7,19 @@
 //! newer request's UI state.
 
 use crate::remote_api::RemoteApi;
-use crate::sqlite_v4::{
-    ActivityCursor, HistoryPage, HistoryRow, PageContract, PageMetrics, SqliteV4,
-};
-use std::path::Path;
+use crate::sqlite_v4::{ActivityCursor, HistoryPage, HistoryRow, SqliteV4};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
 pub(crate) const REQUEST_CAPACITY: usize = 16;
 pub(crate) const RESPONSE_CAPACITY: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyTarget {
+    Local,
+    Remote,
+}
 
 pub(crate) enum ReaderRequest {
     Page {
@@ -28,6 +32,7 @@ pub(crate) enum ReaderRequest {
     Body {
         request_id: u64,
         run_id: u64,
+        target: BodyTarget,
     },
     Shutdown,
 }
@@ -151,8 +156,18 @@ impl HistoryReader {
         })
     }
 
-    pub(crate) fn start_remote(api: RemoteApi) -> Result<Self, String> {
-        Self::start_backend(Backend::Remote(api))
+    pub(crate) fn start_hybrid(
+        api: RemoteApi,
+        database: &Path,
+        root: &Path,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        Self::start_backend(Backend::Hybrid {
+            api,
+            database: database.to_path_buf(),
+            root: root.to_path_buf(),
+            incarnation,
+        })
     }
 
     fn start_backend(backend: Backend) -> Result<Self, String> {
@@ -194,7 +209,11 @@ impl HistoryReader {
                                             return;
                                         }
                                     }
-                                    ReaderRequest::Body { request_id, run_id } => {
+                                    ReaderRequest::Body {
+                                        request_id,
+                                        run_id,
+                                        target: _,
+                                    } => {
                                         let result = database.body(run_id);
                                         if response_tx
                                             .send(ReaderResponse::Body {
@@ -227,7 +246,11 @@ impl HistoryReader {
                                             result: Err(error.clone()),
                                         });
                                     }
-                                    ReaderRequest::Body { request_id, run_id } => {
+                                    ReaderRequest::Body {
+                                        request_id,
+                                        run_id,
+                                        ..
+                                    } => {
                                         let _ = response_tx.send(ReaderResponse::Body {
                                             request_id,
                                             run_id,
@@ -239,15 +262,21 @@ impl HistoryReader {
                             }
                         }
                     },
-                    Backend::Remote(api) => {
+                    Backend::Hybrid {
+                        api,
+                        database,
+                        root,
+                        incarnation,
+                    } => {
                         use std::collections::VecDeque;
                         use std::sync::{Arc, Condvar, Mutex};
 
                         struct RemoteQueue {
-                            items: VecDeque<ReaderRequest>,
+                            items: VecDeque<(u64, u64)>,
                             closed: bool,
                         }
 
+                        let local_db = SqliteV4::open(&database, &root, incarnation);
                         let shared = Arc::new((
                             Mutex::new(RemoteQueue {
                                 items: VecDeque::new(),
@@ -263,7 +292,7 @@ impl HistoryReader {
                                 let _ = thread::Builder::new()
                                     .name(format!("t15-history-remote-{worker_idx}"))
                                     .spawn_scoped(scope, move || loop {
-                                        let request = {
+                                        let (request_id, run_id) = {
                                             let (lock, cvar) = &*shared;
                                             let mut guard = lock.lock().unwrap();
                                             while guard.items.is_empty() && !guard.closed {
@@ -275,56 +304,81 @@ impl HistoryReader {
                                                 None => return,
                                             }
                                         };
-                                        match request {
-                                            ReaderRequest::Page {
+                                        let result = remote_body(&api, run_id);
+                                        if response_tx
+                                            .send(ReaderResponse::Body {
                                                 request_id,
-                                                automation,
-                                                cursor,
-                                                watermark,
-                                                limit,
-                                            } => {
-                                                let result = remote_page(
-                                                    &api, automation, cursor, watermark, limit,
-                                                );
-                                                if response_tx
-                                                    .send(ReaderResponse::Page {
-                                                        request_id,
-                                                        automation,
-                                                        result,
-                                                    })
-                                                    .is_err()
-                                                {
-                                                    return;
-                                                }
-                                            }
-                                            ReaderRequest::Body { request_id, run_id } => {
-                                                let result = remote_body(&api, run_id);
-                                                if response_tx
-                                                    .send(ReaderResponse::Body {
-                                                        request_id,
-                                                        run_id,
-                                                        result,
-                                                    })
-                                                    .is_err()
-                                                {
-                                                    return;
-                                                }
-                                            }
-                                            ReaderRequest::Shutdown => return,
+                                                run_id,
+                                                result,
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
                                         }
                                     });
                             }
 
                             for request in request_rx {
-                                let (lock, cvar) = &*shared;
-                                let mut guard = lock.lock().unwrap();
-                                if matches!(request, ReaderRequest::Shutdown) {
-                                    guard.closed = true;
-                                    cvar.notify_all();
-                                    break;
+                                match request {
+                                    ReaderRequest::Page {
+                                        request_id,
+                                        automation,
+                                        cursor,
+                                        watermark,
+                                        limit,
+                                    } => {
+                                        let result = match &local_db {
+                                            Ok(db) => db.page(&crate::sqlite_v4::PageQuery {
+                                                automation: Some(automation),
+                                                cursor,
+                                                watermark,
+                                                limit,
+                                            }),
+                                            Err(error) => Err(error.clone()),
+                                        };
+                                        if response_tx
+                                            .send(ReaderResponse::Page {
+                                                request_id,
+                                                automation,
+                                                result,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    ReaderRequest::Body {
+                                        request_id,
+                                        run_id,
+                                        target: BodyTarget::Local,
+                                    } => {
+                                        let result = match &local_db {
+                                            Ok(db) => db.body(run_id),
+                                            Err(error) => Err(error.clone()),
+                                        };
+                                        if response_tx
+                                            .send(ReaderResponse::Body {
+                                                request_id,
+                                                run_id,
+                                                result,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    ReaderRequest::Body {
+                                        request_id,
+                                        run_id,
+                                        target: BodyTarget::Remote,
+                                    } => {
+                                        let (lock, cvar) = &*shared;
+                                        let mut guard = lock.lock().unwrap();
+                                        guard.items.push_back((request_id, run_id));
+                                        cvar.notify_one();
+                                    }
+                                    ReaderRequest::Shutdown => break,
                                 }
-                                guard.items.push_back(request);
-                                cvar.notify_one();
                             }
                             let (lock, cvar) = &*shared;
                             let mut guard = lock.lock().unwrap();
@@ -364,9 +418,18 @@ impl HistoryReader {
             })
     }
 
-    pub(crate) fn request_body(&self, request_id: u64, run_id: u64) -> Result<(), String> {
+    pub(crate) fn request_body(
+        &self,
+        request_id: u64,
+        run_id: u64,
+        target: BodyTarget,
+    ) -> Result<(), String> {
         self.requests
-            .try_send(ReaderRequest::Body { request_id, run_id })
+            .try_send(ReaderRequest::Body {
+                request_id,
+                run_id,
+                target,
+            })
             .map_err(|error| match error {
                 TrySendError::Full(_) => "history reader is busy; retry shortly".to_string(),
                 TrySendError::Disconnected(_) => "history reader is unavailable".to_string(),
@@ -389,120 +452,16 @@ impl HistoryReader {
 
 enum Backend {
     Local {
-        database: std::path::PathBuf,
-        root: std::path::PathBuf,
+        database: PathBuf,
+        root: PathBuf,
         incarnation: u64,
     },
-    Remote(RemoteApi),
-}
-
-fn remote_page(
-    api: &RemoteApi,
-    automation: u64,
-    cursor: Option<ActivityCursor>,
-    watermark: Option<u64>,
-    limit: usize,
-) -> Result<HistoryPage, String> {
-    let mut path = format!(
-        "/v1/automations/{automation}/activity?limit={}",
-        limit.clamp(1, 1000)
-    );
-    if let Some(watermark) = watermark {
-        path.push_str(&format!("&watermark={watermark}"));
-    }
-    if let Some(cursor) = cursor {
-        path.push_str(&format!(
-            "&cursor_utc={}&cursor_rank={}&cursor_id={}",
-            cursor.activity_utc, cursor.activity_rank, cursor.id
-        ));
-    }
-    let value = api
-        .automation_activity(&path)
-        .map_err(|error| error.to_string())?;
-    let contract = match value.get("contract").and_then(|value| value.get("kind")) {
-        Some(serde_json::Value::String(kind)) if kind == "invalidated" => {
-            let watermark = value
-                .get("contract")
-                .and_then(|value| value.get("watermark"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let latest = value
-                .get("contract")
-                .and_then(|value| value.get("latest"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(watermark);
-            PageContract::Invalidated { watermark, latest }
-        }
-        _ => {
-            let watermark = value
-                .get("contract")
-                .and_then(|value| value.get("watermark"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            PageContract::Stable { watermark }
-        }
-    };
-    let rows = value
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    Some(HistoryRow {
-                        id: row.get("id")?.as_u64()?,
-                        automation_id: row.get("automation_id")?.as_u64()?,
-                        status: row.get("status")?.as_str()?.to_owned(),
-                        unread: row.get("unread")?.as_bool()?,
-                        activity_utc: row.get("activity_utc")?.as_i64()?,
-                        activity_rank: u8::try_from(row.get("activity_rank")?.as_u64()?).ok()?,
-                        activity_seq: row.get("activity_seq")?.as_u64()?,
-                        reference_time: row.get("reference_time")?.as_i64()?,
-                        run_ids: row
-                            .get("run_ids")
-                            .and_then(serde_json::Value::as_array)
-                            .map(|ids| ids.iter().filter_map(serde_json::Value::as_u64).collect())
-                            .unwrap_or_default(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let next = value.get("next").and_then(|next| {
-        Some(ActivityCursor {
-            activity_utc: next.get("activity_utc")?.as_i64()?,
-            activity_rank: u8::try_from(next.get("activity_rank")?.as_u64()?).ok()?,
-            id: next.get("id")?.as_u64()?,
-        })
-    });
-    let metrics = value.get("metrics");
-    let metric = |name: &str| {
-        metrics
-            .and_then(|value| value.get(name))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize
-    };
-    Ok(HistoryPage {
-        contract,
-        rows,
-        next,
-        total: value
-            .get("total")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize,
-        unread: value
-            .get("unread")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize,
-        metrics: PageMetrics {
-            occurrence_rows: metric("occurrence_rows"),
-            run_rows: metric("run_rows"),
-            fullscan_steps: metric("fullscan_steps"),
-            page_vm_steps: metric("page_vm_steps"),
-            total_count_vm_steps: metric("total_count_vm_steps"),
-            unread_count_vm_steps: metric("unread_count_vm_steps"),
-            body_reads: metric("body_reads") as u64,
-        },
-    })
+    Hybrid {
+        api: RemoteApi,
+        database: PathBuf,
+        root: PathBuf,
+        incarnation: u64,
+    },
 }
 
 fn remote_body(api: &RemoteApi, run_id: u64) -> Result<Option<String>, String> {
@@ -613,5 +572,204 @@ mod tests {
             .find(|value| value.id == run.id)
             .unwrap();
         assert!(!body_reply_is_current(live, &expected));
+    }
+
+    #[test]
+    fn hybrid_reader_serves_automation_pages_and_local_bodies_without_network() {
+        use crate::automation::{
+            AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
+            AutomationPolicy, AutomationShape, DefinitionStatus, OccurrenceStatus, TimeWindow,
+            TriggerSource,
+        };
+        use crate::automation_execution::build_template;
+        use crate::automation_schedule::{Schedule, ScheduleSpec};
+        use crate::domain::{AgentRun, Project, ProjectKind, Stage, Task};
+        use crate::persistence_journal::{EntityChange, EntityPayload};
+
+        let dir = std::env::temp_dir().join(format!(
+            "history-reader-hybrid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("automations.sqlite3");
+        let (mut db, incarnation) =
+            SqliteV4::open_or_create_local_automations(&db_path, &dir).unwrap();
+
+        let template = build_template("Check", "Value").unwrap();
+        let definition = AutomationDefinition {
+            id: 7,
+            version: 1,
+            project_id: 2,
+            shape: AutomationShape::Quick,
+            name: "Local Check".into(),
+            objective: "Check".into(),
+            expected_result: "Value".into(),
+            schedule: Schedule {
+                spec: ScheduleSpec::Daily {
+                    hour: 9,
+                    minute: 0,
+                },
+                timezone: "UTC".into(),
+            },
+            status: DefinitionStatus::Enabled,
+            template: Some(template.clone()),
+            plan_binding: None,
+            approval: None,
+            policy: AutomationPolicy::default(),
+            cursor: None,
+            anchor: None,
+            consecutive_failures: 0,
+            attention_reason: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let occurrence = AutomationOccurrence {
+            id: 11,
+            automation_id: 7,
+            definition_version: 1,
+            source: TriggerSource::Scheduled,
+            trigger_key: "scheduled:7:100".into(),
+            scheduled_for: Some(100),
+            requested_at: None,
+            actual_started_at: Some(100),
+            timezone: "UTC".into(),
+            reference_time: 100,
+            data_window: TimeWindow::unresolved("test"),
+            snapshot: AutomationOccurrenceSnapshot {
+                objective: "Check".into(),
+                expected_result: "Value".into(),
+                shape: Some(AutomationShape::Quick),
+                template,
+                models: std::array::from_fn(|_| "m".to_string()),
+                agents: Default::default(),
+                materials: Vec::new(),
+                policy: AutomationPolicy::default(),
+                approval_version: 1,
+                approval_signature: "sig".into(),
+            },
+            status: OccurrenceStatus::Succeeded,
+            reason: None,
+            research_goal_id: Some(9),
+            research_goal_ids: vec![9],
+            research_topic_id: None,
+            run_ids: vec![21],
+            final_run_id: Some(21),
+            unread: true,
+            skipped_count: 0,
+            skipped_from: None,
+            skipped_to: None,
+            created_at: 100,
+            deadline_at: None,
+            retry_requested_at: None,
+        };
+        let mut run = AgentRun {
+            automation_occurrence_id: Some(11),
+            planning_owner: None,
+            deadline_at: None,
+            auto_retry_attempt: 0,
+            retry_not_before: None,
+            project_plan: None,
+            id: 21,
+            task_title: "Check".into(),
+            directory: dir.display().to_string(),
+            prompt: String::new(),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            queued_at: String::new(),
+            workspace_source: None,
+            ended_at: Some("2026-12-01T00:01:00Z".into()),
+            session_id: None,
+            exit_code: Some(0),
+            task_id: 9,
+            agent: "opencode".into(),
+            model: "m".into(),
+            stage: Stage::Done,
+            status: "Succeeded".into(),
+            logs: Vec::new(),
+            output: "Local SQLite body".into(),
+            attachments: Vec::new(),
+            research_kind: Some(crate::research::ResearchKind::Advise),
+            sources: Vec::new(),
+            input_signature: String::new(),
+        };
+        run.output = "Local SQLite body".into();
+        let changes = vec![
+            EntityChange::Upsert(EntityPayload::Project(Project {
+                id: 2,
+                name: "Automations".into(),
+                key: "AUTO2".into(),
+                directory: dir.join("automations").display().to_string(),
+                research_brief: String::new(),
+                kind: ProjectKind::Automation,
+            })),
+            EntityChange::Upsert(EntityPayload::Task(Task {
+                id: 9,
+                created_at: String::new(),
+                title: "Check".into(),
+                description: String::new(),
+                project_id: 2,
+                topic_id: None,
+                parent_id: None,
+                stage: Stage::Done,
+                labels: Vec::new(),
+                due_date: String::new(),
+                comments: Vec::new(),
+                attachments: Vec::new(),
+                activity: Vec::new(),
+                research: None,
+                approved_plan: None,
+                archived: false,
+                automation_id: Some(7),
+            })),
+            EntityChange::Upsert(EntityPayload::Automation(definition)),
+            EntityChange::Upsert(EntityPayload::Occurrence(occurrence)),
+            EntityChange::Upsert(EntityPayload::Run(run)),
+        ];
+        db.commit_hybrid_local(&changes, &[], "test-seed").unwrap();
+        drop(db);
+
+        let api = RemoteApi::new("http://127.0.0.1:1", "tok").unwrap();
+        let mut reader = HistoryReader::start_hybrid(api, &db_path, &dir, incarnation).unwrap();
+        reader.request_page(1, 7, None, None, 10).unwrap();
+        reader.request_body(2, 21, BodyTarget::Local).unwrap();
+
+        let mut page_resp = None;
+        let mut body_resp = None;
+        for _ in 0..50 {
+            for resp in reader.poll(8) {
+                match resp {
+                    ReaderResponse::Page {
+                        request_id: 1,
+                        result,
+                        ..
+                    } => page_resp = Some(result),
+                    ReaderResponse::Body {
+                        request_id: 2,
+                        result,
+                        ..
+                    } => body_resp = Some(result),
+                    _ => {}
+                }
+            }
+            if page_resp.is_some() && body_resp.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let page = page_resp.expect("page response").expect("ok page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].id, 11);
+        assert!(matches!(
+            page.contract,
+            crate::sqlite_v4::PageContract::Stable { watermark: 1 }
+        ));
+        assert_eq!(
+            body_resp.expect("body response").expect("ok body"),
+            Some("Local SQLite body".to_string())
+        );
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

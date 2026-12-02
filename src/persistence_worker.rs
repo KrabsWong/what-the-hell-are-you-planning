@@ -577,12 +577,18 @@ impl PersistenceWorker {
         let worker_hold = hold.clone();
         let worker_shutdown = shutdown.clone();
         let sink = RemoteStorage::new(session);
+        let local_automations = Some((
+            session.local_automations_db.clone(),
+            session.data_dir.clone(),
+            session.local_automations_incarnation,
+        ));
         let join = thread::Builder::new()
             .name("t14-persistence-remote".into())
             .spawn(move || {
                 worker_main(
                     None,
                     Some(sink),
+                    local_automations,
                     workspace,
                     options,
                     Duration::ZERO,
@@ -672,6 +678,7 @@ impl PersistenceWorker {
             .spawn(move || {
                 worker_main(
                     Some((path, root)),
+                    None,
                     None,
                     workspace,
                     options,
@@ -892,6 +899,7 @@ impl Drop for PersistenceWorker {
 fn worker_main(
     local: Option<(PathBuf, PathBuf)>,
     remote: Option<RemoteStorage>,
+    local_automations: Option<(PathBuf, PathBuf, u64)>,
     workspace: u64,
     options: WorkerOptions,
     delay: Duration,
@@ -927,7 +935,20 @@ fn worker_main(
                 return;
             }
         },
-        (None, Some(storage)) => (WorkerSink::Remote(storage), 0),
+        (None, Some(mut storage)) => {
+            if let Some((local_path, local_root, local_incarnation)) = local_automations {
+                match SqliteV4::open(&local_path, &local_root, local_incarnation)
+                    .and_then(|database| storage.attach_local_automations(database))
+                {
+                    Ok(()) => {}
+                    Err(message) => {
+                        let _ = events.send(WorkerEvent::Failed { message });
+                        return;
+                    }
+                }
+            }
+            (WorkerSink::Remote(storage), 0)
+        }
         _ => {
             let _ = events.send(WorkerEvent::Failed {
                 message: "persistence worker has no storage backend".into(),

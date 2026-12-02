@@ -643,7 +643,20 @@ impl Store {
     }
 
     pub(crate) fn recover_notification_jobs(&mut self, now: i64) {
+        self.recover_notification_jobs_filtered(now, false);
+    }
+
+    pub(crate) fn recover_automation_notification_jobs(&mut self, now: i64) {
+        self.recover_notification_jobs_filtered(now, true);
+    }
+
+    fn recover_notification_jobs_filtered(&mut self, now: i64, automation_only: bool) {
         for index in 0..self.notification_jobs.len() {
+            if automation_only
+                && !self.notification_job_is_automation_owned(&self.notification_jobs[index])
+            {
+                continue;
+            }
             if self.notification_jobs[index].status != JOB_SENDING {
                 continue;
             }
@@ -662,6 +675,11 @@ impl TaskApp {
     pub(crate) fn recover_notifications(&mut self) {
         self.store
             .recover_notification_jobs(chrono::Utc::now().timestamp());
+    }
+
+    pub(crate) fn recover_automation_notifications(&mut self) {
+        self.store
+            .recover_automation_notification_jobs(chrono::Utc::now().timestamp());
     }
 
     pub(crate) fn retry_failed_notifications(&mut self, cx: &mut Context<Self>) -> usize {

@@ -936,13 +936,31 @@ impl TaskApp {
     }
 
     fn apply_remote_refresh(&mut self, store: Store, cx: &mut Context<Self>) {
-        self.store = store;
+        let local = self.store.extract_automation_store();
+        let mut merged = match Store::merge_local_automations(store, &local) {
+            Ok(merged) => merged,
+            Err(error) => {
+                self.remote_refresh_error = Some(error.clone());
+                self.toast = error;
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(runtime) = self.remote_attach.as_ref() {
+            merged.set_remote_device_id(runtime.config.device_id, runtime.config.id_epoch_ms);
+        }
+        self.store = merged;
         self.last_saved = self.store.clone();
         self.automation_ui.clear_store_caches();
         self.render_statuses.borrow_mut().clear();
         self.render_executions.borrow_mut().clear();
-        self.history_cache.clear();
-        self.run_body_state.clear();
+        let store = &self.store;
+        self.run_body_state.retain(|run_id, _| {
+            store
+                .runs()
+                .iter()
+                .any(|run| run.id == *run_id && store.run_is_automation_owned(run))
+        });
         self.reconcile_nav_after_store_change();
         self.remote_refresh_error = None;
         self.toast = "Updated from another device".into();
@@ -1018,7 +1036,12 @@ impl TaskApp {
         &mut self,
         runtime: &crate::remote_storage::RemoteRuntime,
     ) {
-        match crate::history_reader::HistoryReader::start_remote(runtime.api.clone()) {
+        match crate::history_reader::HistoryReader::start_hybrid(
+            runtime.api.clone(),
+            &runtime.local_automations_db,
+            &runtime.data_dir,
+            runtime.local_automations_incarnation,
+        ) {
             Ok(reader) => self.history_reader = Some(reader),
             Err(error) => {
                 self.storage_error = format!(
@@ -1214,10 +1237,21 @@ impl TaskApp {
             .iter()
             .find(|run| run.id == run_id)
             .map(crate::history_reader::RunBodyRevision::capture);
+        let is_local_automation = self
+            .store
+            .runs()
+            .iter()
+            .find(|run| run.id == run_id)
+            .is_some_and(|run| self.store.run_is_automation_owned(run));
+        let target = if self.remote_attach.is_some() && !is_local_automation {
+            crate::history_reader::BodyTarget::Remote
+        } else {
+            crate::history_reader::BodyTarget::Local
+        };
         let sent = self
             .history_reader
             .as_ref()
-            .is_some_and(|reader| reader.request_body(request_id, run_id).is_ok());
+            .is_some_and(|reader| reader.request_body(request_id, run_id, target).is_ok());
         self.run_body_state.insert(
             run_id,
             if sent {
@@ -1851,11 +1885,6 @@ impl TaskApp {
         crate::remote_storage::clear_attachments();
         self.remote_refresh = None;
         self.remote_refresh_error = None;
-        self.remote_leases.clear();
-        self.remote_lease_acquiring.clear();
-        self.remote_lease_ready.clear();
-        self.remote_lease_renewing.clear();
-        self.remote_lease_yielded.clear();
         self.remote_attachment_fetches.borrow_mut().clear();
         self.live_failure = None;
         self.live_retry_at = None;

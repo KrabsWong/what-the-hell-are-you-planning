@@ -1,7 +1,7 @@
 # Solution: Remote cloud storage on Cloudflare D1 + R2 behind Tencent Cloud EdgeOne
 
-**Status:** Implemented & Live · 2026-12-01 · Phases 1–4 complete; updated Worker deployed; local `Investment`, `Inspiration`, and `Automations` projects merged into D1 + R2 (`server_rev: 3`); live bootstrap/refresh verified on registered `device_id: 2`; `/Applications/Planning.app` updated and configured for `storage_mode: "remote"` (local SQLite untouched as read-only backup). Physical two-device concurrent validation remains optional follow-up  
-**Related:** `PRODUCT.md`, `doc/ROUTE_ACTION_MATRIX.md`, `doc/RESEARCH_WORKFLOW_STRATEGY.md`, `AGENTS.md`
+**Status:** Hybrid Architecture Implemented · 2026-12-02 · Ordinary Research syncs to Cloudflare D1 + R2 while Automations (definitions, occurrences, snapshots, automation tasks/runs/bodies, and local attachments) live exclusively in device-local SQLite (`<data_dir>/automations.sqlite3`, schema v4); client-side distributed automation leases removed; `script/split_local_automations.py` added for per-device cutover and D1 pruning (Worker lease/activity endpoints retained during client rollout; live D1 prune pending operator cutover)
+**Related:** `PRODUCT.md`, `doc/ROUTE_ACTION_MATRIX.md`, `doc/RESEARCH_WORKFLOW_STRATEGY.md`, `doc/HYBRID_AUTOMATIONS_CUTOVER.md`, `AGENTS.md`
 
 ## Background
 
@@ -30,8 +30,9 @@ Three findings drive this design:
 
 ### Goals
 
-- **Cloud-primary structured storage on Cloudflare D1**: Use Cloudflare D1 (Free tier: 500 MB per database, up to 10 databases / 5 GB total, 5M row reads/day, 100k row writes/day) as the sole persisted source of truth for all ordinary Research data (`projects`, `topics`, `tasks`, `research_requests`, `runs`, `run_bodies`, `policies`, `publications`) and Automations data (`automations`, `automation_occurrences`, `occurrence_snapshots`, period outputs), plus shared workspace settings.
-- **Attachment storage on Cloudflare R2**: Store all PDF, PNG, JPEG, and WebP attachments (`attachments/`, up to 25 MiB each) in Cloudflare R2 under content-addressed `content_sha256` object keys, with an on-demand local read cache for previewing and local agent execution.
+- **Cloud-primary ordinary Research on Cloudflare D1**: Use Cloudflare D1 (Free tier: 500 MB per database, up to 10 databases / 5 GB total, 5M row reads/day, 100k row writes/day) as the sole remote source of truth for ordinary Research data (`ProjectKind::User` `projects`, non-automation `topics`, `tasks`, `research_requests`, `runs`, `run_bodies`, `policies`, `publications`, `notification_jobs`) and shared workspace settings (`model_profiles`, `active_model_profile`, `research_config`, `report_publishing`, `notification_config`, `max_concurrent_runs`).
+- **Device-local Automations on SQLite v4**: Keep `automations`, `automation_occurrences`, `occurrence_snapshots`, `ProjectKind::Automation` projects, and all automation-owned `topics`, `research_requests`, `tasks`, `runs`, `run_bodies`, `publications`, `notification_jobs`, `automation_schema_version`, `max_concurrent_automations`, and automation attachments in a per-device `<data_dir>/automations.sqlite3` database so machine-local paths/environments never fail on peer devices and scheduled triggers never duplicate across devices.
+- **Attachment storage on Cloudflare R2**: Store all PDF, PNG, JPEG, and WebP attachments (`attachments/`, up to 25 MiB each) imported on ordinary Research tasks in Cloudflare R2 under content-addressed `content_sha256` object keys, with an on-demand local read cache for previewing and local agent execution. Attachments imported on automation tasks stay local-only.
 - **Run storage slimming (logs + prompts)**: Strip noisy execution traces (`tool_use`, `reasoning`, duplicate `text`, `step_*`) from `AgentRun.logs`, keeping only compact lifecycle and failure diagnostics while preserving all four existing domain signals (`src/goal_steps.rs`, `src/retries.rs`, and `src/research.rs`). Keep the full agent prompt only while a run can still be dispatched, retried, resumed or used for report regeneration; terminal historical prompts are stored empty without removing run output, sources or input signatures.
 - **Remove the Technical details UI**: Remove the **Technical details** button, menu item, modal section, and raw log viewer from the application UI (`src/controls.rs`, `src/run_views.rs`, `src/automation_views/render.rs`, `src/views/content.rs`, `src/run_errors.rs`, `src/archive_app.rs`, i18n catalogs, and related docs), leaving concise human-readable diagnostics on failed or blocked steps.
 - **EdgeOne acceleration proxy**: Route desktop HTTPS API requests through Tencent Cloud EdgeOne to the Cloudflare Worker origin with strict cache bypass and tuned WAF/payload rules.
@@ -40,7 +41,7 @@ Three findings drive this design:
 ### Non-goals
 
 - Local-First offline write queues, dual-SQLite bidirectional sync, or automated CRDT merge logic.
-- Cross-device synchronization of ephemeral agent working directories (`projects/project-*/`, `automations/`), active CLI subprocesses, or ego(lite) browser sessions.
+- Cross-device synchronization of Automations (`automations`, `automation_occurrences`, local paths, or scheduled triggers), ephemeral agent working directories (`projects/project-*/`, `automations/`), active CLI subprocesses, or ego(lite) browser sessions.
 - Multi-user accounts, OAuth portals, or multi-tenant billing; the system targets a single operator across multiple personal devices using a shared bearer token.
 - Rewriting `u64` domain identifiers across the codebase into UUID strings.
 
@@ -51,8 +52,9 @@ Three findings drive this design:
 ```mermaid
 flowchart LR
     subgraph DeviceA["Device A (macOS)"]
-        UIA["TaskApp UI (gpui-kit)"] --> StoreA["In-memory Store"]
-        StoreA --> PWA["Remote persistence worker"]
+        UIA["TaskApp UI (gpui-kit)"] --> StoreA["In-memory Store (Merged Research + Local Automations)"]
+        StoreA --> PWA["Hybrid persistence worker (RemoteStorage + SqliteV4)"]
+        PWA --> LocalAutoA[("Device-local automations.sqlite3")]
         ConfigA["Machine-local remote-config.json"] -.-> PWA
         CacheA["Local attachment cache (by sha256)"] -.-> UIA
     end
@@ -64,7 +66,7 @@ flowchart LR
     subgraph CF["Cloudflare"]
         CFW["Cloudflare Workers HTTPS API (/v1/*)"]
         RLY["Pages Function relay (wthayp-remote-relay.pages.dev)"]
-        D1[("Cloudflare D1 (Primary DB, 500 MB free)")]
+        D1[("Cloudflare D1 (Primary Research DB, 500 MB free)")]
         D1A[("Optional future D1 shards (up to 10 DBs / 5 GB)")]
         R2[("Cloudflare R2 Bucket (attachments/)")]
         CFW --> D1
@@ -74,12 +76,13 @@ flowchart LR
     end
 
     subgraph DeviceB["Device B (macOS)"]
-        PWB["Remote persistence worker"] --> StoreB["In-memory Store"]
+        PWB["Hybrid persistence worker (RemoteStorage + SqliteV4)"] --> StoreB["In-memory Store"]
+        PWB --> LocalAutoB[("Device-local automations.sqlite3")]
         StoreB --> UIB["TaskApp UI (gpui-kit)"]
     end
 
-    PWA -->|"HTTPS + Bearer token"| EO
-    PWB -->|"HTTPS + Bearer token"| EO
+    PWA -->|"Research HTTPS + Bearer token"| EO
+    PWB -->|"Research HTTPS + Bearer token"| EO
     EO -->|"HTTPS origin wthayp-remote-relay.pages.dev"| RLY
 ```
 
@@ -88,50 +91,50 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant App as Desktop App
+    participant LocalDB as automations.sqlite3
     participant EO as Tencent EdgeOne
     participant W as Cloudflare Worker
     participant D1 as Cloudflare D1
     participant R2 as Cloudflare R2
 
-    Note over App,D1: Startup hydration (no local SQLite DB)
+    Note over App,D1: Hybrid startup hydration
     App->>EO: GET /v1/bootstrap (Bearer token)
     EO->>W: Forward (no cache)
     W->>D1: Batch read tables (excluding run_bodies)
-    D1-->>W: Structured rows + server_rev
-    W-->>App: Gzipped JSON snapshot
+    D1-->>W: Research rows + server_rev (legacy automation rows stripped)
+    App->>LocalDB: Load device-local automations + occurrences
+    App->>App: Merge Research + Local Automations (collision check)
 
-    Note over App,D1: Batched mutation commit from persistence_worker
-    App->>EO: POST /v1/commit (device_id, client_gen, expected_rev, StoreDelta)
-    EO->>W: Forward
-    W->>D1: Idempotency check + D1.batch() atomic upsert/delete + bump server_rev
-    D1-->>W: { server_rev, effects }
-    W-->>App: Durable receipt
+    Note over App,D1: Hybrid mutation commit from persistence_worker
+    alt Ordinary Research or shared settings
+        App->>EO: POST /v1/commit (device_id, client_gen, expected_rev, delta)
+        EO->>W: Forward
+        W->>D1: Idempotency check + D1.batch() atomic upsert/delete + bump server_rev
+        D1-->>W: { server_rev, already_durable }
+    else Local Automations only (0 network calls)
+        App->>LocalDB: Immediate SQLite transaction + intent_hash dedup
+    end
 
-    Note over App,R2: Attachment import & lazy read
+    Note over App,R2: Ordinary Research attachment import & lazy read
     App->>EO: HEAD /v1/attachments/{sha256}
     EO->>W: Forward
     alt Missing in R2
-        App->>EO: PUT /v1/attachments/{sha256} (or PUT presigned R2 URL)
+        App->>EO: PUT /v1/attachments/{sha256}
         W->>R2: put(key, stream)
     end
-
-    Note over App,D1: Multi-device automation lease
-    App->>EO: POST /v1/leases/acquire (automation_id, trigger_key, device_id)
-    W->>D1: Conditional INSERT/UPDATE on automation_leases
-    D1-->>W: Acquired / HeldByOther
-    W-->>App: Lease decision
 ```
 
-### 1. Data ownership boundary (Cloud vs. Machine-local)
+### 1. Data ownership boundary (Cloud vs. Device-local)
 
 | Category | Storage location | Scope & behavior |
 | :--- | :--- | :--- |
-| `projects`, `topics`, `tasks`, `research_requests`, `policies`, `publications` | **Cloudflare D1** | Shared across all devices; loaded at startup via `/v1/bootstrap`. |
-| `automations`, `automation_occurrences`, `occurrence_snapshots` | **Cloudflare D1** | Shared across all devices; schedule triggers coordinate via D1 leases. |
-| `runs` (metadata + slimmed logs) | **Cloudflare D1** | Shared metadata (`agent`, `model`, `stage`, `status`, timestamps, `session_id`, slimmed `logs`). |
-| `run_bodies` (final reports, step outputs, automation outputs) | **Cloudflare D1** | Loaded lazily on demand (`GET /v1/runs/:id/body`) using the existing `lazy_bodies` mechanism in `Store`. |
-| Shared `meta` (`model_profiles`, `active_model_profile`, `research_config`, `report_publishing`, `notification_config`, `notification_jobs`, `max_concurrent_runs`, `max_concurrent_automations`, counters) | **Cloudflare D1** | Shared across devices (with machine-local fields stripped). |
-| PDF / PNG / JPEG / WebP attachments (`attachments/`) | **Cloudflare R2** | Content-addressed immutable blobs `attachments/{content_sha256}.{ext}`; `Attachment` metadata stays in D1 (`tasks` / `runs` / `research_requests`), keeping `legacy_signature_payload` and `signature_payload` in `src/attachments.rs` byte-identical. Cached locally under `cache/attachments/{sha256}.{ext}` on demand. |
+| Ordinary `projects` (`ProjectKind::User`), `topics`, `tasks`, `research_requests`, `policies`, ordinary `publications` & `notification_jobs` | **Cloudflare D1** | Shared across all devices; loaded at startup via `/v1/bootstrap` (any legacy D1 automation rows are stripped in memory). |
+| Ordinary `runs` (metadata + slimmed logs) | **Cloudflare D1** | Shared metadata (`agent`, `model`, `stage`, `status`, timestamps, `session_id`, slimmed `logs`). |
+| Ordinary `run_bodies` (final reports, step outputs) | **Cloudflare D1** | Loaded lazily on demand (`GET /v1/runs/:id/body`) via `HistoryReader` `BodyTarget::Remote`. |
+| Shared `meta` (`default_model`, `model_profiles`, `active_model_profile`, `research_config`, `report_publishing`, `notification_config`, `max_concurrent_runs`) | **Cloudflare D1** | Shared across devices (with machine-local and automation-local fields stripped). |
+| `automations`, `automation_occurrences`, `occurrence_snapshots`, `ProjectKind::Automation`, automation `topics`, `research_requests`, `tasks`, `runs`, `run_bodies`, automation `publications` & `notification_jobs`, `automation_schema_version`, `max_concurrent_automations`, `next_id`, `run_id_floor` | **Device-local SQLite (`<data_dir>/automations.sqlite3`)** | Strictly per-device; zero cross-device sync, zero remote commits, local indexed pagination and local `BodyTarget::Local` reads via `HistoryReader::start_hybrid`. |
+| PDF / PNG / JPEG / WebP attachments on ordinary Research tasks (`attachments/`) | **Cloudflare R2** | Content-addressed immutable blobs `attachments/{content_sha256}.{ext}`; `Attachment` metadata stays in D1, keeping `legacy_signature_payload` and `signature_payload` in `src/attachments.rs` byte-identical. Cached locally under `cache/attachments/{sha256}.{ext}` on demand. |
+| Attachments on automation tasks (`attachments/`) | **Machine-local disk** | Imported via `import_file_local` / `import_bytes_local` without uploading to R2. |
 | `api_base_url`, `auth_token`, `device_id`, local workspace working root | **Machine-local JSON** | Stored only in `~/Library/Application Support/What the hell are you planning/remote-config.json` with `0600` permissions; never uploaded to D1. |
 | `opencode_path`, UI preferences (`appearance`, `liquid_glass`, `interface_language`, `last_active_project`) | **Machine-local sidecar** | Stored only in `<workspace>/cache/machine-local.json` and merged over bootstrap metadata locally; never uploaded to D1. |
 | Agent working folders (`projects/project-*/`, `automations/`), running subprocesses, ego(lite) browser Spaces | **Machine-local disk** | Ephemeral per-device runtime folders created under the configured local working root; never synced. |
@@ -194,13 +197,13 @@ Removing **Technical details** simplifies the interface in line with `PRODUCT.md
   - `src/run_errors.rs`, `src/archive_app.rs`, `src/i18n_catalog*.rs`: remove references telling users to "Open Technical details" or "Check its technical details"; replace with direct retry/settings/session guidance.
   - Update `PRODUCT.md`, `doc/ROUTE_ACTION_MATRIX.md`, and QA suites (`src/research_qa.rs`, `src/affordance_qa.rs`, `src/recovery_qa.rs`, `src/simplify_qa.rs`) when implementing Phase 1.
 
-### 4. Multi-device consistency & capacity growth
+### 4. Multi-device consistency, hybrid local automations & capacity growth
 
-- **Refreshing state across devices**: D1 maintains a monotonic integer `server_rev` in `server_meta` and records every changed entity key in `server_commits`. While the workspace is idle (no uncommitted local edits, no active/queued runs, no open overlays or drafts), desktop clients poll `GET /v1/changes?since=<local_rev>` on a 30-second timer and when the window regains focus. A response containing only this device's commits advances the local revision via `fetch_max`; a peer commit, a metadata-only commit, or a truncated/empty-commit history triggers a clean `GET /v1/bootstrap` rehydrate. The snapshot is discarded if this device committed while it was downloading, and applying it sends `SyncRemoteState` to the persistence worker so `RemoteStorage.expected_rev` and `meta_cache` stay aligned with the UI `Store`. Remote startup also skips global destructive interruption/reconciliation of in-flight runs and occurrences so opening a second device does not clobber active work on a peer.
-- **Collision-free 52-bit `u64` ID generation**: `POST /v1/devices/register` assigns each device a unique 10-bit `device_id` (`1..=1023`) via an atomic `UPDATE ... RETURNING` slot allocation and returns `id_epoch_ms` (`1_767_225_600_000`, `2026-01-01T00:00:00Z`). When `device_id > 0` (`storage_mode: "remote"`), `Store` activates `RemoteIdAllocator` (seeded above any existing same-device IDs on startup and idle refresh) and mints monotonic 52-bit JS-safe IDs (`<= 2^53 - 1`) for projects, topics, research requests, tasks, runs, automations, and automation occurrences using `((elapsed_sec_32 & 0xFFFF_FFFF) << 20) | ((device_id_10 & 0x3FF) << 10) | (seq_10 & 0x3FF)`. Local SQLite mode (`device_id == 0`) keeps sequential `next_id` / `max() + 1` counters unchanged.
+- **Refreshing state across devices**: D1 maintains a monotonic integer `server_rev` in `server_meta` and records every changed entity key in `server_commits`. While the workspace is idle (no uncommitted local edits, no active/queued runs, no open overlays or drafts), desktop clients poll `GET /v1/changes?since=<local_rev>` on a 30-second timer and when the window regains focus. A response containing only this device's commits advances the local revision via `fetch_max`; a peer commit, a metadata-only commit, or a truncated/empty-commit history triggers a clean `GET /v1/bootstrap` rehydrate of ordinary Research state. `apply_remote_refresh` extracts and merges the current device-local automations via `Store::merge_local_automations`, preserves `history_cache` and local automation `run_body_state`, and leaves local automation schedules/runs undisturbed. Remote startup skips interrupting peer ordinary Research runs, while still running automation-scoped recovery (`recover_interrupted_automation_runs`, `recover_automation_publications`, `recover_automation_notifications`, and `recover_automations`) against device-local state.
+- **Collision-free 52-bit `u64` ID generation**: `POST /v1/devices/register` assigns each device a unique 10-bit `device_id` (`1..=1023`) via an atomic `UPDATE ... RETURNING` slot allocation and returns `id_epoch_ms` (`1_767_225_600_000`, `2026-01-01T00:00:00Z`). When `device_id > 0` (`storage_mode: "remote"`), `Store` activates `RemoteIdAllocator` (seeded above any existing same-device IDs on startup, idle refresh, and hybrid merge) and mints monotonic 52-bit JS-safe IDs (`<= 2^53 - 1`) using `((elapsed_sec_32 & 0xFFFF_FFFF) << 20) | ((device_id_10 & 0x3FF) << 10) | (seq_10 & 0x3FF)`. Local-only mode (`device_id == 0`) keeps sequential `next_id` / `max() + 1` counters unchanged.
 - **Optimistic concurrency & idempotency**: `POST /v1/commit` carries `(device_id, client_gen, expected_rev)`. The Worker deduplicates retries via `server_commits(device_id, client_gen)`, wraps `D1.batch()` in a constraint-race recovery path that returns `200 already_durable` or `409 Conflict` instead of `500`, and lets the client refresh and retry cleanly.
-- **Automation period deduplication & non-blocking UI**: Before starting a scheduled period, a device acquires a D1 lease via `POST /v1/leases/acquire` on a background executor thread (never blocking GPUI UI frames), renews active leases every 600 seconds while tracked (even if no future schedule is due), and releases leases when an occurrence finishes, is interrupted, or disappears. When another device already holds the lease, the peer skips local execution without writing a conflicting `automation` mutation to D1. A conditional `INSERT ... ON CONFLICT ... WHERE expires_at <= now OR device_id = self` guarantees a single holder, so two open laptops never execute the same scheduled occurrence twice.
-- **Non-blocking attachment caching**: `upload_imported_attachment` checks `HEAD /v1/attachments/:sha256` before `PUT`, and `ensure_remote_attachment` checks both `attachments/<name>` and the content-addressed `cache/attachments/{sha256}.{ext}` cache before hitting R2. UI attachment preview rendering uses local-only disk/cache resolution (`resolve_local`) and spawns deduplicated background fetches with backoff when remote images are not yet cached locally.
+- **Hybrid commit routing & local automations isolation**: `RemoteStorage` attaches `<data_dir>/automations.sqlite3` on the persistence worker thread and partitions every `StagedGroup` by entity ownership (`ProjectKind::Automation`, `automation_id`, `automation_occurrence_id`, `PlanningOwner`, and tracked ownership sets) before writing. Purely automation groups (ticks, runs, edits, local publications, local automation notifications) commit strictly to local SQLite with an `intent_hash` dedup key (`commits` table) and make **zero HTTP `/v1/commit` calls**; purely ordinary Research groups commit strictly to D1; mixed groups commit remote first and local second idempotently. `HistoryReader::start_hybrid` answers automation history pagination and `BodyTarget::Local` reads directly from `automations.sqlite3` while routing `BodyTarget::Remote` reads to the 4-worker HTTP pool. Client-side distributed automation leases (`remote_leases*` / `/v1/leases/*`) have been removed because each device owns its own local automations independently.
+- **Non-blocking attachment caching**: On ordinary Research tasks, `upload_imported_attachment` checks `HEAD /v1/attachments/:sha256` before `PUT`, and `ensure_remote_attachment` checks both `attachments/<name>` and the content-addressed `cache/attachments/{sha256}.{ext}` cache before hitting R2. UI attachment preview rendering uses local-only disk/cache resolution (`resolve_local`) and spawns deduplicated background fetches with backoff when remote images are not yet cached locally. Automation tasks import attachments via `import_file_local` / `import_bytes_local` without uploading to R2.
 - **Scaling past 500 MB (Cloudflare D1 Free Tier headroom)**:
   - After merging the secondary Mac workspace and compacting terminal/superseded run prompts, the live production D1 `database_size` is 32,296,960 bytes (~30.8 MiB), leaving more than 465 MB of headroom in one database.
   - If a single D1 database ever approaches ~400 MB, Cloudflare's Free tier permits **10 D1 databases (5 GB total)**. Workers can bind a secondary archive DB (`DB_ARCHIVE_1`) for older `run_bodies` and `server_commits` transparently behind `GET /v1/runs/:id/body`, or the operator can upgrade to Workers Paid ($5/month) for 10 GB per database with zero code changes.
@@ -380,12 +383,12 @@ All endpoints require `Authorization: Bearer <API_TOKEN>` (except `/v1/health` r
 | `GET /v1/changes?since=<rev>` | Cross-device change detection | Resp `{ server_rev, commits: [...], entities: [...], deleted_keys: [...] }` (falls back to `full_refresh: true` if `since` is older than retained `server_commits` window). The Rust client uses `commits[].device_id` to skip its own writes, then rehydrates from `/v1/bootstrap` when another device changed state. |
 | `POST /v1/commit` | Persist one `StoreDelta` | Req `{ device_id, client_gen, expected_rev, changes, deletions, metadata }` → Worker runs `D1.batch()` atomically; Resp `{ server_rev, already_durable }` or `409` on conflict |
 | `GET /v1/runs/:id/body` | Lazy-load report/output | Resp `{ run_id, body }` |
-| `GET /v1/automations/:id/activity` | Indexed period history | Query `limit`, `watermark`, optional `cursor_utc` / `cursor_rank` / `cursor_id`; filters by `rev <= watermark` (so migrated rows with higher local `activity_seq` remain visible) with `limit + 1` pagination; Resp `{ contract, rows, next, total, unread, metrics }`, where `contract.kind` is `stable` or `invalidated` and `metrics` is currently a zero-valued placeholder |
+| `GET /v1/automations/:id/activity` | Legacy indexed period history (unused by hybrid clients; retained in Worker for backward compatibility) | Query `limit`, `watermark`, optional `cursor_utc` / `cursor_rank` / `cursor_id` |
 | `HEAD /v1/attachments/:sha256` | Deduplication check before upload | `200` if present in `attachments_index` / R2, `404` otherwise |
 | `PUT /v1/attachments/:sha256` | Upload PDF/image (<= 25 MiB) | Raw binary body + `Content-Type` + `X-Attachment-Ext`; verified SHA-256 on Worker before writing `R2.put` + `attachments_index` |
 | `GET /v1/attachments/:sha256` | Download attachment to local cache | Streams object from R2 with `Content-Type` and `ETag` |
-| `POST /v1/leases/acquire` | Claim automation occurrence slot | Req `{ automation_id, trigger_key, device_id, ttl_sec }` → Resp `{ acquired: bool, holder_device_id, expires_at }` |
-| `POST /v1/leases/renew` / `release` | Renew or release lease | Extends `expires_at` or deletes lease row |
+| `POST /v1/leases/acquire` | Legacy automation lease endpoint (unused by hybrid clients; retained in Worker during rollout) | Req `{ automation_id, trigger_key, device_id, ttl_sec }` → Resp `{ acquired: bool, holder_device_id, expires_at }` |
+| `POST /v1/leases/renew` / `release` | Legacy lease renew/release (unused by hybrid clients; retained in Worker during rollout) | Extends `expires_at` or deletes lease row |
 | `POST /v1/migrate/batch` | One-time bulk migration upsert | Chunked table batches (`<= 50` rows, `<= 400 KiB` payload per call), idempotent `INSERT OR REPLACE` |
 | `GET /v1/migrate/verify` | Post-migration verification | Returns per-table rows and `payload_bytes`; the CLI additionally compares every row payload, run body and attachment byte-for-byte |
 
@@ -430,23 +433,30 @@ Store machine-local settings in `~/Library/Application Support/What the hell are
 }
 ```
 
-`storage_mode` is `local` by default. Setting it to `remote` makes startup fetch
-`/v1/bootstrap`, run the ordered persistence worker against `/v1/commit`, read
-period history and report bodies from the Worker, and download attachments into
-the local workspace on demand. The first remote start registers a device slot
-and writes it back to this file atomically. Machine-local preferences such as
-`opencode_path`, appearance, language and the last active project stay in
-`workspace/cache/machine-local.json` and are never uploaded.
+`storage_mode` is `local` by default. Setting it to `remote` enables hybrid mode:
+startup fetches `/v1/bootstrap` (stripping any legacy automation rows), opens or
+creates `<local_workspace_dir>/workspace/automations.sqlite3` (schema v4, without
+auto-importing pre-merge `workspace.sqlite3` so unmerged device-local IDs cannot
+collide with D1 research IDs), merges ordinary Research with local Automations,
+routes Research mutations to `/v1/commit` and Automation mutations locally to
+`automations.sqlite3`, and downloads Research attachments on demand. The first
+remote start registers a device slot and writes it back to `remote-config.json`
+atomically. Machine-local preferences such as `opencode_path`, appearance,
+language and the last active project stay in `workspace/cache/machine-local.json`
+and are never uploaded.
 
 Use a single shared blocking `reqwest` client with connection pooling and gzip response decompression in the background persistence worker so UI scrolling remains non-blocking. The current feature set negotiates HTTP/1.1 unless HTTP/2 is explicitly enabled; zstd is not enabled.
 
-### 4. Migration CLI
+### 4. Migration and cutover CLIs
 
 `script/migrate_remote_db.py` is read-only by default. It reads `api_base_url`
 and `auth_token` from the private `remote-config.json`, accepts schema v3 or v4,
-strips machine-local paths and metadata, slims run logs, compacts terminal and
-superseded run prompts, moves run output into `run_bodies`, fills attachment
-content hashes from local bytes, and applies the chunked migration contract.
+strips machine-local paths/metadata and all automation-owned rows (`automations`,
+`occurrence_snapshots`, `automation_occurrences`, `ProjectKind::Automation`,
+and automation `topics`/`research_requests`/`tasks`/`runs`/`run_bodies`/`publications`/`notification_jobs`),
+slims run logs, compacts terminal and superseded run prompts, moves run output
+into `run_bodies`, fills attachment content hashes for remaining ordinary Research
+attachments, and applies the chunked migration contract.
 
 ```bash
 python3 script/migrate_remote_db.py \
@@ -463,6 +473,25 @@ python3 script/migrate_remote_db.py \
 missing R2 objects, bumps `server_rev` once, then reads every table row, report
 body, and attachment back for exact verification. `--verify-only` repeats that
 verification without writing.
+
+For existing D1 workspaces that already hold merged multi-device automations,
+`script/split_local_automations.py` (also dry-run by default and guarded by
+`workspace.lock`) exports each device's slice to `<data_dir>/automations.sqlite3`
+before pruning automation rows from D1:
+
+```bash
+# Inspect remote automations and ID buckets (<10000 vs >=10000)
+python3 script/split_local_automations.py export-remote
+
+# Export a device slice to <local_workspace_dir>/workspace/automations.sqlite3
+python3 script/split_local_automations.py export-remote --max-id 9999 --apply
+
+# After all devices have exported and upgraded, preview/prune automation rows from D1
+python3 script/split_local_automations.py prune-remote
+python3 script/split_local_automations.py prune-remote --apply
+```
+
+See [HYBRID_AUTOMATIONS_CUTOVER.md](../doc/HYBRID_AUTOMATIONS_CUTOVER.md) for the step-by-step multi-device cutover procedure and the post-cutover cleanup checklist for these one-time scripts and legacy Worker routes.
 
 ## Rollout plan
 
@@ -497,7 +526,9 @@ verification without writing.
 - **EdgeOne origin reachability**: `*.workers.dev` is unreachable from mainland China, so EdgeOne now targets the Pages relay `wthayp-remote-relay.pages.dev`, which reaches the Worker through a service binding. A future custom Cloudflare zone could replace the relay, but the relay path is the supported configuration while this account has no active zone.
 - **Credential security**: `auth_token` grants full read/write access to the workspace. Never log it, store `remote-config.json` with `0600` permissions, and rotate `API_TOKEN` via `wrangler secret` immediately if a device is lost.
 - **Prompt compaction is one-way**: Cleared historical prompts are redundant agent input, not user-authored content, but they cannot be reconstructed from D1 after compaction. Rely on D1 Time Travel or a database export if forensic recovery is required. Retry, recovery and report-regeneration exceptions are covered by unit and migration tests.
-- **Mixed-version clients**: A desktop build predating this policy can re-send full prompts for terminal runs it later saves. Deploy the updated client before treating the corrected `database_size` as a permanent baseline, and rerun the same compaction predicate if an old client writes again.
+- **Mixed-version clients**: A desktop build predating prompt compaction can re-send full prompts for terminal runs it later saves, and a client predating hybrid storage can still read/write automation rows in D1. Keep the Worker's `/v1/leases/*` and `/v1/automations/:id/activity` routes active until every device runs the hybrid build and `script/split_local_automations.py export-remote` has completed before running `prune-remote --apply`.
+- **Hybrid ID collision guard**: `automations.sqlite3` is never seeded automatically from an old pre-merge `workspace.sqlite3` because legacy sequential IDs on a secondary device (`< 10000`) could collide with another device's ordinary Research IDs in D1. `Store::merge_local_automations` and `script/split_local_automations.py` reject colliding IDs explicitly.
+- **No cross-device automation visibility**: By design, an automation definition, occurrence history, and local automation attachments exist only on the device where they were created. Configured online notification channels and GitHub report publishing remain the cross-device delivery mechanisms if summaries are needed elsewhere.
 
 ## Update log
 
@@ -523,3 +554,5 @@ verification without writing.
   - Verified live `live_remote_bootstrap_hydrates_the_production_workspace` (registered `device_id: 2`, exact table count match) and `live_remote_refresh_hydrates_the_production_workspace` (`rev 3 -> 3`), passed `cargo test --quiet` (855 unit + 2 integration tests passed, 5 ignored), and built & ad-hoc signed the release binary into `/Applications/Planning.app` while leaving the local `workspace.sqlite3` intact as a read-only backup.
 - **2026-12-01 (run prompt retention and production correction)**: Added a shared prompt storage projection for local SQLite and remote D1, documented in §2 as the **Run prompt retention policy**. Full prompts are retained only for Queued/Running/Failed/Interrupted attempts and Succeeded Advise reports needed by Regenerate; Succeeded Collect/Analyze/Goal, Cancelled, Stale, Blocked and Simulated prompts are stored empty. The migration CLI applies the same rule. Corrected the production D1 snapshot in place: 416 terminal rows lost their duplicated prompt, prompt payload fell from 30.8 MB to 15.1 MB, `database_size` fell from 55.7 MB to 40 MB, and all 585 run bodies and 132 Succeeded Advise prompts remained intact. `cargo test --quiet` passed 858 tests (5 ignored), migration tests passed 13, and the live remote bootstrap test passed against the corrected database.
 - **2026-12-01 (failed-attempt prompt compaction)**: Split `Failed` retention by attempt. A prompt is kept only for the task's latest non-planning failed attempt while automatic retries remain; superseded attempts, planning failures and exhausted retries are stored empty because manual retry rebuilds the prompt and auto-retry only accepts the latest attempt. `Store::push_run` clears superseded prompts at append time, `Store::storage_projection` corrects hydrated stores, and the migration CLI mirrors the per-task latest-attempt lookup. Corrected production D1 in place: 190 `Failed` rows lost 5,529,865 prompt bytes, the run payload fell from 15,665,154 to 10,022,391 bytes, total prompt bytes fell from 10,704,995 to 5,175,130 (132 Succeeded Advise plus 47 Interrupted), and `database_size` fell from 39,976,960 to 32,296,960 bytes. All 785 runs and 585 bodies remained intact. `cargo test --quiet` passed 860 tests (5 ignored) and migration tests passed 13.
+- **2026-12-02 (hybrid local automations split)**: Decoupled device-local Automations from cloud-synced ordinary Research under `storage_mode: "remote"`. Added `Store` ownership predicates, `strip_automation_data`, `extract_automation_store`, `merge_local_automations` (with ID collision checks), and automation-scoped startup recovery (`recover_interrupted_automation_runs`, `recover_automation_publications`, `recover_automation_notifications`). Added `<data_dir>/automations.sqlite3` helpers (`SqliteV4::open_or_create_local_automations`, `commit_hybrid_local`), hybrid group partitioning in `RemoteStorage` (zero `/v1/commit` calls for pure automation mutations), `HistoryReader::start_hybrid` (`BodyTarget::Local` / `BodyTarget::Remote`), non-destructive `apply_remote_refresh` merge, and local-only attachment import for automation tasks (`import_file_local` / `import_bytes_local`). Removed client-side `remote_leases` state and lease RPCs while keeping Worker endpoints intact for rolling upgrade compatibility. Updated `script/migrate_remote_db.py` to exclude automation data and added `script/split_local_automations.py` (`export-remote` and `prune-remote`, dry-run by default). Verified `cargo test --quiet` (864 unit + 2 integration tests passed, 5 ignored), Python CLI unit tests (16 passed), Worker tests (10 passed), and `script/check_icons.py` (50 registered icons). Live D1 and `/Applications/Planning.app` were left unchanged pending operator cutover.
+- **2026-12-02 (primary Mac cutover & runbook)**: Exported bucket `< 10000` (`id=1..4`, 35 occurrences, 131 run bodies) to local `automations.sqlite3` on the primary Mac (`device_id: 1`), verified live hybrid bootstrap (`rev=423`, 4 automations) and refresh (`423 -> 423`), and installed/signed the release binary into `/Applications/Planning.app`. Added `doc/HYBRID_AUTOMATIONS_CUTOVER.md` documenting the one-time secondary-Mac cutover steps, D1 pruning, and post-cutover cleanup of temporary scripts and legacy Worker routes.

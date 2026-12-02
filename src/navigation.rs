@@ -421,7 +421,13 @@ impl TaskApp {
         {
             return false;
         }
-        if self.remote_attach.is_some() {
+        let is_local_automation = self
+            .store
+            .runs()
+            .iter()
+            .find(|run| run.id == run_id)
+            .is_some_and(|run| self.store.run_is_automation_owned(run));
+        if self.remote_attach.is_some() && !is_local_automation {
             // Remote body reads cross the network; switch to the task/result
             // immediately with a loading placeholder instead of freezing the UI.
             self.request_run_body(run_id);

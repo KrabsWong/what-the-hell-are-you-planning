@@ -492,7 +492,7 @@ impl TaskApp {
             ("chrono / chrono-tz", "0.4 / 0.10"),
             ("mermaid-rs-renderer", "0.3.1"),
             ("mermaid-ink-rs", "0.1.0"),
-            ("latex-rust", "3.0.1"),
+            ("mitex / typst", "0.2.4 / 0.15.1"),
             ("usvg", "0.46"),
             ("sha2 / hmac", "0.10 / 0.12"),
             ("libc", "0.2"),

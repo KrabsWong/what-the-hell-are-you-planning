@@ -851,47 +851,47 @@ impl TaskApp {
                     })
                 })
         });
-        head = head.child(
-            row()
-                .gap_2()
-                .items_center()
-                .flex_shrink_0()
-                .when(archived, |d| d.child(
-                    button(format!("restore-archived-{id}"), "Restore")
-                        .icon(assets::IconName::RotateCw)
-                        .h(px(28.)).px_2().text_sm()
-                        .tooltip(crate::i18n::tr("Restore this archived research and its retained results"))
-                        .on_click(cx.listener(move |a, _, _, cx| a.restore_archived(id, cx))),
-                ))
-                .when_some(result_target, |d, target| {
-                    d.child(
-                        primary_button(
-                            if is_goal {
-                                "research-task-result"
-                            } else {
-                                "task-view-result"
-                            },
-                            if result_is_report {
-                                "View final report"
-                            } else {
-                                "View latest result"
-                            },
+        if !in_modal {
+            head = head.child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .flex_shrink_0()
+                    .when(archived, |d| d.child(
+                        button(format!("restore-archived-{id}"), "Restore")
+                            .icon(assets::IconName::RotateCw)
+                            .h(px(28.)).px_2().text_sm()
+                            .tooltip(crate::i18n::tr("Restore this archived research and its retained results"))
+                            .on_click(cx.listener(move |a, _, _, cx| a.restore_archived(id, cx))),
+                    ))
+                    .when_some(result_target, |d, target| {
+                        d.child(
+                            primary_button(
+                                if is_goal {
+                                    "research-task-result"
+                                } else {
+                                    "task-view-result"
+                                },
+                                if result_is_report {
+                                    "View final report"
+                                } else {
+                                    "View latest result"
+                                },
+                            )
+                            .h(px(28.)).px_2().text_sm()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.task_detail_modal = None;
+                                    this.record_origin();
+                                    this.view_task_result(target, cx)
+                                }),
+                            ),
                         )
-                        .h(px(28.)).px_2().text_sm()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.task_detail_modal = None;
-                                this.record_origin();
-                                this.view_task_result(target, cx)
-                            }),
-                        ),
-                    )
-                })
-                .when(!in_modal && (result_target.is_some() || is_goal), |d| d.child(
-                    div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)),
-                ))
-                .when(!in_modal, |d| {
-                    d.when_some(overview, |d, overview| {
+                    })
+                    .when(result_target.is_some() || is_goal, |d| d.child(
+                        div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)),
+                    ))
+                    .when_some(overview, |d, overview| {
                         d.child(
                             quiet_button("period-overview", "Overview")
                                 .h(px(28.)).px_2().text_sm()
@@ -915,24 +915,21 @@ impl TaskApp {
                         .on_click(cx.listener(move |a, _, w, cx| {
                             a.open_task_neighbor(&next, false, w, cx);
                         })))
-                })
-                .child(div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)))
-                .child(
-                    tool_icon(
-                        "task-actions-menu",
-                        assets::IconName::Ellipsis,
-                        "More task actions",
-                    )
-                    .h(px(28.)).w(px(28.))
-                    .dropdown_menu_with_anchor(
-                        Anchor::TopRight,
-                        move |mut menu, _, _| {
-                            let edit = task_menu_entity.clone();
-                            let archive = task_menu_entity.clone();
-                            let versions = task_menu_entity.clone();
-                            menu = menu
-                                .label(crate::i18n::tr(if is_goal { "Goal" } else { "Task" }))
-                                .item(
+                    .child(div().w(px(1.)).h_4().mx_2().flex_shrink_0().bg(rgb(colors.border_strong)))
+                    .child(
+                        tool_icon(
+                            "task-actions-menu",
+                            assets::IconName::Ellipsis,
+                            "More task actions",
+                        )
+                        .h(px(28.)).w(px(28.))
+                        .dropdown_menu_with_anchor(
+                            Anchor::TopRight,
+                            move |mut menu, _, _| {
+                                let edit = task_menu_entity.clone();
+                                let archive = task_menu_entity.clone();
+                                let versions = task_menu_entity.clone();
+                                menu = menu.item(
                                     PopupMenuItem::new(crate::i18n::tr("Edit task"))
                                         .icon(assets::IconName::Pencil)
                                         .disabled(editing_disabled)
@@ -943,97 +940,98 @@ impl TaskApp {
                                             });
                                         }),
                                 );
-                            if show_version_history {
-                                menu = menu.item(
-                                    PopupMenuItem::new(crate::i18n::tr("Version history"))
-                                        .icon(assets::IconName::Clock)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = versions.update(cx, |a, cx| {
-                                                a.open_previous_versions(id, w, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                            if let Some((topic_id, topic_project)) = menu_topic {
-                                let rename = task_menu_entity.clone();
-                                let moving = task_menu_entity.clone();
-                                let replan = task_menu_entity.clone();
-                                menu = menu.separator().label(crate::i18n::tr("Research"));
-                                if can_replan {
+                                if show_version_history {
                                     menu = menu.item(
-                                        PopupMenuItem::new(crate::i18n::tr("Replan"))
-                                            .icon(assets::IconName::RefreshCw)
+                                        PopupMenuItem::new(crate::i18n::tr("Version history"))
+                                            .icon(assets::IconName::Clock)
                                             .on_click(move |_, w, cx| {
-                                                let _ = replan.update(cx, |a, cx| {
-                                                    a.open_topic_replan(topic_id, w, cx);
-                                                });
-                                            }),
-                                    );
-                                } else if let Some(req_id) = regenerate_request {
-                                    let regen = task_menu_entity.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(crate::i18n::tr("Regenerate"))
-                                            .icon(assets::IconName::RefreshCw)
-                                            .disabled(plan_running)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = regen.update(cx, |a, cx| {
-                                                    a.task_detail_modal = None;
-                                                    a.retry_research_request(req_id, cx);
+                                                let _ = versions.update(cx, |a, cx| {
+                                                    a.open_previous_versions(id, w, cx);
                                                 });
                                             }),
                                     );
                                 }
-                                menu = menu
-                                    .item(
-                                        PopupMenuItem::new(crate::i18n::tr("Rename topic"))
-                                            .icon(assets::IconName::Pencil)
-                                            .on_click(move |_, w, cx| {
-                                                let _ = rename.update(cx, |a, cx| {
-                                                    a.open_topic_editor(
-                                                        topic_project,
-                                                        Some(topic_id),
-                                                        w,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(crate::i18n::tr("Move to project…"))
-                                            .icon(assets::IconName::Folder)
-                                            .disabled(editing_disabled)
-                                            .on_click(move |_, w, cx| {
-                                                let _ = moving.update(cx, |a, cx| {
-                                                    a.request_topic_move(topic_id, w, cx);
-                                                });
-                                            }),
+                                if let Some((topic_id, topic_project)) = menu_topic {
+                                    let rename = task_menu_entity.clone();
+                                    let moving = task_menu_entity.clone();
+                                    let replan = task_menu_entity.clone();
+                                    menu = menu.separator();
+                                    if can_replan {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(crate::i18n::tr("Replan"))
+                                                .icon(assets::IconName::RefreshCw)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = replan.update(cx, |a, cx| {
+                                                        a.open_topic_replan(topic_id, w, cx);
+                                                    });
+                                                }),
+                                        );
+                                    } else if let Some(req_id) = regenerate_request {
+                                        let regen = task_menu_entity.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(crate::i18n::tr("Regenerate"))
+                                                .icon(assets::IconName::RefreshCw)
+                                                .disabled(plan_running)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = regen.update(cx, |a, cx| {
+                                                        a.task_detail_modal = None;
+                                                        a.retry_research_request(req_id, cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu = menu
+                                        .item(
+                                            PopupMenuItem::new(crate::i18n::tr("Rename topic"))
+                                                .icon(assets::IconName::Pencil)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = rename.update(cx, |a, cx| {
+                                                        a.open_topic_editor(
+                                                            topic_project,
+                                                            Some(topic_id),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(crate::i18n::tr("Move to project…"))
+                                                .icon(assets::IconName::Folder)
+                                                .disabled(editing_disabled)
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = moving.update(cx, |a, cx| {
+                                                        a.request_topic_move(topic_id, w, cx);
+                                                    });
+                                                }),
+                                        );
+                                }
+                                if !automation_owned {
+                                    menu = menu.separator().item(
+                                        PopupMenuItem::new(crate::i18n::tr(match (archived, is_goal) {
+                                            (true, true) => "Restore goal",
+                                            (true, false) => "Restore task",
+                                            (false, true) => "Archive goal",
+                                            (false, false) => "Archive task",
+                                        }))
+                                        .icon(assets::IconName::Archive)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = archive.update(cx, |a, cx| {
+                                                if a.store.task_is_archived(id) {
+                                                    a.restore_archived(id, cx);
+                                                } else {
+                                                    a.archive_task(id, w, cx);
+                                                }
+                                            });
+                                        }),
                                     );
-                            }
-                            if !automation_owned {
-                                menu = menu.separator().item(
-                                    PopupMenuItem::new(crate::i18n::tr(match (archived, is_goal) {
-                                        (true, true) => "Restore goal",
-                                        (true, false) => "Restore task",
-                                        (false, true) => "Archive goal",
-                                        (false, false) => "Archive task",
-                                    }))
-                                    .icon(assets::IconName::Archive)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = archive.update(cx, |a, cx| {
-                                            if a.store.task_is_archived(id) {
-                                                a.restore_archived(id, cx);
-                                            } else {
-                                                a.archive_task(id, w, cx);
-                                            }
-                                        });
-                                    }),
-                                );
-                            }
-                            menu
-                        },
+                                }
+                                menu
+                            },
+                        ),
                     ),
-                ),
-        );
+            );
+        }
         let mut children: Vec<_> = self
             .store
             .tasks()

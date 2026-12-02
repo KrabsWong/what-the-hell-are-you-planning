@@ -342,13 +342,13 @@ impl TaskApp {
         let context_task = self.task_result_context();
         let inline_task_actions =
             ongoing && !readable && !planning && run_goal.is_some() && run.research_kind.is_some();
-        let origin_label = if project_plan.is_some() {
-            "Project details"
-        } else if context_task
+        let is_topic_level = context_task
             .and_then(|id| self.store.task(id))
             .and_then(|t| t.research.as_ref())
-            .is_some_and(|r| r.kind == ResearchKind::Goal)
-        {
+            .is_some_and(|r| r.kind == ResearchKind::Goal);
+        let origin_label = if project_plan.is_some() {
+            "Project details"
+        } else if is_topic_level {
             "View original goal"
         } else {
             "View original task"
@@ -357,9 +357,14 @@ impl TaskApp {
         let is_final_report = run.research_kind == Some(ResearchKind::Advise)
             && run.status == "Succeeded"
             && !self.store.task_is_archived(run.task_id);
-        let result_topic = (!planning && run.automation_occurrence_id.is_none())
-            .then(|| self.store.task_topic(run.task_id).map(|t| t.id))
+        let result_topic_info = (!planning && run.automation_occurrence_id.is_none())
+            .then(|| {
+                self.store
+                    .task_topic(run.task_id)
+                    .map(|t| (t.id, t.project_id))
+            })
             .flatten();
+        let result_topic = result_topic_info.map(|(id, _)| id);
         if is_final_report {
             let source_id = run.id;
             let regeneration_notice =
@@ -461,7 +466,14 @@ impl TaskApp {
             let entity = cx.entity().downgrade();
             let copy = result_presentation.reader_text();
             let origin_task_id = context_task.unwrap_or(id);
-            let version_task = if !planning && run.automation_occurrence_id.is_none() {
+            let topic_editing_disabled = self.store.task_is_archived(origin_task_id)
+                || self.task_running(origin_task_id)
+                || self.goal_busy(origin_task_id)
+                || self.task_running(id);
+            let version_task = if is_topic_level
+                && !planning
+                && run.automation_occurrence_id.is_none()
+            {
                 if !self.previous_version_entries(origin_task_id).is_empty() {
                     Some(origin_task_id)
                 } else if origin_task_id != id && !self.previous_version_entries(id).is_empty() {
@@ -513,11 +525,6 @@ impl TaskApp {
                         let entity = entity.clone();
                         let has_copy = readable && !copy.is_empty();
                         if has_copy || version_task.is_some() {
-                            menu = menu.label(crate::i18n::tr(if is_final_report {
-                                "Report"
-                            } else {
-                                "Result"
-                            }));
                             if has_copy {
                                 let copy = copy.clone();
                                 menu = menu.item(
@@ -553,7 +560,7 @@ impl TaskApp {
                             menu = menu.separator();
                         }
                         let origin_entity = entity.clone();
-                        menu = menu.label(crate::i18n::tr("Research")).item(
+                        menu = menu.item(
                             gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
                                 origin_label,
                             ))
@@ -570,7 +577,9 @@ impl TaskApp {
                                 });
                             }),
                         );
-                        if let Some(topic_id) = result_topic {
+                        if is_topic_level
+                            && let Some((topic_id, topic_project)) = result_topic_info
+                        {
                             if can_replan {
                                 let replan_entity = entity.clone();
                                 menu = menu.item(
@@ -603,6 +612,41 @@ impl TaskApp {
                                     ),
                                 );
                             }
+                            let rename_entity = entity.clone();
+                            let move_entity = entity.clone();
+                            menu = menu
+                                .item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Rename topic",
+                                    ))
+                                    .icon(assets::IconName::Pencil)
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = rename_entity.update(cx, |a, cx| {
+                                                a.open_topic_editor(
+                                                    topic_project,
+                                                    Some(topic_id),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    gpui_kit::component::menu::PopupMenuItem::new(crate::i18n::tr(
+                                        "Move to project…",
+                                    ))
+                                    .icon(assets::IconName::Folder)
+                                    .disabled(topic_editing_disabled)
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = move_entity.update(cx, |a, cx| {
+                                                a.request_topic_move(topic_id, w, cx);
+                                            });
+                                        },
+                                    ),
+                                );
                         }
                         menu
                     },

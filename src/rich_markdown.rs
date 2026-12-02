@@ -267,12 +267,12 @@ mod tests {
     #[test]
     fn renders_diagrams_and_latex_offline() {
         for source in [
-            include_str!("../fixtures/mermaid/gates.mmd"),
-            include_str!("../fixtures/mermaid/state.mmd"),
-            include_str!("../fixtures/mermaid/sequence.mmd"),
-            include_str!("../fixtures/mermaid/class.mmd"),
-            include_str!("../fixtures/mermaid/er.mmd"),
-            include_str!("../fixtures/mermaid/xychart.mmd"),
+            include_str!("../tests/fixtures/mermaid/gates.mmd"),
+            include_str!("../tests/fixtures/mermaid/state.mmd"),
+            include_str!("../tests/fixtures/mermaid/sequence.mmd"),
+            include_str!("../tests/fixtures/mermaid/class.mmd"),
+            include_str!("../tests/fixtures/mermaid/er.mmd"),
+            include_str!("../tests/fixtures/mermaid/xychart.mmd"),
         ] {
             let g = prepare(source, true, true).unwrap();
             assert!(g.width > 10. && g.height > 10.);
@@ -358,27 +358,27 @@ Literal code: `$x^2$`. Currency: \$5 and \$10.
     for (name, source) in [
         (
             "flowchart",
-            include_str!("../fixtures/mermaid/gates.mmd"),
+            include_str!("../tests/fixtures/mermaid/gates.mmd"),
         ),
         (
             "state",
-            include_str!("../fixtures/mermaid/state.mmd"),
+            include_str!("../tests/fixtures/mermaid/state.mmd"),
         ),
         (
             "sequence",
-            include_str!("../fixtures/mermaid/sequence.mmd"),
+            include_str!("../tests/fixtures/mermaid/sequence.mmd"),
         ),
         (
             "class",
-            include_str!("../fixtures/mermaid/class.mmd"),
+            include_str!("../tests/fixtures/mermaid/class.mmd"),
         ),
         (
             "er",
-            include_str!("../fixtures/mermaid/er.mmd"),
+            include_str!("../tests/fixtures/mermaid/er.mmd"),
         ),
         (
             "xychart",
-            include_str!("../fixtures/mermaid/xychart.mmd"),
+            include_str!("../tests/fixtures/mermaid/xychart.mmd"),
         ),
     ] {
         cases.push((

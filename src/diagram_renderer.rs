@@ -64,12 +64,12 @@ mod tests {
     #[test]
     fn reader_uses_native_diagram_theme_and_keeps_legacy_types() {
         for source in [
-            include_str!("../fixtures/mermaid/gates.mmd"),
-            include_str!("../fixtures/mermaid/state.mmd"),
-            include_str!("../fixtures/mermaid/sequence.mmd"),
-            include_str!("../fixtures/mermaid/class.mmd"),
-            include_str!("../fixtures/mermaid/er.mmd"),
-            include_str!("../fixtures/mermaid/xychart.mmd"),
+            include_str!("../tests/fixtures/mermaid/gates.mmd"),
+            include_str!("../tests/fixtures/mermaid/state.mmd"),
+            include_str!("../tests/fixtures/mermaid/sequence.mmd"),
+            include_str!("../tests/fixtures/mermaid/class.mmd"),
+            include_str!("../tests/fixtures/mermaid/er.mmd"),
+            include_str!("../tests/fixtures/mermaid/xychart.mmd"),
         ] {
             let (light, dark) = render_pair(source).unwrap();
             let expected = mermaid_ink_rs::render(source, &diagram_options(true)).unwrap();

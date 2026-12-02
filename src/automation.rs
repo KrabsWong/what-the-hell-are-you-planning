@@ -755,6 +755,22 @@ impl crate::domain::Store {
         };
         !goals.is_empty() && goals.iter().all(|goal| self.goal_tasks_complete(*goal))
     }
+    /// Drop persisted occurrences whose owning automation definition is missing
+    /// so an orphaned local or synced run cannot block workspace startup.
+    pub fn prune_orphan_occurrences(&mut self) {
+        let valid_ids: std::collections::HashSet<u64> = self
+            .automations()
+            .iter()
+            .map(|definition| definition.id)
+            .collect();
+        if self
+            .all_occurrences()
+            .iter()
+            .any(|occurrence| !valid_ids.contains(&occurrence.automation_id))
+        {
+            self.retain_occurrences(|occurrence| valid_ids.contains(&occurrence.automation_id));
+        }
+    }
     /// Reject duplicate persisted identities or trigger keys after loading a workspace.
     pub fn validate_automation_integrity(&self) -> Result<(), String> {
         let mut automation_ids = std::collections::HashSet::new();
@@ -1287,6 +1303,9 @@ mod tests {
         store.pop_occurrence();
         store.occurrence_at_mut(0).unwrap().automation_id = 99;
         assert!(store.validate_automation_integrity().is_err());
+        store.prune_orphan_occurrences();
+        assert!(store.all_occurrences().is_empty());
+        assert!(store.validate_automation_integrity().is_ok());
     }
 
     #[test]

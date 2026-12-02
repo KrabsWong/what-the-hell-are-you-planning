@@ -28,7 +28,7 @@ fn run_root() -> PathBuf {
 const CASE_ENV: &str = "LIVE_PERSISTENCE_QA_CASE";
 const ROOT_ENV: &str = "LIVE_PERSISTENCE_QA_ROOT";
 const SEQUENTIAL_ENV: &str = "LIVE_PERSISTENCE_QA_SEQUENTIAL";
-const CASES: [&str; 42] = [
+const CASES: [&str; 43] = [
     "core",
     "reopen",
     "pending-quit",
@@ -53,6 +53,7 @@ const CASES: [&str; 42] = [
     "lazy-period-hydration",
     "lazy-research-queue",
     "lazy-dependency-view",
+    "lazy-dependency-done-retry",
     "archive-permanent-delete",
     "lazy-research-queue-retry",
     "lazy-research-queue-pause",
@@ -169,6 +170,9 @@ fn run_case(case: &str) -> Result<(), String> {
             archive_permanent_delete(&root.join("archive-permanent-delete"))
         }
         "lazy-dependency-view" => lazy_dependency_view(&root.join("lazy-dependency-view")),
+        "lazy-dependency-done-retry" => {
+            lazy_dependency_done_retry(&root.join("lazy-dependency-done-retry"))
+        }
         "lazy-research-queue" => lazy_research_queue(&root.join("lazy-research-queue"), "normal"),
         "lazy-research-queue-retry" => {
             lazy_research_queue(&root.join("lazy-research-queue-retry"), "retry")
@@ -4004,6 +4008,102 @@ fn lazy_dependency_view(root: &Path) -> Result<(), String> {
         );
     })
     .map_err(|error| error.to_string())?;
+    let _ = cx.update_window(handle, |_, w, _| w.remove_window());
+    Ok(())
+}
+
+fn lazy_dependency_done_retry(root: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let mut store = Store::empty();
+    store.set_default_model("fixture/model".into());
+    store.project_mut(1).unwrap().directory = root.to_string_lossy().into_owned();
+    let goal = store.create_research_goal(
+        "Done step retry".into(),
+        "Hydrate lazy prerequisite for failed retry of a Done step".into(),
+        1,
+    )?;
+    let steps = store.apply_research_plan(goal, r#"{"tasks":[{"title":"Collect","instructions":"Find evidence","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"Use evidence","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"Report","kind":"advise","depends_on":[1]}]}"#)?;
+    let mut collect_run = store.prepare_run(steps[0])?;
+    collect_run.status = "Succeeded".into();
+    collect_run.output = "Saved prerequisite evidence".into();
+    let collect_run_id = collect_run.id;
+    store.push_run(collect_run);
+    store.set_stage(steps[0], Stage::Done)?;
+
+    let mut prior_analyze = store.prepare_run(steps[1])?;
+    prior_analyze.status = "Succeeded".into();
+    prior_analyze.output = "Prior analysis".into();
+    store.push_run(prior_analyze);
+    store.set_stage(steps[1], Stage::Done)?;
+
+    // A subsequent retry failed without an [error] log prefix while stage remained Done.
+    let mut failed_retry = store.prepare_run(steps[1])?;
+    failed_retry.status = "Failed".into();
+    failed_retry.output = "Upstream rate limit".into();
+    store.push_run(failed_retry);
+
+    // Keep startup hydration off the prerequisite so it remains lazy until steps[1] is opened.
+    let other = store.create_research_goal(
+        "Newer attempt".into(),
+        "Keep startup target off the prerequisite".into(),
+        1,
+    )?;
+    let other_steps = store.apply_research_plan(other, r#"{"tasks":[{"title":"Collect","instructions":"Collect","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"Analyze","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"Report","kind":"advise","depends_on":[1]}]}"#)?;
+    let mut newer = store.prepare_run(other_steps[0])?;
+    newer.status = "Succeeded".into();
+    assert!(newer.output.is_empty());
+    store.push_run(newer);
+
+    let path = seed_store(root, &store)?;
+    let (mut cx, handle, app) = open_live(root, &path)?;
+    pump_until(
+        &mut cx,
+        handle,
+        &app,
+        "startup before done-step retry view",
+        |a| !a.live_has_pending_receipts() && startup_gate_clear(a),
+    )?;
+    cx.update(|cx| {
+        let a = app.read(cx);
+        assert!(a.store.run_body_is_lazy(collect_run_id));
+        assert!(a.store.research_result(steps[0]).is_none());
+    });
+    cx.update_window(handle, |_, w, cx| {
+        app.update(cx, |a, cx| a.open_task(steps[1], w, cx));
+    })
+    .map_err(|error| error.to_string())?;
+    cx.update(|cx| {
+        assert!(
+            app.read(cx).history_needs_pump(),
+            "opening a failed retry of a Done step must hydrate its lazy prerequisite"
+        )
+    });
+    advance_until(&mut cx, &app, "done-step retry dependency hydration", |a| {
+        !a.store.run_body_is_lazy(collect_run_id) && a.store.research_result(steps[0]).is_some()
+    })?;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find("step-run").disabled().is_none(),
+            "Retry step must unlock after the prerequisite body loads"
+        );
+        assert!(
+            w.try_find(format!("step-prerequisite-{}", steps[0])).is_none(),
+            "hydrated prerequisite must not appear as unfinished"
+        );
+    })
+    .map_err(|error| error.to_string())?;
+    cx.update(|cx| {
+        let reason = app
+            .read(cx)
+            .store
+            .step_block_reason(steps[1])
+            .expect("blocked step must expose failure detail");
+        assert!(
+            reason.contains("Last attempt failed"),
+            "unexpected block reason: {reason}"
+        );
+    });
     let _ = cx.update_window(handle, |_, w, _| w.remove_window());
     Ok(())
 }

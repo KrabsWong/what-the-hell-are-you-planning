@@ -38,6 +38,7 @@ pub(crate) fn normalize_loaded(store: &mut crate::domain::Store) -> Result<(), S
             crate::automation::AUTOMATION_SCHEMA_VERSION
         ));
     }
+    store.prune_orphan_occurrences();
     store.validate_automation_integrity()?;
     store.normalize_topics();
     store.normalize_planning_ownership();

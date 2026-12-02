@@ -76,6 +76,10 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "规划运行不能携带自动化时段链接。",
     ),
     (
+        "A prerequisite result failed to load. Open it to retry.",
+        "前置结果加载失败，请打开对应步骤重试。",
+    ),
+    (
         "A previous save is still waiting for its durable receipt. Its changes stay in the workspace and retry automatically.",
         "上一次保存仍在等待持久化回执。更改已保留在工作区中，并会自动重试。",
     ),
@@ -795,6 +799,7 @@ pub(crate) static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ("Legacy result", "旧版结果"),
     ("Live persistence is unavailable.", "实时持久化不可用。"),
     ("Live progress", "实时进度"),
+    ("Loading prerequisite results…", "正在加载前置结果…"),
     ("Loading saved report…", "正在加载已保存的报告…"),
     ("Loading your work…", "正在加载你的工作…"),
     (

@@ -80,7 +80,7 @@ impl Store {
             .filter(|task| {
                 !self.task_is_archived(task.id)
                     && task.automation_id.is_none()
-                    && task.stage == Stage::InProgress
+                    && !matches!(task.stage, Stage::Backlog | Stage::Cancelled)
                     && task
                         .research
                         .as_ref()
@@ -505,5 +505,13 @@ mod tests {
             }
         );
         assert!(s.active_goal_topic_heads().is_empty());
+
+        // A previously Done goal whose execution state is Active (e.g. retrying
+        // or refreshing a step) must still be an eligible topic head.
+        s.set_stage(b1, Stage::Done).unwrap();
+        let seq = s.next_goal_queue_seq();
+        s.set_goal_execution_state(b1, GoalExecutionState::Active { queue_seq: seq });
+        assert_eq!(s.active_goal_topic_heads(), vec![b1]);
+        assert!(s.goal_is_active_topic_head(b1));
     }
 }

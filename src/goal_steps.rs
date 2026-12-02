@@ -323,19 +323,32 @@ impl TaskApp {
         let checking = self.recovery_blocks_task(id);
         let active = self.task_running(id);
         let cancelled = task.stage == Stage::Cancelled;
-        let dependencies: Vec<_> = research
-            .depends_on
-            .iter()
-            .copied()
-            .filter(|dep| {
-                if archived {
-                    crate::archive_presentation::validated_history_result(&self.store, *dep)
-                        .is_none()
-                } else {
-                    self.store.research_result(*dep).is_none()
+        let mut missing_dependencies = Vec::new();
+        let mut pending_body_runs = Vec::new();
+        for dep in research.depends_on.iter().copied() {
+            if archived {
+                if crate::archive_presentation::validated_history_result(&self.store, dep)
+                    .is_none()
+                {
+                    missing_dependencies.push(dep);
                 }
-            })
-            .collect();
+            } else if self.store.research_result(dep).is_none() {
+                if let Some(run_id) = self.store.research_result_body_pending(dep) {
+                    pending_body_runs.push(run_id);
+                } else {
+                    missing_dependencies.push(dep);
+                }
+            }
+        }
+        let pending_body_failed = pending_body_runs.iter().any(|run_id| {
+            matches!(
+                self.run_body_state.get(run_id),
+                Some(
+                    crate::history_reader::BodyLoad::Failed { .. }
+                        | crate::history_reader::BodyLoad::Absent
+                )
+            )
+        });
         let latest = self
             .store
             .runs()
@@ -347,7 +360,8 @@ impl TaskApp {
             || checking
             || active
             || cancelled
-            || !dependencies.is_empty()
+            || !missing_dependencies.is_empty()
+            || !pending_body_runs.is_empty()
             || !self.storage_error.is_empty();
         let label = if state == ExecutionStatus::Done {
             "Run again"
@@ -366,8 +380,12 @@ impl TaskApp {
             "Reopen this step before running it again."
         } else if active {
             "This step is already running or queued."
-        } else if !dependencies.is_empty() {
+        } else if !missing_dependencies.is_empty() {
             "Finish the upstream steps before running this one."
+        } else if pending_body_failed {
+            "A prerequisite result failed to load. Open it to retry."
+        } else if !pending_body_runs.is_empty() {
+            "Loading prerequisite results…"
         } else if !self.storage_error.is_empty() {
             "Local storage must recover before dispatch."
         } else {
@@ -414,12 +432,26 @@ impl TaskApp {
                 },
             )));
         }
+        let mut loading_prerequisite = false;
         for dep in research
             .depends_on
             .iter()
             .copied()
             .filter(|dep| self.store.research_result(*dep).is_none())
         {
+            if let Some(run_id) = self.store.research_result_body_pending(dep) {
+                let failed = matches!(
+                    self.run_body_state.get(&run_id),
+                    Some(
+                        crate::history_reader::BodyLoad::Failed { .. }
+                            | crate::history_reader::BodyLoad::Absent
+                    )
+                );
+                if !failed {
+                    loading_prerequisite = true;
+                    continue;
+                }
+            }
             let Some(task) = self.store.task(dep) else {
                 continue;
             };
@@ -430,24 +462,29 @@ impl TaskApp {
                 ),
             );
         }
+        if loading_prerequisite {
+            actions = actions.child(muted("Loading prerequisite results…", cx));
+        }
         let blocked_detail = (self.display_task_status(id).execution == ExecutionStatus::Blocked)
             .then(|| {
-                self.store
+                let log_detail = self
+                    .store
                     .runs()
                     .iter()
                     .rev()
                     .find(|r| r.task_id == id && r.project_plan.is_none())
+                    .and_then(|run| {
+                        run.logs.iter().rev().find(|line| {
+                            crate::run_errors::is_browser_handoff(line)
+                                || ["[error]", "[interrupted]", "[workspace]", "[stream error]"]
+                                    .iter()
+                                    .any(|prefix| line.starts_with(prefix))
+                        })
+                    })
+                    .map(|line| crate::run_errors::user_message(line).to_owned());
+                log_detail.or_else(|| self.store.step_block_reason(id))
             })
-            .flatten()
-            .and_then(|run| {
-                run.logs.iter().rev().find(|line| {
-                    crate::run_errors::is_browser_handoff(line)
-                        || ["[error]", "[interrupted]", "[workspace]", "[stream error]"]
-                            .iter()
-                            .any(|prefix| line.starts_with(prefix))
-                })
-            })
-            .map(|line| crate::run_errors::user_message(line).to_owned());
+            .flatten();
         if let Some(detail) = blocked_detail {
             actions = actions.child(crate::views::notice(
                 crate::views::NoticeTone::Danger,

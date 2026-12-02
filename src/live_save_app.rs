@@ -7,7 +7,7 @@
 //! the ordered journal writes it next.
 
 use crate::app::TaskApp;
-use crate::domain::{Stage, Store};
+use crate::domain::Store;
 use gpui_kit::{Context, Window};
 
 /// Stable instance identity for an open task editor. Reopening the same task
@@ -1294,7 +1294,12 @@ impl TaskApp {
             let Some(task) = self.store.task(step) else {
                 continue;
             };
-            if task.stage == Stage::Done {
+            // A step that completed previously can become Blocked/Waiting again
+            // (e.g. a later retry failed) while task.stage remains Stage::Done.
+            // Skip only steps that are still Done and not currently selected.
+            if self.selected() != Some(step)
+                && self.store.step_state(step) == crate::goal_steps::StepState::Done
+            {
                 continue;
             }
             let Some(research) = task.research.as_ref() else {

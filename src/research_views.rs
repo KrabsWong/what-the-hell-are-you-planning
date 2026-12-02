@@ -840,6 +840,17 @@ impl TaskApp {
                     )),
             );
         }
+        let live_status = (!archived && research.kind != ResearchKind::Goal)
+            .then(|| self.display_task_status(id))
+            .filter(|status| {
+                matches!(
+                    status.execution,
+                    crate::execution_status::ExecutionStatus::Running
+                        | crate::execution_status::ExecutionStatus::Queued
+                        | crate::execution_status::ExecutionStatus::Retrying
+                        | crate::execution_status::ExecutionStatus::Stopping
+                )
+            });
         if let Some(run) = self
             .store
             .runs()
@@ -847,7 +858,7 @@ impl TaskApp {
             .rev()
             .find(|run| run.project_plan.is_none() && run.task_id == id)
         {
-            panel = panel.child(execution_metadata(
+            let meta = execution_metadata(
                 format!(
                     "{} #{}",
                     if archived {
@@ -864,7 +875,22 @@ impl TaskApp {
                     run.model.as_str()
                 },
                 cx,
-            ));
+            );
+            if let Some(status) = live_status.as_ref() {
+                panel = panel.child(
+                    row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(meta)
+                        .child(chip(status.label(), status.execution.color(cx), cx)),
+                );
+            } else {
+                panel = panel.child(meta);
+            }
+        }
+        if let Some(status) = live_status {
+            panel = panel.child(muted(status.reason, cx));
         }
         if research.kind == ResearchKind::Goal {
         } else {

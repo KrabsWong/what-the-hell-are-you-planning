@@ -106,10 +106,6 @@ impl RemoteRefresh {
         }
     }
 
-    pub(crate) fn wake_now(&self) {
-        self.wake.store(true, Ordering::Relaxed);
-    }
-
     pub(crate) fn set_idle(&self, idle: bool) {
         self.idle.store(idle, Ordering::Relaxed);
     }

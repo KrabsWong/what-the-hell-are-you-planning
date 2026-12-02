@@ -165,10 +165,6 @@ impl RemoteApi {
         })
     }
 
-    pub(crate) fn health(&self) -> Result<Value, RemoteError> {
-        self.get_json_timeout("/v1/health", Duration::from_secs(10))
-    }
-
     pub(crate) fn register_device(&self, name: &str, platform: &str) -> Result<Value, RemoteError> {
         self.post_json_timeout(
             "/v1/devices/register",

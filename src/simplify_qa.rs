@@ -1558,18 +1558,6 @@ fn navigation_checks(
     .unwrap();
 }
 
-fn choose_menu(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, trigger: &str, item: usize) {
-    cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| w.click(trigger.to_string(), cx))
-        .unwrap();
-    cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| w.render_frame(cx))
-        .unwrap();
-    cx.update_window(handle, |_, w, cx| w.within("popup-menu").click(item, cx))
-        .unwrap();
-    cx.run_until_parked();
-}
-
 fn choose_menu_label(
     cx: &mut HeadlessAppContext,
     handle: AnyWindowHandle,

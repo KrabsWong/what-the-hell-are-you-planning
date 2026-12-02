@@ -55,10 +55,6 @@ pub(crate) fn lock_attempt_in(
     opencode::lock_session_in(&lease, lease_dir).map_err(|error| error.replace("OpenCode", "Codex"))
 }
 
-pub fn start(request: Request) -> Result<Running, String> {
-    opencode::start_codex(request)
-}
-
 pub(crate) fn start_with_runtime(
     request: Request,
     runtime: Option<opencode::RunRuntimePaths>,

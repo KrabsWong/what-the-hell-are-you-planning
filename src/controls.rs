@@ -212,39 +212,3 @@ pub fn single_line_text(id: impl Into<ElementId>, title: impl Into<String>) -> S
             .h_full(),
         )
 }
-
-/// Long menu labels wrap, including mixed CJK text.
-/// The tooltip keeps the complete value predictable for unusually long names.
-pub fn task_menu_item(title: String) -> gpui_kit::component::menu::PopupMenuItem {
-    labeled_menu_item("menu-task-title", title)
-}
-
-/// A menu row with a stable id, wrapped long labels and the complete value in
-/// its tooltip. Menu rows are a documented compound exception: no extra border
-/// inside the popup.
-pub fn labeled_menu_item(
-    id: impl Into<ElementId>,
-    title: String,
-) -> gpui_kit::component::menu::PopupMenuItem {
-    let id = id.into();
-    gpui_kit::component::menu::PopupMenuItem::element(move |w, _| {
-        row_button(id.clone(), "")
-            .w((w.viewport_size().width - px(100.)).min(px(440.)))
-            .h_auto()
-            .min_h(px(20.))
-            .p_0()
-            .min_w_0()
-            .tooltip(crate::i18n::tr(title.clone()))
-            .accessibility_label(crate::i18n::tr(title.clone()))
-            // Long English/CJK labels wrap instead of disappearing at a fixed
-            // one-line width; the tooltip remains for unusually long values.
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .line_height(relative(1.35))
-                    .child(title.clone()),
-            )
-    })
-}

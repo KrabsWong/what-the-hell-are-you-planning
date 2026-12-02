@@ -33,12 +33,6 @@ pub(crate) fn observed<E: Element<PrepaintState = Option<Hitbox>> + InteractiveE
 }
 use crate::navigation::CrumbTarget;
 
-enum CollectionRow {
-    Project(u64, String, usize),
-    Topic(Option<u64>, String, usize),
-    Task(Box<Task>),
-}
-
 pub(crate) fn row() -> Div {
     div().flex().items_center().gap_2()
 }

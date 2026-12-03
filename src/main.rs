@@ -106,8 +106,6 @@ mod publishing_qa;
 #[cfg(feature = "qa")]
 mod qa;
 mod recovery;
-#[cfg(feature = "qa")]
-mod recovery_qa;
 mod remote_api;
 mod remote_config;
 mod remote_refresh;
@@ -342,16 +340,6 @@ fn main() {
     #[cfg(all(feature = "qa", target_os = "macos"))]
     if std::env::args().any(|arg| arg == "--qa-native-glass") {
         native_glass::preview();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-recovery-scroll") {
-        recovery_qa::scroll();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-recovery") {
-        recovery_qa::run();
         return;
     }
     #[cfg(feature = "qa")]

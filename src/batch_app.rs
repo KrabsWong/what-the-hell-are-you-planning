@@ -198,7 +198,6 @@ impl TaskApp {
     }
 
     pub fn pause_todo_batch(&mut self, cx: &mut Context<Self>) {
-        self.stop_recovery_queue();
         if let Some(batch) = &mut self.todo_batch {
             if batch.state == BatchState::Running {
                 let pending_goals: Vec<u64> = batch
@@ -352,7 +351,6 @@ impl TaskApp {
         self.start_pump(cx);
     }
     pub fn cancel_todo_batch(&mut self, cx: &mut Context<Self>) {
-        self.stop_recovery_queue();
         // Detach first: cancellation callbacks must not schedule replacement work.
         let pending_runs: Vec<u64> = self
             .batch_pending_runs

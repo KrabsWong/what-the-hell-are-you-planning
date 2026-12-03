@@ -282,7 +282,6 @@ impl TaskApp {
                 batch.state = crate::batch::BatchState::Finished;
             }
         }
-        self.prune_archived_recovery_queue();
         if let Err(error) = self.live_can_accept_auxiliary() {
             self.storage_error = error;
             return;

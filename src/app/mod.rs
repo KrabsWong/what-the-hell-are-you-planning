@@ -33,7 +33,6 @@ pub enum Scope {
     Project(u64),
     Topic(u64),
     Archive,
-    Recovery,
     Research,
     Automations,
     AutomationRuns,
@@ -1897,8 +1896,7 @@ impl TaskApp {
             Route::AutomationResults(_) => {
                 Route::automation_results(None, self.automation_ui.history_limit.max(1))
             }
-            Route::PausedProjects
-            | Route::MarketResearch
+            Route::MarketResearch
             | Route::Settings(_)
             | Route::AutomationList => Route::research_list(ResearchScope::All, self.all_status),
         }
@@ -2136,7 +2134,6 @@ impl TaskApp {
                 .map(|t| t.display_name())
                 .unwrap_or_default(),
             Scope::Archive => crate::i18n::tr_string("Archive"),
-            Scope::Recovery => crate::i18n::tr_string("Paused projects"),
             Scope::Research => crate::i18n::tr_string("Market research"),
             Scope::Automations => crate::i18n::tr_string("Automations"),
             Scope::AutomationRuns => crate::i18n::tr_string("Automation results"),

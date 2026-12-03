@@ -135,7 +135,7 @@ impl TaskApp {
             self.error = "Restore the archived topic or goal before executing.".into();
         } else if self.recovery_blocks_task(id) {
             self.error =
-                "Check this task’s previous session in Paused projects before starting again."
+                "Check this task’s previous session in the topic or goal before starting again."
                     .into();
         } else if self.task_running(id) {
             self.error =
@@ -280,7 +280,7 @@ impl TaskApp {
             });
         if self.recovery_blocks_run(&run) && !retry_pending_unknown {
             self.error =
-                "Check the previous session in Paused projects before starting again.".into();
+                "Check the previous session in the topic or goal before starting again.".into();
             cx.notify();
             return None;
         }

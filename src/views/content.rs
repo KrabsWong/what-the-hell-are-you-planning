@@ -46,7 +46,6 @@ impl TaskApp {
         } else {
             match self.scope() {
                 Scope::Topic(id) => self.topic_view(id, cx),
-                Scope::Recovery => self.recovery_view(cx),
                 Scope::Research => self.research_view(cx),
                 Scope::Automations => self.automations(cx),
                 Scope::AutomationRuns => self.automation_results(cx),

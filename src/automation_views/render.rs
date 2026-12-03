@@ -42,7 +42,11 @@ impl TaskApp {
     fn automation_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let mut definitions: Vec<_> = self.store.automations().iter().collect();
-        definitions.sort_by_key(|definition| definition.id);
+        definitions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let mut content = col()
             .id("automation-list-scroll")
             .track_scroll(&self.automation_ui.scroll)
@@ -112,6 +116,7 @@ impl TaskApp {
                 DefinitionStatus::Archived => "Archived",
             };
             let lifecycle_status = definition.status;
+            let is_paused = lifecycle_status == DefinitionStatus::Paused;
             let run_enabled =
                 definition.approval_current() && lifecycle_status != DefinitionStatus::Archived;
             let (latest_label, latest_gap, latest_activity) = latest
@@ -154,9 +159,21 @@ impl TaskApp {
                     .flex_shrink_0()
                     .rounded(px(crate::appearance::GROUP_RADIUS))
                     .border_1()
-                    .border_color(rgb(colors.line))
-                    .bg(rgb(colors.panel))
-                    .hover(|d| d.bg(rgb(colors.hover)))
+                    .border_color(rgb(if is_paused {
+                        colors.subtle_line
+                    } else {
+                        colors.line
+                    }))
+                    .bg(rgb(if is_paused {
+                        colors.canvas
+                    } else {
+                        colors.panel
+                    }))
+                    .when(is_paused, |d| {
+                        d.opacity(0.65)
+                            .hover(|d| d.bg(rgb(colors.hover)).opacity(0.9))
+                    })
+                    .when(!is_paused, |d| d.hover(|d| d.bg(rgb(colors.hover))))
                     .on_click(
                         cx.listener(move |app, _, window, cx| {
                             // A definition with no periods has no history to
@@ -193,6 +210,17 @@ impl TaskApp {
                                             .gap_y_1()
                                             .items_center()
                                             .child(
+                                                chip(
+                                                    definition.shape.label(),
+                                                    colors.tag_text,
+                                                    cx,
+                                                )
+                                                .flex_shrink_0()
+                                                .bg(rgb(colors.tag_surface))
+                                                .border_1()
+                                                .border_color(rgb(colors.subtle_line)),
+                                            )
+                                            .child(
                                                 div()
                                                     .min_w_0()
                                                     .max_w_full()
@@ -217,11 +245,6 @@ impl TaskApp {
                                             .flex_shrink_0()
                                             .gap_1()
                                             .items_center()
-                                            .child(chip(
-                                                definition.shape.label(),
-                                                colors.secondary,
-                                                cx,
-                                            ))
                                             .child(chip(
                                                 status,
                                                 crate::views::stage_color_for_definition(
@@ -684,7 +707,11 @@ impl TaskApp {
             .map(|definition| definition.name.clone())
             .unwrap_or_else(|| "All automations".into());
         let mut definitions: Vec<_> = self.store.automations().iter().collect();
-        definitions.sort_by_key(|definition| definition.id);
+        definitions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let options: Vec<(Option<u64>, String)> =
             std::iter::once((None, "All automations".to_string()))
                 .chain(
@@ -750,10 +777,6 @@ impl TaskApp {
                     })),
             );
         }
-        // Pause/Resume and Run manually live on the automation list rows. They
-        // are routine scheduling controls, not configuration of this definition,
-        // so the detail header keeps only actions tied to this page: reviewing a
-        // draft, stopping an active period and Settings.
         if let Some(occurrence) = active {
             actions = actions.child(
                 danger_button("stop-automation", "Stop this run")
@@ -762,6 +785,49 @@ impl TaskApp {
                     .on_click(cx.listener(move |app, _, _, cx| app.stop_automation_now(id, cx))),
             );
             let _ = occurrence;
+        }
+        let lifecycle_status = definition.status;
+        let run_enabled =
+            definition.approval_current() && lifecycle_status != DefinitionStatus::Archived;
+        if lifecycle_status != DefinitionStatus::Archived {
+            actions = match lifecycle_status {
+                DefinitionStatus::Enabled => actions.child(
+                    button("detail-pause-automation", "Pause")
+                        .icon(assets::IconName::Pause)
+                        .tooltip(crate::i18n::tr("Stop future triggers and cancel unstarted requests. A running period can finish."))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.pause_automation_ui(id, cx)
+                        })),
+                ),
+                DefinitionStatus::Paused | DefinitionStatus::NeedsAttention => actions.child(
+                    button("detail-resume-automation", "Resume schedule")
+                        .icon(assets::IconName::Power)
+                        .tooltip(crate::i18n::tr("Enable again from now; paused time is not backfilled."))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.resume_automation_schedule(id, cx)
+                        })),
+                ),
+                DefinitionStatus::Draft => actions.child(
+                    button("detail-pause-automation", "Pause")
+                        .icon(assets::IconName::Pause)
+                        .disabled(true)
+                        .tooltip(crate::i18n::tr("Enable this automation before pausing it.")),
+                ),
+                DefinitionStatus::Archived => actions,
+            };
+            actions = actions.child(
+                button("detail-run-automation", "Run manually")
+                    .icon(assets::IconName::Play)
+                    .disabled(!run_enabled)
+                    .tooltip(crate::i18n::tr(if run_enabled {
+                        "Queue one manual period. The schedule does not move."
+                    } else {
+                        "Review and enable this version before running it."
+                    }))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.run_automation_now(id, cx)
+                    })),
+            );
         }
         // Configuration lives behind one Settings dialog. Edit and Replan sit in
         // that dialog next to the settings they change, so the page keeps only
@@ -945,6 +1011,7 @@ impl TaskApp {
                 cx,
             ));
         } else {
+            let shown_count = shown.len();
             panel = panel.child(
                 row()
                     .w_full()
@@ -963,17 +1030,29 @@ impl TaskApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(selectable(format!("History · {total}"))),
                             )
-                            .child(
-                                tool_icon(
-                                    "automation-run-help",
-                                    assets::IconName::CircleQuestionMark,
-                                    "About run conditions",
+                            .when(total > shown_count, |d| {
+                                d.child(
+                                    muted(format!("Showing latest {shown_count}"), cx)
+                                        .text_sm(),
                                 )
+                            }),
+                    )
+                    .when(total > shown_count, |d| {
+                        d.child(
+                            quiet_button("view-all-automation-history", "View all")
+                                .icon(assets::IconName::ArrowRight)
                                 .tooltip(crate::i18n::tr(
-                                    wrapped_tooltip(AUTOMATION_RUN_CONDITIONS),
-                                )),
-                            ),
-                    ),
+                                    "Open all runs for this automation in Automation results",
+                                ))
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.record_origin();
+                                    app.automation_ui.result_filter = Some(id);
+                                    app.automation_ui.history_limit = 20;
+                                    app.automation_ui.scroll.set_offset(point(px(0.), px(0.)));
+                                    app.navigate(Scope::AutomationRuns, window, cx);
+                                })),
+                        )
+                    }),
             );
             let mut history = col().gap_2().w_full().min_w_0();
             for occurrence in shown {

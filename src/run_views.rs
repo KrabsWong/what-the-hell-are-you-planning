@@ -334,7 +334,7 @@ impl TaskApp {
             self.recovery.checks.get(&run.id)
         {
             format!(
-                "Session check failed: {error}. Use Check progress in Paused projects to retry the check."
+                "Session check failed: {error}. Check the session status in the topic or goal to retry."
             )
         } else {
             explanation.to_string()

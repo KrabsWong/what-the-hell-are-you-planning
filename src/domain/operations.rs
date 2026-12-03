@@ -229,7 +229,7 @@ impl Store {
                     "A stop has already been requested. Wait until the status changes to Stopped; do not submit another stop."
                 }
                 "Interrupted" if self.is_recovery_candidate(run) => {
-                    "Resume from Paused projects and finish the work, or archive the topic and confirm Stop and archive to abandon it. Wait for stopping to finish, then restore the topic if needed."
+                    "Resume from the topic or goal and finish the work, or archive the topic and confirm Stop and archive to abandon it. Wait for stopping to finish, then restore the topic if needed."
                 }
                 _ => continue,
             };

@@ -43,7 +43,6 @@ pub(crate) enum DataScope {
     Project(ProjectId),
     Topic(TopicId),
     Archive,
-    Paused,
     MarketResearch,
     Automations,
     AutomationResults,
@@ -251,7 +250,6 @@ pub(crate) enum Route {
     ResearchList(ResearchListPage),
     ResearchTask(ResearchTaskPage),
     ResearchResult(ResearchResultPage),
-    PausedProjects,
     MarketResearch,
     Settings(SettingsPage),
     AutomationList,
@@ -304,7 +302,6 @@ impl Route {
                 Scope::Project(id) => DataScope::Project(*id),
                 Scope::Topic(id) => DataScope::Topic(*id),
                 Scope::Archive => DataScope::Archive,
-                Scope::Recovery => DataScope::Paused,
                 Scope::Research => DataScope::MarketResearch,
                 Scope::Automations | Scope::AutomationRuns => DataScope::Automations,
                 Scope::Settings => DataScope::Settings,
@@ -323,7 +320,6 @@ impl Route {
                     .map(|request| DataScope::Project(request.project_id))
                     .unwrap_or(DataScope::All),
             },
-            Self::PausedProjects => DataScope::Paused,
             Self::MarketResearch => DataScope::MarketResearch,
             Self::Settings(_) => DataScope::Settings,
             Self::AutomationList => DataScope::Automations,
@@ -364,7 +360,6 @@ impl Route {
             Scope::Project(id) => Self::research_list(Project(*id), all_status),
             Scope::Topic(id) => Self::research_list(Topic(*id), all_status),
             Scope::Archive => Self::research_list(Archive, all_status),
-            Scope::Recovery => Self::PausedProjects,
             Scope::Research => Self::MarketResearch,
             Scope::Automations => Self::AutomationList,
             Scope::AutomationRuns => Self::automation_results(results_filter, history_limit.max(1)),
@@ -389,7 +384,6 @@ impl Route {
                     .map(|request| Scope::Project(request.project_id))
                     .unwrap_or(Scope::All),
             },
-            Self::PausedProjects => Scope::Recovery,
             Self::MarketResearch => Scope::Research,
             Self::Settings(_) => Scope::Settings,
             Self::AutomationList | Self::AutomationDetail(_) | Self::AutomationEditor(_) => {
@@ -1386,7 +1380,7 @@ fn validate_route(route: &Route, store: &Store) -> Result<(), NavReject> {
             }
         }
         Route::ResearchResult(page) => validate_result_page(page, store),
-        Route::PausedProjects | Route::MarketResearch => Ok(()),
+        Route::MarketResearch => Ok(()),
         Route::Settings(_) => Ok(()),
         Route::AutomationList => Ok(()),
         Route::AutomationResults(page) => {
@@ -1987,7 +1981,7 @@ fn structural_parent(route: &Route, store: &Store) -> Option<Route> {
             ResultOwner::AutomationTask { task, .. } => Some(Route::research_task(task)),
             ResultOwner::PlanningProgress { .. } => None,
         },
-        Route::PausedProjects | Route::MarketResearch | Route::Settings(_) => None,
+        Route::MarketResearch | Route::Settings(_) => None,
         Route::AutomationList => None,
         Route::AutomationResults(_) => Some(Route::AutomationList),
         Route::AutomationDetail(_page) => Some(Route::AutomationList),
@@ -3202,7 +3196,6 @@ mod tests {
             Scope::All,
             Scope::Project(1),
             Scope::Archive,
-            Scope::Recovery,
             Scope::Research,
             Scope::Automations,
             Scope::AutomationRuns,

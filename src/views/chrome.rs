@@ -940,21 +940,12 @@ impl TaskApp {
             }
         }
         side = side.child(projects_block);
-        // Give the paused bucket its own band: it is a destination for projects,
-        // not another project in the list above it.
+        // Archive only covers ordinary research tasks and goals. Keep it in
+        // the Research group so a long sidebar never makes it look like a
+        // child of the Automations section.
         side = side
-            .child(col().w_full().mt_3().child(self.nav(
-                "recovery",
-                "Paused projects",
-                Scope::Recovery,
-                self.store.paused_project_goals().len(),
-                cx,
-            )))
-            // Archive only covers ordinary research tasks and goals. Keep it in
-            // the Research group so a long sidebar never makes it look like a
-            // child of the Automations section.
             .child(
-                self.nav(
+                col().w_full().mt_3().child(self.nav(
                     "archive",
                     "Archive",
                     Scope::Archive,
@@ -968,7 +959,7 @@ impl TaskApp {
                         })
                         .count(),
                     cx,
-                ),
+                )),
             );
         let appearance = self.store.appearance();
         shell
@@ -1031,7 +1022,6 @@ impl TaskApp {
             Scope::All => assets::IconName::Layers,
             Scope::Project(_) | Scope::Topic(_) => assets::IconName::Folder,
             Scope::Archive => assets::IconName::Archive,
-            Scope::Recovery => assets::IconName::Pause,
             Scope::Research => assets::IconName::Search,
             Scope::Automations => assets::IconName::Clock,
             Scope::AutomationRuns => assets::IconName::ChartNoAxesCombined,

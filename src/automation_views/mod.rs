@@ -35,8 +35,6 @@ use std::{
 /// page owns the complete timeline with its per-automation filter.
 const DETAIL_HISTORY_LIMIT: usize = 5;
 
-const AUTOMATION_RUN_CONDITIONS: &str = "All automations run only while the app is open and the computer is awake — nothing runs in the background, and the app never wakes the computer. When the app is open again, catch-up follows the automation's setting: “Only the latest missed period” can run the newest missed period if it is within the allowed delay, while “Skip all missed periods” skips them; time spent paused is never made up.";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationKind {
     Interval,

@@ -2493,7 +2493,7 @@ mod tests {
             ("Running", "Stop task"),
             ("Recovering", "recovery"),
             ("Cancelling", "Wait"),
-            ("Interrupted", "Paused projects"),
+            ("Interrupted", "Resume from the topic or goal"),
         ] {
             s.last_run_mut().unwrap().status = status.into();
             let blockers = s.topic_move_blockers(topic, None);

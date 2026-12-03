@@ -31,6 +31,7 @@ pub(crate) fn no_report_dot(id: impl Into<SharedString>, cx: &App) -> AnyElement
         .tooltip(|w, cx| {
             component::tooltip::Tooltip::new(crate::i18n::tr("No final report yet")).build(w, cx)
         })
+        .map(observed)
         .into_any_element()
 }
 
@@ -556,42 +557,51 @@ impl TaskApp {
                     .flex_1()
                     .min_w_0()
                     .h_8()
+                    .px_1()
                     .tooltip(crate::i18n::tr(description.clone()))
                     .accessibility_label(crate::i18n::tr(description))
                     .child(
                         row()
-                            .relative()
                             .w_full()
+                            .h_full()
                             .min_w_0()
                             .items_center()
-                            .gap_1p5()
-                            .when_some(
-                                goal_execution.filter(|exec| exec.shows_dot()),
-                                |d, exec| {
-                                    d.child(
-                                        exec.compact_icon_view(format!("topic-state-icon-{id}"), cx),
+                            .gap_0()
+                            .child(
+                                div()
+                                    .id(format!("topic-indicator-slot-{id}"))
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when_some(
+                                        goal_execution.filter(|exec| exec.shows_dot()),
+                                        |d, exec| {
+                                            d.child(exec.compact_icon_view(
+                                                format!("topic-state-icon-{id}"),
+                                                cx,
+                                            ))
+                                        },
                                     )
-                                },
+                                    .when(show_no_report_dot, |d| {
+                                        d.child(no_report_dot(
+                                            format!("topic-no-report-{id}"),
+                                            cx,
+                                        ))
+                                    })
+                                    .map(observed),
                             )
-                            .when(show_no_report_dot, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-7.))
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(no_report_dot(format!("topic-no-report-{id}"), cx)),
-                                )
-                            })
                             .when_some(status, |d, status| {
-                                d.child(topic_intake_tag(
-                                    format!("topic-intake-{id}"),
-                                    status,
-                                    true,
-                                    cx,
-                                ))
+                                d.child(
+                                    div().mr_1p5().flex_shrink_0().child(topic_intake_tag(
+                                        format!("topic-intake-{id}"),
+                                        status,
+                                        true,
+                                        cx,
+                                    )),
+                                )
                             })
                             .child(
                                 single_line_text(format!("topic-name-{id}"), topic.display_name())

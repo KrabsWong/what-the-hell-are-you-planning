@@ -828,7 +828,7 @@ impl TaskApp {
                                 .flex_1()
                                 .min_w_0()
                                 .h_7()
-                                .px_3()
+                                .px_1()
                                 .map(|mut button| {
                                     button.interactivity().tooltip(move |window, cx| {
                                         let width =
@@ -862,14 +862,27 @@ impl TaskApp {
                                 .child(
                                     row()
                                         .w_full()
+                                        .h_full()
                                         .min_w_0()
-                                        .gap(px(6.))
-                                        .when(execution.shows_dot(), |d| {
-                                            d.child(execution.compact_icon_view(
-                                                format!("task-state-icon-{tid}"),
-                                                cx,
-                                            ))
-                                        })
+                                        .items_center()
+                                        .gap_0()
+                                        .child(
+                                            div()
+                                                .id(format!("task-indicator-slot-{tid}"))
+                                                .w(px(16.))
+                                                .h(px(16.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(execution.shows_dot(), |d| {
+                                                    d.child(execution.compact_icon_view(
+                                                        format!("task-state-icon-{tid}"),
+                                                        cx,
+                                                    ))
+                                                })
+                                                .map(observed),
+                                        )
                                         .child(single_line_text(
                                             format!("sidebar-task-title-{tid}"),
                                             format!(
@@ -886,7 +899,8 @@ impl TaskApp {
                                                 },
                                                 task.title
                                             ),
-                                        )),
+                                        )
+                                        .map(observed)),
                                 )
                                 .on_click(cx.listener(move |a, _, w, cx| {
                                     a.request_sidebar_task(pid, tid, w, cx);

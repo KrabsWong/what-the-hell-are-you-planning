@@ -478,9 +478,165 @@ pub fn sidebar() {
     .unwrap();
     println!("Sidebar startup QA passed");
     drop(cx);
+    sidebar_topic_dot_alignment(&root);
     // T07: exercise real period-scoped neighbor controls while this existing
     // sidebar entry is already selected; no separate dispatch flag is added.
     crate::navigation_qa::run();
+}
+
+fn sidebar_topic_dot_alignment(root: &std::path::Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let mut store = Store::empty();
+    store.project_at_mut(0).unwrap().directory =
+        std::env::temp_dir().to_string_lossy().into_owned();
+    store.set_default_model("test/model".into());
+    let project = store.projects().first().unwrap().id;
+
+    let done_topic = store.create_topic(project, "Completed topic").unwrap();
+    let done_goal = store
+        .create_research_goal_in_topic(
+            "Done goal".into(),
+            "Done".into(),
+            project,
+            Some(done_topic),
+        )
+        .unwrap();
+    let done_steps = store
+        .apply_research_plan(
+            done_goal,
+            r#"{"tasks":[{"title":"Collect","instructions":"C","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"A","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"R","kind":"advise","depends_on":[1]}]}"#,
+        )
+        .unwrap();
+    for (idx, step) in done_steps.iter().enumerate() {
+        let mut run = store.prepare_run(*step).unwrap();
+        run.status = "Succeeded".into();
+        run.output = if idx == 2 {
+            "Final report ready".into()
+        } else {
+            "Done".into()
+        };
+        store.push_run(run);
+        store.task_mut(*step).unwrap().stage = crate::domain::Stage::Done;
+    }
+    store.task_mut(done_goal).unwrap().stage = crate::domain::Stage::Done;
+    assert!(store.topic_has_final_report(done_topic));
+
+    let pending_topic = store.create_topic(project, "No report topic").unwrap();
+    let _pending_goal = store
+        .create_research_goal_in_topic(
+            "Pending goal".into(),
+            "Pending".into(),
+            project,
+            Some(pending_topic),
+        )
+        .unwrap();
+
+    let running_topic = store.create_topic(project, "Running topic").unwrap();
+    let running_goal = store
+        .create_research_goal_in_topic(
+            "Running goal".into(),
+            "Running".into(),
+            project,
+            Some(running_topic),
+        )
+        .unwrap();
+    let running_steps = store
+        .apply_research_plan(
+            running_goal,
+            r#"{"tasks":[{"title":"Collect evidence","instructions":"C","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"A","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"R","kind":"advise","depends_on":[1]}]}"#,
+        )
+        .unwrap();
+    let mut running_run = store.prepare_run(running_steps[0]).unwrap();
+    running_run.status = "Running".into();
+    store.push_run(running_run);
+
+    let path = root.join("dots-workspace.sqlite3");
+    Storage::new(path.clone()).save(&store).unwrap();
+    let mut cx = HeadlessAppContext::with_platform(
+        platform::current_platform(true).text_system(),
+        Arc::new(crate::ui_assets::AppAssets),
+        platform::current_headless_renderer,
+    );
+    cx.update(|cx| init(cx));
+    let mut app = None;
+    let window = cx
+        .open_window(size(px(1000.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| TaskApp::new_mock(w, cx));
+            view.update(cx, |a, cx| {
+                a.attach_storage(Storage::new(path.clone()), w, cx);
+                a.expanded_sidebar_projects = vec![project];
+                a.collapsed_sidebar_topics = vec![done_topic, pending_topic];
+            });
+            app = Some(view.clone());
+            cx.new(|cx| base::Root::new(view, w, cx))
+        })
+        .unwrap();
+    let _app = app.unwrap();
+    let handle = window.into();
+    for (mode, label) in [
+        (component::ThemeMode::Light, "light"),
+        (component::ThemeMode::Dark, "dark"),
+    ] {
+        cx.update(|cx| component::Theme::change(mode, None, cx));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let done_title = w.find(format!("topic-name-{done_topic}")).bounds();
+            let pending_title = w.find(format!("topic-name-{pending_topic}")).bounds();
+            let running_title = w.find(format!("topic-name-{running_topic}")).bounds();
+            assert_eq!(done_title.left(), pending_title.left());
+            assert_eq!(pending_title.left(), running_title.left());
+
+            let pending_dot = w.find(format!("topic-no-report-{pending_topic}")).bounds();
+            let running_row = w.find(format!("topic-{running_topic}")).bounds();
+            let running_slot = w
+                .find(format!("topic-indicator-slot-{running_topic}"))
+                .bounds();
+            let pending_center = pending_dot.left() + pending_dot.size.width / 2.;
+            let running_center = running_slot.left() + running_slot.size.width / 2.;
+            assert!(
+                (pending_center - running_center).abs() < px(1.),
+                "pending center {pending_center:?} != running center {running_center:?}"
+            );
+            assert!(
+                running_slot.left() >= running_row.left(),
+                "running slot must not clip on the left: {running_slot:?} vs {running_row:?}"
+            );
+            assert!(
+                running_slot.right() <= running_title.left(),
+                "running slot must not overlap topic title: {running_slot:?} vs {running_title:?}"
+            );
+            assert!(
+                running_slot.top() >= running_row.top()
+                    && running_slot.bottom() <= running_row.bottom(),
+                "running slot must fit vertically inside the topic row"
+            );
+
+            let active_step_title = w
+                .find(format!("sidebar-task-title-{}", running_steps[0]))
+                .bounds();
+            let idle_step_title = w
+                .find(format!("sidebar-task-title-{}", running_steps[1]))
+                .bounds();
+            assert_eq!(active_step_title.left(), idle_step_title.left());
+            let step_row = w.find(format!("sidebar-task-{}", running_steps[0])).bounds();
+            let step_slot = w
+                .find(format!("task-indicator-slot-{}", running_steps[0]))
+                .bounds();
+            assert!(
+                step_slot.left() >= step_row.left() && step_slot.right() <= active_step_title.left(),
+                "step dot slot must stay inside row and left of title"
+            );
+            assert!(
+                step_slot.top() >= step_row.top() && step_slot.bottom() <= step_row.bottom(),
+                "step dot slot must fit vertically inside the task row"
+            );
+        })
+        .unwrap();
+        let shot = root.join(format!("sidebar-topic-dots-{label}.png"));
+        cx.capture_screenshot(handle).unwrap().save(&shot).unwrap();
+        println!("Saved {}", shot.display());
+    }
+    println!("Sidebar topic dot alignment QA passed");
 }
 
 /// Isolated migration checks do not depend on unrelated workflow fixtures.

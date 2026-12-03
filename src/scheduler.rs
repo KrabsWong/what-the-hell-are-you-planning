@@ -140,20 +140,24 @@ impl Store {
 
     pub fn workspace_source(&self, task_id: u64) -> Result<Option<String>, String> {
         let target = self.execution_directory(task_id)?;
-        // A queued/failed migration still owns its original source, even after restart.
+        // A queued/failed migration still owns its original source, even after restart,
+        // as long as that source directory still exists on disk.
         if let Some(run) = self
             .runs()
             .iter()
             .rev()
             .find(|r| r.task_id == task_id && r.project_plan.is_none())
         {
-            if let Some(source) = &run.workspace_source {
+            if let Some(source) = &run.workspace_source
+                && Path::new(source).is_dir()
+            {
                 return Ok(Some(source.clone()));
             }
         }
         let previous = self.previous_execution_directory(task_id)?;
         Ok((normalized_path(&previous.to_string_lossy())
-            != normalized_path(&target.to_string_lossy()))
+            != normalized_path(&target.to_string_lossy())
+            && previous.is_dir())
         .then(|| previous.to_string_lossy().into_owned()))
     }
 
@@ -483,6 +487,42 @@ mod tests {
     }
 
     #[test]
+    fn missing_legacy_workspace_source_does_not_block_retry() {
+        let (mut store, goal, _) = setup();
+        let steps = store
+            .apply_research_plan(
+                goal,
+                r#"{"tasks":[{"title":"Collect","instructions":"Find sources","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"Compare","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"Write report","kind":"advise","depends_on":[1]}]}"#,
+            )
+            .unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "missing-legacy-{}",
+            crate::opencode::new_session_id()
+        ));
+        let mut previous = request(&store, steps[0]);
+        previous.directory = missing.to_string_lossy().into_owned();
+        previous.workspace_source = Some(missing.to_string_lossy().into_owned());
+        previous.status = "Blocked".into();
+        store.push_run(previous);
+        assert_eq!(store.workspace_source(steps[0]).unwrap(), None);
+    }
+
+    #[test]
+    fn migration_into_child_directory_skips_staging_dir() {
+        let root = std::env::temp_dir().join(crate::opencode::new_session_id());
+        let source = root.join(".research/goal-1");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("notes.md"), "findings").unwrap();
+        let target = source.join("step-2");
+        migrate_workspace(source.to_str().unwrap(), target.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.md")).unwrap(),
+            "findings"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn new_goals_are_isolated_but_legacy_directory_is_retained() {
         let (mut store, a, b) = setup();
         let first = request(&store, a);
@@ -775,8 +815,12 @@ pub fn migrate_workspace(source: &str, destination: &str) -> Result<(), String> 
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
             let name = entry.file_name();
-            // Do not recursively copy isolated workspaces, repository metadata, or tool environments.
-            if name == ".research" || name == ".git" || is_ephemeral_environment_dir(&name) {
+            // Do not recursively copy isolated workspaces, repository metadata, staging dirs, or tool environments.
+            if name == ".research"
+                || name == ".git"
+                || name.to_str().is_some_and(|n| n.starts_with(".migration-"))
+                || is_ephemeral_environment_dir(&name)
+            {
                 continue;
             }
             let kind = entry.file_type()?;

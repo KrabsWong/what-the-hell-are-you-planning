@@ -799,7 +799,19 @@ impl TaskApp {
                 continue;
             }
             if let Some(source) = run.workspace_source.clone() {
-                if let Err(error) = crate::scheduler::migrate_workspace(&source, &run.directory) {
+                let (migration_result, log_line) = if !std::path::Path::new(&source).is_dir() {
+                    (
+                        std::fs::create_dir_all(&run.directory)
+                            .map_err(|e| format!("Cannot create task working folder: {e}")),
+                        "[workspace] Legacy research folder no longer exists; starting in the isolated task folder.",
+                    )
+                } else {
+                    (
+                        crate::scheduler::migrate_workspace(&source, &run.directory),
+                        "[workspace] Legacy research files copied to the isolated goal folder; original files preserved.",
+                    )
+                };
+                if let Err(error) = migration_result {
                     {
                         let run = self.store.run_at_mut(index).unwrap();
                         run.status = "Blocked".into();
@@ -812,8 +824,9 @@ impl TaskApp {
                     self.complete_research_run(id, cx);
                     continue;
                 }
-                self.store.run_at_mut(index).unwrap().workspace_source = None;
-                self.store.run_at_mut(index).unwrap().logs.push("[workspace] Legacy research files copied to the isolated goal folder; original files preserved.".into());
+                let run = self.store.run_at_mut(index).unwrap();
+                run.workspace_source = None;
+                run.logs.push(log_line.into());
             }
             if let Err(error) =
                 crate::research::write_dependency_files(&self.store, &self.store.runs()[index])

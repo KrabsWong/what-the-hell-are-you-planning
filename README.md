@@ -4,10 +4,10 @@ A local-first desktop workspace for turning research questions and recurring che
 
 Define what you want to understand, let an agent propose a plan, and decide which tasks should move forward. Follow the work from evidence collection through analysis to a final report, with the sources, materials, and execution history available when you need them.
 
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/a6b14a0b-b350-40aa-a0ca-e35eca932589" />
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/c621590b-3be1-4b1f-baf1-48b5622dc49a" />
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/017416ad-a4b9-44c9-ac9d-46387f0f94f8" />
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/8261de32-9850-4a07-b9a2-e9eccbed3b21" />
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/31830e3e-3caf-4add-90bc-77563eacf165" />
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/8207bf09-18bc-4a07-a9f8-482d29be9f74" />
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/0a4dd7cd-a5b9-44f4-9bad-4388a2f6789a" />
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/0fe537a6-4eb9-456e-b27d-5210294fd079" />
 
 ## Plan with an agent, stay in control
 

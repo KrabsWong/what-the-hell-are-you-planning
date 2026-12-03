@@ -1141,23 +1141,16 @@ impl TaskApp {
                 )
             };
             let title = format!("{} · {}", self.task_location_label(&child), child.title);
-            let hint = self
-                .store
-                .step_block_reason(cid)
-                .map(|reason| format!("{title}\n{reason}"))
-                .unwrap_or_else(|| title.clone())
-                .chars()
-                .collect::<Vec<_>>()
-                .chunks(36)
-                .map(|chunk| chunk.iter().collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let hint = wrapped_tooltip(&match self.store.step_block_reason(cid) {
+                Some(reason) => format!("{title}\n{}", crate::i18n::tr_string(&reason)),
+                None => title.clone(),
+            });
             subtask_list = subtask_list.child(
                 row_button(format!("subtask-{cid}"), "")
                     .w_full()
                     .h_8()
                     .px_2()
-                    .tooltip(crate::i18n::tr(hint))
+                    .tooltip(hint)
                     .accessibility_label(crate::i18n::tr(title.clone()))
                     .on_click(cx.listener(move |this, _, w, cx| this.open_task(cid, w, cx)))
                     .child(

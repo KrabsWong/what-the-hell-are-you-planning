@@ -109,29 +109,61 @@ pub(crate) fn chip(text: impl Into<SharedString>, color: u32, cx: &App) -> Div {
         .child(selectable(text))
 }
 
+fn char_display_width(c: char) -> usize {
+    match c as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
 // The button tooltip renderer preserves newlines but does not wrap long prose.
 pub(crate) fn wrapped_tooltip(text: &str) -> String {
+    const MAX_COLUMNS: usize = 68;
     let translated = crate::i18n::tr_string(text);
-    let text = translated.as_str();
     let mut output = String::new();
-    let mut column = 0;
-    for word in text.split_whitespace() {
-        if column > 0 {
-            if column + 1 + word.chars().count() > 56 {
-                output.push('\n');
-                column = 0;
-            } else {
-                output.push(' ');
-                column += 1;
-            }
+    for (line_idx, line) in translated.split('\n').enumerate() {
+        if line_idx > 0 {
+            output.push('\n');
         }
-        for character in word.chars() {
-            if column == 56 {
-                output.push('\n');
-                column = 0;
+        let mut column = 0;
+        for word in line.split_whitespace() {
+            let word_width = str_display_width(word);
+            if column > 0 {
+                if column + 1 + word_width > MAX_COLUMNS {
+                    output.push('\n');
+                    column = 0;
+                } else {
+                    output.push(' ');
+                    column += 1;
+                }
             }
-            output.push(character);
-            column += 1;
+            if word_width <= MAX_COLUMNS {
+                output.push_str(word);
+                column += word_width;
+            } else {
+                for character in word.chars() {
+                    let w = char_display_width(character);
+                    if column > 0 && column + w > MAX_COLUMNS {
+                        output.push('\n');
+                        column = 0;
+                    }
+                    output.push(character);
+                    column += w;
+                }
+            }
         }
     }
     output
@@ -856,5 +888,26 @@ pub(crate) fn run_color(status: &str, cx: &App) -> u32 {
         "Succeeded" => colors.success,
         "Failed" | "Interrupted" | "Blocked" | "Stale" => colors.danger,
         _ => colors.muted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrapped_tooltip;
+
+    #[test]
+    fn wrapped_tooltip_preserves_newlines_and_word_boundaries() {
+        let input = "Evidence · P10006-G10027-E10033 · 收集需求端证据：超大规模云厂商、二线云、企业自建与主权 AI 的资本开支与数据中心规划\nExecution blocked: Could not copy legacy workspace: No such file or directory (os error 2). Original files were preserved. Review the attempt details before retrying.";
+        let wrapped = wrapped_tooltip(input);
+        let lines: Vec<&str> = wrapped.lines().collect();
+        assert!(lines.len() >= 4, "expected wrapped lines, got: {wrapped}");
+        assert!(
+            lines.iter().all(|line| !line.contains("c\n") && !line.starts_with("opy")),
+            "must not split English words mid-word: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("\nExecution blocked:"),
+            "must preserve explicit newline before block reason: {wrapped}"
+        );
     }
 }

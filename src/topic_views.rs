@@ -788,13 +788,7 @@ impl TaskApp {
                     .copied()
             };
             let title = format!("{} · {}", self.store.identifier(goal), goal.title);
-            let hint = title
-                .chars()
-                .collect::<Vec<_>>()
-                .chunks(36)
-                .map(|chunk| chunk.iter().collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let hint = crate::views::wrapped_tooltip(&title);
             list = list.child(
                 row()
                     .min_w_0()
@@ -805,7 +799,7 @@ impl TaskApp {
                             .min_w_0()
                             .h_8()
                             .px_2()
-                            .tooltip(crate::i18n::tr(hint))
+                            .tooltip(hint)
                             .accessibility_label(crate::i18n::tr(title.clone()))
                             .on_click(cx.listener(move |a, _, w, cx| {
                                 a.request_task_result_first(goal_id, w, cx)

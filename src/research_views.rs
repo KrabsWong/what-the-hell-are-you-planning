@@ -42,19 +42,13 @@ impl TaskApp {
                 .filter(|id| self.store.research_result_available_or_pending(**id))
                 .count();
             let title = format!("{} · {}", self.store.identifier(task), task.title);
-            let hint = title
-                .chars()
-                .collect::<Vec<_>>()
-                .chunks(36)
-                .map(|chunk| chunk.iter().collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let hint = crate::views::wrapped_tooltip(&title);
             goals = goals.child(
                 row_button(format!("research-goal-{id}"), "")
                     .w_full()
                     .h_9()
                     .px_2()
-                    .tooltip(crate::i18n::tr(hint))
+                    .tooltip(hint)
                     .accessibility_label(crate::i18n::tr(title.clone()))
                     .on_click(cx.listener(move |this, _, w, cx| this.open_task(id, w, cx)))
                     .child(

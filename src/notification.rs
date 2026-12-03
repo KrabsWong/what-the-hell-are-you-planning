@@ -199,23 +199,35 @@ fn config_quote(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn write_private_temp(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("planning-notify-{}-{name}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| format!("Could not create a private notification file: {error}"))?;
+struct PrivateTempFile(PathBuf);
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_private_temp(name: &str, bytes: &[u8]) -> Result<PrivateTempFile, String> {
+    let unique = crate::opencode::new_session_id();
+    let path = std::env::temp_dir().join(format!(
+        "planning-notify-{}-{unique}-{name}",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    file.write_all(bytes)
-        .map_err(|error| format!("Could not write a notification file: {error}"))?;
-    file.flush()
-        .map_err(|error| format!("Could not flush a notification file: {error}"))?;
-    Ok(path)
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("Could not create a private notification file: {error}"))?;
+    let guard = PrivateTempFile(path);
+    let write_result = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    write_result.map_err(|error| format!("Could not write a notification file: {error}"))?;
+    Ok(guard)
 }
 
 pub(crate) fn send(
@@ -241,7 +253,7 @@ pub(crate) fn send(
         &nonce,
         &body,
     );
-    let body_path = write_private_temp("body.json", &body)?;
+    let body_file = write_private_temp("body.json", &body)?;
     let curl_config = format!(
         "url = \"{}\"\nrequest = \"POST\"\nsilent\nshow-error\nlocation\nmax-time = 50\nproto = \"=https\"\nproto-redir = \"=https\"\nwrite-out = \"\\n%{{http_code}}\"\nheader = \"Content-Type: application/json; charset=utf-8\"\nheader = \"User-Agent: planning-notifier/1.0.0\"\nheader = \"X-Notify-Client: {}\"\nheader = \"X-Notify-Timestamp: {}\"\nheader = \"X-Notify-Nonce: {}\"\nheader = \"X-Notify-Signature: v1={}\"\ndata-binary = \"@{}\"\n",
         config_quote(&credentials.endpoint),
@@ -249,17 +261,17 @@ pub(crate) fn send(
         timestamp,
         nonce,
         signed,
-        config_quote(&body_path.to_string_lossy()),
+        config_quote(&body_file.0.to_string_lossy()),
     );
-    let config_path = write_private_temp("curl.config", curl_config.as_bytes())?;
+    let config_file = write_private_temp("curl.config", curl_config.as_bytes())?;
     let output = Command::new("curl")
         .arg("--config")
-        .arg(&config_path)
+        .arg(&config_file.0)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("Could not start the notification client: {error}"))?;
-    let _ = fs::remove_file(&body_path);
-    let _ = fs::remove_file(&config_path);
+    drop(config_file);
+    drop(body_file);
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     let (raw_body, status_text) = text.rsplit_once('\n').unwrap_or((&text, "0"));
     let status = status_text.trim().parse::<u16>().unwrap_or(0);

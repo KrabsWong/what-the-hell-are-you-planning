@@ -371,7 +371,10 @@ impl TaskApp {
             completion,
         });
         self.last_save = std::time::Instant::now();
-        self.submit_primary_group(Some(cx))?;
+        if let Err(error) = self.submit_primary_group(Some(cx)) {
+            self.live_primary = None;
+            return Err(error);
+        }
         self.start_pump(cx);
         Ok(SaveAcceptance::Pending)
     }
@@ -671,6 +674,7 @@ impl TaskApp {
         if generation == 0 {
             return;
         }
+        let mut any_retired = false;
         let workspace = self.live_workspace.unwrap_or(0);
         if let Some(pending) = self.live_primary.as_mut()
             && pending.generation == generation
@@ -679,8 +683,7 @@ impl TaskApp {
         {
             pending.durable = true;
             self.store.retire_epoch(epoch);
-            self.live_failure = None;
-            self.storage_error.clear();
+            any_retired = true;
         }
         // Remove and run every covered follow-up in epoch order. A deferred
         // group (generation 0) is also covered by this snapshot's epoch.
@@ -699,11 +702,28 @@ impl TaskApp {
         covered.sort_by_key(|group| group.epoch);
         for group in covered {
             self.store.retire_epoch(group.epoch);
+            any_retired = true;
             // Each completion is run exactly once, in submission order. IDs are
             // distinct entries/content, never merged.
             for completion in group.completions {
                 self.complete_live_now(completion, cx);
             }
+        }
+        if any_retired
+            && self
+                .live_primary
+                .as_ref()
+                .is_none_or(|pending| pending.durable)
+            && self.live_followups.is_empty()
+            && self
+                .dispatch_admission
+                .as_ref()
+                .and_then(|adapter| adapter.startup_error())
+                .is_none()
+        {
+            self.live_failure = None;
+            self.storage_error.clear();
+            self.live_retry_at = None;
         }
         self.finish_primary_if_ready(cx);
         if self.store.has_tracked_changes()
@@ -1651,7 +1671,7 @@ impl TaskApp {
         }
         let runs = std::mem::take(&mut self.active_runs);
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("t14-quit-stop".into())
             .spawn(move || {
                 let stopped = runs
@@ -1669,18 +1689,29 @@ impl TaskApp {
                     })
                     .collect();
                 let _ = tx.send(stopped);
-            })
-            .ok();
-        self.quit_stopping = Some(rx);
-        self.start_pump(cx);
+            }) {
+            Ok(_) => {
+                self.quit_stopping = Some(rx);
+                self.start_pump(cx);
+            }
+            Err(_) => {
+                // If spawning the stop helper fails, do not block quit forever.
+                self.quit_stopping = None;
+            }
+        }
     }
 
     fn poll_quit_stopping(&mut self) {
         let Some(rx) = self.quit_stopping.as_ref() else {
             return;
         };
-        let Ok(results) = rx.try_recv() else {
-            return;
+        let results = match rx.try_recv() {
+            Ok(results) => results,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.quit_stopping = None;
+                return;
+            }
         };
         self.quit_stopping = None;
         for mut result in results {

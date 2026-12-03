@@ -845,7 +845,11 @@ impl PersistenceWorker {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.last_error = Some("persistence worker disconnected".into());
+                    let message = "persistence worker disconnected".to_string();
+                    if !self.shutdown.load(Ordering::Acquire) && self.startup_error.is_none() {
+                        self.startup_error = Some(message.clone());
+                    }
+                    self.last_error = Some(message);
                     break;
                 }
             }

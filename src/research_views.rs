@@ -493,7 +493,9 @@ impl TaskApp {
 
     pub fn materials_panel(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let task = self.store.task(id).unwrap();
+        let Some(task) = self.store.task(id) else {
+            return div().into_any_element();
+        };
         let archived = self.store.task_is_archived(id);
         let busy = self.attachment_import.is_some();
         let mut panel = col()
@@ -775,8 +777,12 @@ impl TaskApp {
     }
     pub fn research_task_panel(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
-        let task = self.store.task(id).unwrap();
-        let research = task.research.as_ref().unwrap();
+        let Some(task) = self.store.task(id) else {
+            return div().into_any_element();
+        };
+        let Some(research) = task.research.as_ref() else {
+            return div().into_any_element();
+        };
         let next_model = self.store.research_model(research.kind);
         let archived = self.store.task_is_archived(id);
         let mut panel = col().gap_2();

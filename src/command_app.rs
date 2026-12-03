@@ -900,10 +900,14 @@ impl TaskApp {
     /// Bounded polling of durable receipts. It never blocks, joins or assigns an
     /// old staged store. Only exact payloads are merged into live state.
     pub(crate) fn poll_dispatch_admissions(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
         let updates = match self.dispatch_admission.as_mut() {
             Some(adapter) => {
                 let updates = adapter.poll();
                 if let Some(error) = adapter.startup_error().map(str::to_owned) {
+                    if self.storage_error != error {
+                        changed = true;
+                    }
                     self.live_failure = Some(error.clone());
                     self.storage_error = error;
                 }
@@ -911,7 +915,6 @@ impl TaskApp {
             }
             None => return false,
         };
-        let mut changed = false;
         for update in updates {
             match update {
                 crate::dispatch_admission::AdmissionUpdate::Durable(durable) => {

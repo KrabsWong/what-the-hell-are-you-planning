@@ -754,6 +754,7 @@ impl TaskApp {
             self.automation_ui.feedback = Some(Err(
                 "The durable draft did not identify an automation for planning.".into(),
             ));
+            cx.notify();
             return;
         };
         self.automation_ui.editing = Some(id);

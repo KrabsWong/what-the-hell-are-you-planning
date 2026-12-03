@@ -264,7 +264,11 @@ impl TaskApp {
                     .child(button("planning-cancel", "Cancel").on_click(cx.listener(|a, _, w, cx| a.request_cancel_planning(w, cx))))
                     .child(row().gap_2()
                         .child(button("save-project-context", "Save for later").on_click(cx.listener(move |a, _, _, cx| {
-                            let Some(mode) = a.planning_destination else { return; };
+                            let Some(mode) = a.planning_destination else {
+                                a.error = "Choose a project before saving this context.".into();
+                                cx.notify();
+                                return;
+                            };
                             let input = a.project_brief.read(cx).value().to_string();
                             let topic = match mode {
                                 crate::navigation_context::CreationMode::ExistingTopic { topic, .. } => Some(topic),

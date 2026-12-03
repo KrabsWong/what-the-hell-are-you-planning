@@ -723,7 +723,9 @@ impl TaskApp {
                 break;
             };
             let (id, files) = self.queued_runs.remove(index);
-            let index = self.store.runs().iter().position(|r| r.id == id).unwrap();
+            let Some(index) = self.store.runs().iter().position(|r| r.id == id) else {
+                continue;
+            };
             let run = self.store.runs()[index].clone();
             // Queued requests are snapshots. Never execute stale approvals or evidence.
             let automation_owned_without_occurrence = run.automation_occurrence_id.is_none()
@@ -830,6 +832,14 @@ impl TaskApp {
             self.store.refresh_queued_browser_control(index);
             let automation_occurrence = self.store.runs()[index].automation_occurrence_id;
             let automation_research_kind = self.store.runs()[index].research_kind;
+            let mut reverted_occurrence: Option<(
+                u64,
+                crate::automation::OccurrenceStatus,
+                Option<i64>,
+                Option<i64>,
+                Option<crate::automation::OccurrenceReason>,
+                bool,
+            )> = None;
             if let Some(occurrence_id) = automation_occurrence {
                 let Some(occurrence) = self.store.occurrence(occurrence_id).cloned() else {
                     {
@@ -891,6 +901,10 @@ impl TaskApp {
                 if !regeneration
                     && occurrence.status != crate::automation::OccurrenceStatus::Running
                 {
+                    let prev_status = occurrence.status;
+                    let prev_started_at = occurrence.actual_started_at;
+                    let prev_deadline_at = occurrence.deadline_at;
+                    let prev_reason = occurrence.reason.clone();
                     let first_start = occurrence.actual_started_at.is_none();
                     let mark_error = match self.store.occurrence_mut(occurrence_id) {
                         Some(value) => value.mark_running(now).err(),
@@ -913,6 +927,14 @@ impl TaskApp {
                         self.automation_started
                             .insert(occurrence_id, std::time::Instant::now());
                     }
+                    reverted_occurrence = Some((
+                        occurrence_id,
+                        prev_status,
+                        prev_started_at,
+                        prev_deadline_at,
+                        prev_reason,
+                        first_start,
+                    ));
                 }
             }
             let run = self.store.runs()[index].clone();
@@ -949,9 +971,30 @@ impl TaskApp {
             }
             self.persist_if_changed(true);
             if !self.storage_error.is_empty() {
-                self.store.run_at_mut(index).unwrap().status = "Queued".into();
-                self.store.run_at_mut(index).unwrap().started_at.clear();
-                self.store.run_at_mut(index).unwrap().deadline_at = run.deadline_at;
+                if let Some(stored) = self.store.run_at_mut(index) {
+                    stored.status = "Queued".into();
+                    stored.started_at.clear();
+                    stored.deadline_at = run.deadline_at;
+                }
+                if let Some((
+                    occ_id,
+                    prev_status,
+                    prev_started_at,
+                    prev_deadline_at,
+                    prev_reason,
+                    first_start,
+                )) = reverted_occurrence
+                {
+                    if let Some(occ) = self.store.occurrence_mut(occ_id) {
+                        occ.status = prev_status;
+                        occ.actual_started_at = prev_started_at;
+                        occ.deadline_at = prev_deadline_at;
+                        occ.reason = prev_reason;
+                    }
+                    if first_start {
+                        self.automation_started.remove(&occ_id);
+                    }
+                }
                 self.queued_runs.insert(0, (id, request.files));
                 break;
             }
@@ -998,6 +1041,27 @@ impl TaskApp {
         let already_scheduled = self.active_runs.iter().any(|active| active.id == id)
             || self.queued_runs.iter().any(|(queued, _)| *queued == id);
         if !already_scheduled && self.cancel_pending_dispatch(id, cx) {
+            return;
+        }
+        if let Some((reserved_intent, reserved_run, _)) = self
+            .pending_dispatch_reserved
+            .as_ref()
+            .filter(|(_, run, _)| run.id == id)
+            .cloned()
+        {
+            self.pending_dispatch_reserved = None;
+            if self
+                .pending_dispatch
+                .as_ref()
+                .is_some_and(|pending| pending.intent == reserved_intent)
+            {
+                self.pending_dispatch = None;
+            }
+            if let Some(goal) = self.store.owning_research_goal(reserved_run.task_id) {
+                self.research_sequences.remove(&goal);
+            }
+            self.persist_if_changed(true);
+            cx.notify();
             return;
         }
         if let Some(goal) = self.run_goal(id) {
@@ -1091,42 +1155,60 @@ impl TaskApp {
         self.poll_material_jobs(cx);
         self.reconcile_orphaned_running(cx);
         self.poll_recovery(cx);
-        if let Some(result) = self
-            .codex_discovery
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.codex_discovery = None;
-            match result {
+        if let Some(rx) = self.codex_discovery.as_ref() {
+            match rx.try_recv() {
                 Ok(result) => {
-                    self.codex_version = Some(result.version);
-                    self.codex_models = result.models;
-                    self.codex_status = result.status;
+                    self.codex_discovery = None;
+                    match result {
+                        Ok(result) => {
+                            self.codex_version = Some(result.version);
+                            self.codex_models = result.models;
+                            self.codex_status = result.status;
+                        }
+                        Err(error) => {
+                            self.codex_status = error;
+                            self.codex_models.clear();
+                        }
+                    }
+                    cx.notify();
                 }
-                Err(error) => {
-                    self.codex_status = error;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.codex_discovery = None;
+                    self.codex_status = "Codex model discovery stopped unexpectedly.".into();
                     self.codex_models.clear();
+                    cx.notify();
                 }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            cx.notify();
         }
-        let discovery = self.discovery.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some((executable, result)) = discovery {
-            self.discovery = None;
-            match result {
-                Ok((version, models)) => {
-                    self.opencode_version =
-                        Some((executable.to_string_lossy().into_owned(), version));
-                    self.connection_status = format!("{} local models available", models.len());
-                    self.available_models = models;
-                    self.error.clear();
+        if let Some(rx) = self.discovery.as_ref() {
+            match rx.try_recv() {
+                Ok((executable, result)) => {
+                    self.discovery = None;
+                    match result {
+                        Ok((version, models)) => {
+                            self.opencode_version =
+                                Some((executable.to_string_lossy().into_owned(), version));
+                            self.connection_status =
+                                format!("{} local models available", models.len());
+                            self.available_models = models;
+                            self.error.clear();
+                        }
+                        Err(e) => {
+                            self.connection_status = e;
+                            self.available_models.clear();
+                        }
+                    }
+                    cx.notify();
                 }
-                Err(e) => {
-                    self.connection_status = e;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.discovery = None;
+                    self.connection_status = "Model discovery stopped unexpectedly.".into();
                     self.available_models.clear();
+                    cx.notify();
                 }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            cx.notify();
         }
         let mut completed = vec![];
         let mut changed = false;

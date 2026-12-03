@@ -31,28 +31,52 @@ pub fn configured() -> Result<Option<PathBuf>, String> {
 }
 
 fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
+    let canonical_source = source.canonicalize().map_err(|e| e.to_string())?;
+    copy_tree_inner(source, target, &canonical_source)
+}
+
+fn copy_tree_inner(
+    source: &Path,
+    target: &Path,
+    canonical_source: &Path,
+) -> Result<(), String> {
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if name == "workspace.lock" || name == "workspace-location.json" {
+        if name == "workspace.lock"
+            || name == "workspace-location.json"
+            || crate::scheduler::is_ephemeral_environment_dir(&name)
+        {
             continue;
         }
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         let destination = target.join(name);
         if kind.is_symlink() {
-            // Materialize file links (e.g. a virtualenv Python executable); never follow directory links.
-            if !entry.path().is_file() {
+            // Materialize file links only when their resolved target stays within `source`.
+            let Ok(resolved) = entry.path().canonicalize() else {
+                return Err(format!(
+                    "Cannot migrate directory or broken symbolic link: {}",
+                    entry.path().display()
+                ));
+            };
+            if !resolved.is_file() {
                 return Err(format!(
                     "Cannot migrate directory or broken symbolic link: {}",
                     entry.path().display()
                 ));
             }
-            fs::copy(entry.path(), &destination).map_err(|e| e.to_string())?;
+            if !resolved.starts_with(canonical_source) {
+                return Err(format!(
+                    "Cannot migrate external symbolic link: {}",
+                    entry.path().display()
+                ));
+            }
+            fs::copy(&resolved, &destination).map_err(|e| e.to_string())?;
             continue;
         }
         if kind.is_dir() {
-            copy_tree(&entry.path(), &destination)?;
+            copy_tree_inner(&entry.path(), &destination, canonical_source)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), destination).map_err(|e| e.to_string())?;
         } else {
@@ -69,7 +93,7 @@ pub fn check_directory(root: &Path, directory: &Path) -> Result<(), String> {
         return Err("An absolute project directory is required.".into());
     }
     let mut existing = directory;
-    while !existing.exists() {
+    while fs::symlink_metadata(existing).is_err() {
         existing = existing.parent().ok_or("Invalid project directory")?;
     }
     let canonical = existing.canonicalize().map_err(|e| e.to_string())?;
@@ -186,7 +210,11 @@ pub fn initialize(root: &Path, legacy: Option<&Path>) -> Result<PathBuf, String>
         }
         return Ok(destination);
     }
-    let staging = root.join(format!(".workspace-setup-{}", std::process::id()));
+    let staging = root.join(format!(
+        ".workspace-setup-{}-{}",
+        std::process::id(),
+        crate::opencode::new_session_id()
+    ));
     fs::create_dir(&staging).map_err(|e| format!("Cannot prepare workspace: {e}"))?;
     let result = (|| {
         let mut store = Store::empty();
@@ -946,5 +974,50 @@ mod tests {
         for p in [root, old, user_source, automation_source] {
             fs::remove_dir_all(p).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_skips_ephemeral_dirs_and_enforces_symlink_containment() {
+        let base = temp("copy-tree-symlinks");
+        let source = base.join("source");
+        let outside = base.join("outside");
+        fs::create_dir_all(source.join(".venv/bin")).unwrap();
+        fs::create_dir_all(source.join("notes")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(source.join("notes/local.txt"), "local").unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink("/nonexistent/python3", source.join(".venv/bin/python3"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            source.join("notes/local.txt"),
+            source.join("notes/in-tree-link.txt"),
+        )
+        .unwrap();
+
+        let target_ok = base.join("target-ok");
+        copy_tree(&source, &target_ok).unwrap();
+        assert!(!target_ok.join(".venv").exists());
+        assert_eq!(
+            fs::read_to_string(target_ok.join("notes/in-tree-link.txt")).unwrap(),
+            "local"
+        );
+
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"),
+            source.join("notes/external-file.txt"),
+        )
+        .unwrap();
+        let target_ext = base.join("target-ext");
+        let err = copy_tree(&source, &target_ext).unwrap_err();
+        assert!(err.contains("external symbolic link"), "got: {err}");
+        fs::remove_file(source.join("notes/external-file.txt")).unwrap();
+
+        std::os::unix::fs::symlink("/nonexistent/missing", source.join("notes/broken")).unwrap();
+        let target_broken = base.join("target-broken");
+        let err = copy_tree(&source, &target_broken).unwrap_err();
+        assert!(err.contains("broken symbolic link"), "got: {err}");
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

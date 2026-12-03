@@ -465,7 +465,12 @@ impl TaskApp {
         if loading_prerequisite {
             actions = actions.child(muted("Loading prerequisite results…", cx));
         }
-        let blocked_detail = (self.display_task_status(id).execution == ExecutionStatus::Blocked)
+        let has_start_feedback = self
+            .task_start_feedback
+            .as_ref()
+            .is_some_and(|(task_id, _)| *task_id == id);
+        let blocked_detail = (!has_start_feedback
+            && self.display_task_status(id).execution == ExecutionStatus::Blocked)
             .then(|| {
                 let log_detail = self
                     .store

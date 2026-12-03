@@ -761,6 +761,7 @@ impl Render for TaskApp {
                                     .child(button("cancel-project", "Cancel").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.new_project = None;
+                                            this.error.clear();
                                             cx.notify();
                                         }),
                                     ))

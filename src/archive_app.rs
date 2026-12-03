@@ -245,6 +245,11 @@ impl TaskApp {
         .detach();
     }
     pub(crate) fn confirm_archive(&mut self, target: ArchiveTarget, cx: &mut Context<Self>) {
+        if let Err(error) = self.live_can_accept_auxiliary() {
+            self.storage_error = error;
+            cx.notify();
+            return;
+        }
         // Re-evaluate after confirmation: execution may have advanced while the dialog was open.
         let runs = target.runs(&self.store);
         let message = "Archived · related work stopped or stopping; results retained";
@@ -282,10 +287,6 @@ impl TaskApp {
                 batch.state = crate::batch::BatchState::Finished;
             }
         }
-        if let Err(error) = self.live_can_accept_auxiliary() {
-            self.storage_error = error;
-            return;
-        }
         // Remove all queued entries before callbacks can admit a dependent step.
         self.queued_runs.retain(|(id, _)| !runs.contains(id));
         let mut remote = vec![];
@@ -294,7 +295,9 @@ impl TaskApp {
             if owned {
                 self.cancel_run_id(id, cx);
             }
-            let run = self.store.run_mut(id).unwrap();
+            let Some(run) = self.store.run_mut(id) else {
+                continue;
+            };
             if !run.started_at.is_empty()
                 && (run.session_id.is_some() || run.agent == "Codex")
                 && !(owned && run.agent == "Codex")
@@ -320,6 +323,7 @@ impl TaskApp {
             self.save_current_store_durably(crate::live_save_app::LiveCompletion::None, cx)
         {
             self.storage_error = error;
+            cx.notify();
         }
         if remote.is_empty() {
             return;

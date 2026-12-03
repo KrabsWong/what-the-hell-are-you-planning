@@ -871,9 +871,12 @@ impl TaskApp {
                             .child(Tab::new().label(crate::i18n::tr("Publishing")))
                             .child(Tab::new().label(crate::i18n::tr("About")))
                             .on_click(cx.listener(|this, index, w, cx| {
+                                let Some(&tab) = SettingsTab::ALL.get(*index) else {
+                                    return;
+                                };
                                 this.refresh_publishing_inputs(w, cx);
                                 this.research_model_picker = None;
-                                this.set_settings_tab(SettingsTab::ALL[*index]);
+                                this.set_settings_tab(tab);
                                 this.settings_scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
                             })),

@@ -208,6 +208,7 @@ pub(crate) struct DispatchAdmissionAdapter {
     durable: usize,
     retained: usize,
     last_error: Option<String>,
+    pending_updates: Vec<AdmissionUpdate>,
 }
 
 impl DispatchAdmissionAdapter {
@@ -248,6 +249,7 @@ impl DispatchAdmissionAdapter {
             durable: 0,
             retained: 0,
             last_error: None,
+            pending_updates: Vec::new(),
         })
     }
 
@@ -308,6 +310,7 @@ impl DispatchAdmissionAdapter {
             durable: 0,
             retained: 0,
             last_error: None,
+            pending_updates: Vec::new(),
         })
     }
 
@@ -376,7 +379,7 @@ impl DispatchAdmissionAdapter {
     pub(crate) fn poll(&mut self) -> Vec<AdmissionUpdate> {
         self.retry_live_group();
         self.retry_status_groups();
-        let mut updates = Vec::new();
+        let mut updates = std::mem::take(&mut self.pending_updates);
         for event in self.worker.poll() {
             match event {
                 WorkerEvent::Started {
@@ -1215,7 +1218,13 @@ impl DispatchAdmissionAdapter {
             }
             SubmitOutcome::Closed(_) => {
                 self.live_saves.remove(&generation);
-                self.last_error = Some("live persistence worker is closed".into());
+                let reason = "live persistence worker is closed".to_string();
+                self.last_error = Some(reason.clone());
+                self.pending_updates.push(AdmissionUpdate::LiveSaveError {
+                    generation,
+                    epoch,
+                    reason,
+                });
             }
         }
     }
@@ -2344,6 +2353,55 @@ mod tests {
             ),
             LiveReceiptMatch::None
         );
+    }
+
+    #[test]
+    fn retry_live_group_closed_queues_error_for_next_poll() {
+        let root = temp_root("retry-live-closed");
+        let db = root.join("workspace.sqlite3");
+        let base = research_store(&root);
+        crate::sqlite_v4::SqliteV4::create_seeded(&db, &root, WORKSPACE, &base).unwrap();
+        let mut adapter = DispatchAdmissionAdapter::open(
+            &db,
+            &root,
+            WORKSPACE,
+            WorkerOptions::default(),
+            root.join("intent.json"),
+        )
+        .expect("open adapter");
+        wait_ready(&mut adapter);
+        let group = adapter
+            .journal
+            .as_mut()
+            .unwrap()
+            .stage_with_metadata(
+                Vec::new(),
+                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                    "test".into(),
+                )],
+                Vec::new(),
+            )
+            .unwrap();
+        let generation = group.generation();
+        adapter.live_saves.insert(generation, 77);
+        adapter.live_retained = Some((group, 77));
+        adapter.worker.request_shutdown();
+
+        // Calling retry_live() (outside poll) must not drop the LiveSaveError update.
+        let _ = adapter.retry_live();
+        let updates = adapter.poll();
+        assert!(
+            updates.iter().any(|update| matches!(
+                update,
+                AdmissionUpdate::LiveSaveError {
+                    generation: g,
+                    epoch: 77,
+                    ..
+                } if *g == generation
+            )),
+            "expected LiveSaveError in poll updates, got: {updates:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

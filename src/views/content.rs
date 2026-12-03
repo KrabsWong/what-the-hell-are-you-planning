@@ -141,7 +141,10 @@ impl TaskApp {
             let due_label = if task.due_date.is_empty() {
                 String::new()
             } else {
-                task.due_date[5..].to_string()
+                task.due_date
+                    .get(5..)
+                    .unwrap_or(task.due_date.as_str())
+                    .to_string()
             };
             let created_label = if task.created_at.is_empty() {
                 "Not recorded".to_string()

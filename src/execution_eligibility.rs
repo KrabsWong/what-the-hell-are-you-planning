@@ -539,12 +539,12 @@ impl Store {
             .find(|run| run.task_id == id && run.project_plan.is_none());
         let active_attempt = match latest_run.map(|run| run.status.as_str()) {
             Some("Running" | "Cancelling" | "Recovering") => ActiveAttempt::Running,
-            Some("Queued") if latest_run.is_some_and(|run| run.auto_retry_attempt > 0) => {
-                ActiveAttempt::Retrying {
-                    attempt: latest_run.unwrap().auto_retry_attempt,
-                }
-            }
-            Some("Queued") => ActiveAttempt::Queued,
+            Some("Queued") => match latest_run {
+                Some(run) if run.auto_retry_attempt > 0 => ActiveAttempt::Retrying {
+                    attempt: run.auto_retry_attempt,
+                },
+                _ => ActiveAttempt::Queued,
+            },
             _ => ActiveAttempt::None,
         };
         let outcome = if task.stage == Stage::Cancelled {

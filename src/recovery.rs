@@ -493,12 +493,14 @@ impl TaskApp {
                 continue;
             }
             if let SessionCheck::Complete(output) = &check {
-                {
-                    let run = self.store.run_mut(id).unwrap();
+                if let Some(run) = self.store.run_mut(id) {
                     run.output = output.clone();
                     run.status = "Succeeded".into();
                     run.ended_at = Some(opencode::timestamp());
                     run.logs.push("[recovery] Imported completed session output; validating against the saved inputs.".into());
+                } else {
+                    self.recovery.checks.remove(&id);
+                    continue;
                 }
                 self.finalize_research_run(id, cx);
                 self.publishing_scan_requested = true;
@@ -509,7 +511,10 @@ impl TaskApp {
                 self.auto_open_completed_task_result(id, cx);
             }
             if !matches!(check, SessionCheck::Complete(_)) {
-                let run = self.store.run_mut(id).unwrap();
+                let Some(run) = self.store.run_mut(id) else {
+                    self.recovery.checks.remove(&id);
+                    continue;
+                };
                 run.status = if check == SessionCheck::Running {
                     "Recovering"
                 } else {

@@ -428,6 +428,60 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn migration_skips_virtualenv_and_external_or_broken_symlinks() {
+        let root = std::env::temp_dir().join(crate::opencode::new_session_id());
+        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent/python3",
+            root.join(".venv/bin/python3"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/data.txt"), "research data").unwrap();
+        std::os::unix::fs::symlink(
+            root.join("notes/data.txt"),
+            root.join("notes/local-link.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/tmp", root.join("notes/external-link")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/file", root.join("notes/broken-link")).unwrap();
+
+        let target = root.join(".research/goal-venv");
+        migrate_workspace(root.to_str().unwrap(), target.to_str().unwrap()).unwrap();
+        assert!(!target.join(".venv").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes/data.txt")).unwrap(),
+            "research data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes/local-link.txt")).unwrap(),
+            "research data"
+        );
+        assert!(
+            std::fs::symlink_metadata(target.join("notes/external-link")).is_err()
+        );
+        assert!(
+            std::fs::symlink_metadata(target.join("notes/broken-link")).is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rejects_broken_symlink_destination() {
+        let root = std::env::temp_dir().join(crate::opencode::new_session_id());
+        std::fs::create_dir_all(root.join(".research")).unwrap();
+        std::fs::write(root.join("note.txt"), "hello").unwrap();
+        let target = root.join(".research/dangling-dest");
+        std::os::unix::fs::symlink("/nonexistent/destination", &target).unwrap();
+
+        let err = migrate_workspace(root.to_str().unwrap(), target.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn new_goals_are_isolated_but_legacy_directory_is_retained() {
         let (mut store, a, b) = setup();
@@ -675,6 +729,21 @@ pub(crate) fn relative_migration_source(source: &Path, destination: &Path) -> Pa
     relative
 }
 
+pub(crate) fn is_ephemeral_environment_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".venv"
+                | "venv"
+                | "node_modules"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+        )
+    )
+}
+
 /// Copy once via a staging directory; never alter legacy files or merge partial snapshots.
 pub fn migrate_workspace(source: &str, destination: &str) -> Result<(), String> {
     let source = Path::new(source);
@@ -684,7 +753,7 @@ pub fn migrate_workspace(source: &str, destination: &str) -> Result<(), String> 
     }) {
         return Ok(());
     }
-    if destination.exists() {
+    if std::fs::symlink_metadata(destination).is_ok() {
         return Err("The isolated workspace already exists without a migration marker; original files were preserved. Review the folder before retrying.".into());
     }
     let parent = destination
@@ -696,24 +765,35 @@ pub fn migrate_workspace(source: &str, destination: &str) -> Result<(), String> 
         std::process::id(),
         crate::opencode::new_session_id()
     ));
-    fn copy(source: &Path, target: &Path) -> std::io::Result<()> {
+    let canonical_source = source.canonicalize().ok();
+    fn copy(
+        source: &Path,
+        target: &Path,
+        canonical_source: Option<&Path>,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(target)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
             let name = entry.file_name();
-            // Do not recursively copy isolated workspaces or repository metadata.
-            if name == ".research" || name == ".git" {
+            // Do not recursively copy isolated workspaces, repository metadata, or tool environments.
+            if name == ".research" || name == ".git" || is_ephemeral_environment_dir(&name) {
                 continue;
             }
             let kind = entry.file_type()?;
             if kind.is_symlink() {
-                return Err(std::io::Error::other(format!(
-                    "Cannot safely migrate symbolic link: {}",
-                    entry.path().display()
-                )));
+                // Only materialize file symlinks whose target stays within the legacy source tree;
+                // skip external/directory/broken symlinks so tool links cannot block migration.
+                if let Some(root) = canonical_source
+                    && let Ok(resolved) = entry.path().canonicalize()
+                    && resolved.starts_with(root)
+                    && resolved.is_file()
+                {
+                    std::fs::copy(&resolved, target.join(name))?;
+                }
+                continue;
             }
             if kind.is_dir() {
-                copy(&entry.path(), &target.join(name))?;
+                copy(&entry.path(), &target.join(name), canonical_source)?;
             } else if kind.is_file() {
                 std::fs::copy(entry.path(), target.join(name))?;
             }
@@ -721,7 +801,7 @@ pub fn migrate_workspace(source: &str, destination: &str) -> Result<(), String> 
         Ok(())
     }
     let result = (|| -> std::io::Result<()> {
-        copy(source, &staging)?;
+        copy(source, &staging, canonical_source.as_deref())?;
         std::fs::write(
             staging.join(".workspace-migrated"),
             relative_migration_source(source, destination)

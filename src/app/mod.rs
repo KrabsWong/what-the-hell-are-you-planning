@@ -3013,8 +3013,12 @@ impl TaskApp {
             self.show_save_error("Enter an existing absolute folder path.", cx);
             return;
         }
-        let Ok(path) = path.canonicalize() else {
-            return;
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                self.show_save_error(&format!("Cannot access this folder: {error}"), cx);
+                return;
+            }
         };
         if let Err(error) = self.check_workspace_directory(&path) {
             self.show_save_error(&error, cx);
@@ -3038,6 +3042,7 @@ impl TaskApp {
         {
             self.directory_project = None;
             self.error.clear();
+            self.save_feedback = None;
         }
     }
 }

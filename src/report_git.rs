@@ -626,6 +626,31 @@ fn scan_secret_text(content: &str) -> bool {
     false
 }
 
+fn redact_git_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix_end = scheme_pos + 3;
+        out.push_str(&rest[..prefix_end]);
+        rest = &rest[prefix_end..];
+        let authority_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | '>')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command
@@ -646,9 +671,9 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| "Git is unavailable. Install Git and configure GitHub authentication.")?;
+    let mut child = command.spawn().map_err(|error| {
+        format!("Git is unavailable ({error}). Install Git and configure GitHub authentication.")
+    })?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let read = |stream: Box<dyn Read + Send>| {
@@ -680,10 +705,17 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
         }
     };
     let (read_result, bytes) = out.join().map_err(|_| "Could not read Git output.")?;
-    let _ = err.join();
+    let (_, err_bytes) = err.join().unwrap_or((Ok(0), Vec::new()));
     if !status?.success() {
+        let detail = redact_git_credentials(String::from_utf8_lossy(&err_bytes).trim());
+        let detail = if detail.is_empty() {
+            String::new()
+        } else {
+            let summary: String = detail.chars().take(240).collect();
+            format!(" ({summary})")
+        };
         return Err(format!(
-            "Git {} failed. Check repository access, branch permissions and remote updates, then retry.",
+            "Git {} failed{detail}. Check repository access, branch permissions and remote updates, then retry.",
             args.first().unwrap_or(&"operation")
         ));
     }
@@ -1016,5 +1048,16 @@ mod tests {
             "existing landing"
         );
         drop(cleanup);
+    }
+
+    #[test]
+    fn redact_git_credentials_masks_embedded_tokens() {
+        let raw = "fatal: Authentication failed for 'https://x-access-token:ghp_secret123@github.com/org/repo.git/'";
+        let redacted = redact_git_credentials(raw);
+        assert!(!redacted.contains("ghp_secret123"));
+        assert!(!redacted.contains("x-access-token"));
+        assert!(redacted.contains("https://***@github.com/org/repo.git/"));
+        let plain = "fatal: repository 'https://github.com/org/repo.git/' not found";
+        assert_eq!(redact_git_credentials(plain), plain);
     }
 }

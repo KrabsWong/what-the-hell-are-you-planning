@@ -5807,15 +5807,24 @@ fn ui_interaction(root: &Path) -> PathBuf {
     assert_eq!(status, DefinitionStatus::Enabled);
     assert!(name.ends_with(" (second version)"), "{name}");
 
-    // Pause, resume and manual run now live on the list rows.
+    // Schedule toggle and manual run live on the list rows.
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        let pause = w.find(ElementId::Name(format!("pause-automation-{id}").into()));
-        assert!(pause.visible());
-        assert_ne!(pause.disabled(), Some(true));
-        w.click(ElementId::Name(format!("pause-automation-{id}").into()), cx);
+        let toggle = w.find(ElementId::Name(format!("toggle-automation-{id}").into()));
+        assert!(toggle.visible());
+        assert_eq!(toggle.checked(), Some(true));
+        assert_ne!(toggle.disabled(), Some(true));
+        w.click(ElementId::Name(format!("toggle-automation-{id}").into()), cx);
     })
     .unwrap();
+    assert_eq!(
+        read_state(&mut cx, &app, |a| (
+            a.scope(),
+            a.automation_ui.feedback.is_none(),
+            a.toast.clone()
+        )),
+        (Scope::Automations, true, "Automation paused".into())
+    );
     assert_eq!(
         read_state(&mut cx, &app, |a| a.store.automation(id).unwrap().status),
         DefinitionStatus::Paused
@@ -5826,13 +5835,10 @@ fn ui_interaction(root: &Path) -> PathBuf {
     );
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        assert!(
-            w.try_find(ElementId::Name(format!("pause-automation-{id}").into()))
-                .is_none()
-        );
-        let resume = w.find(ElementId::Name(format!("resume-automation-{id}").into()));
-        assert!(resume.visible());
-        assert_ne!(resume.disabled(), Some(true));
+        let toggle = w.find(ElementId::Name(format!("toggle-automation-{id}").into()));
+        assert!(toggle.visible());
+        assert_eq!(toggle.checked(), Some(false));
+        assert_ne!(toggle.disabled(), Some(true));
     })
     .unwrap();
     // Settings stays on the detail page; open the definition explicitly.
@@ -5859,7 +5865,7 @@ fn ui_interaction(root: &Path) -> PathBuf {
         app.update(cx, |a, cx| a.navigate(Scope::Automations, w, cx));
         w.render_frame(cx);
         w.click(
-            ElementId::Name(format!("resume-automation-{id}").into()),
+            ElementId::Name(format!("toggle-automation-{id}").into()),
             cx,
         );
     })
@@ -5878,11 +5884,12 @@ fn ui_interaction(root: &Path) -> PathBuf {
             a.store.mark_automation_attention(id, "QA attention state");
         });
         w.render_frame(cx);
-        let resume = w.find(ElementId::Name(format!("resume-automation-{id}").into()));
-        assert!(resume.visible());
-        assert_ne!(resume.disabled(), Some(true));
+        let toggle = w.find(ElementId::Name(format!("toggle-automation-{id}").into()));
+        assert!(toggle.visible());
+        assert_eq!(toggle.checked(), Some(false));
+        assert_ne!(toggle.disabled(), Some(true));
         w.click(
-            ElementId::Name(format!("resume-automation-{id}").into()),
+            ElementId::Name(format!("toggle-automation-{id}").into()),
             cx,
         );
     })
@@ -6964,36 +6971,32 @@ fn render_matrix(root: &Path, source: &Path) {
                         latest.bounds().right() <= px(width),
                         "runtime summary stays inside the compact window"
                     );
-                    let pause_id =
-                        || ElementId::Name(format!("pause-automation-{}", definition.id).into());
-                    let resume_id =
-                        || ElementId::Name(format!("resume-automation-{}", definition.id).into());
+                    let toggle_id =
+                        || ElementId::Name(format!("toggle-automation-{}", definition.id).into());
                     match definition.status {
                         DefinitionStatus::Enabled => {
-                            let pause = w.try_find(pause_id()).expect("enabled rows show Pause");
-                            assert_ne!(pause.disabled(), Some(true));
-                            assert!(w.try_find(resume_id()).is_none());
+                            let toggle = w
+                                .try_find(toggle_id())
+                                .expect("enabled rows show schedule toggle");
+                            assert_eq!(toggle.checked(), Some(true));
+                            assert_ne!(toggle.disabled(), Some(true));
                         }
                         DefinitionStatus::Draft => {
-                            let pause = w
-                                .try_find(pause_id())
-                                .expect("drafts keep a disabled Pause");
-                            assert_eq!(pause.disabled(), Some(true));
-                            assert!(w.try_find(resume_id()).is_none());
+                            let toggle = w
+                                .try_find(toggle_id())
+                                .expect("drafts keep a disabled schedule toggle");
+                            assert_eq!(toggle.checked(), Some(false));
+                            assert_eq!(toggle.disabled(), Some(true));
                         }
                         DefinitionStatus::Paused | DefinitionStatus::NeedsAttention => {
-                            assert!(
-                                w.try_find(pause_id()).is_none(),
-                                "the single lifecycle slot switches away from Pause"
-                            );
-                            let resume = w
-                                .try_find(resume_id())
-                                .expect("paused rows show Resume schedule");
-                            assert_ne!(resume.disabled(), Some(true));
+                            let toggle = w
+                                .try_find(toggle_id())
+                                .expect("paused rows show unchecked schedule toggle");
+                            assert_eq!(toggle.checked(), Some(false));
+                            assert_ne!(toggle.disabled(), Some(true));
                         }
                         DefinitionStatus::Archived => {
-                            assert!(w.try_find(pause_id()).is_none());
-                            assert!(w.try_find(resume_id()).is_none());
+                            assert!(w.try_find(toggle_id()).is_none());
                         }
                     }
                 }
@@ -7010,7 +7013,7 @@ fn render_matrix(root: &Path, source: &Path) {
                 });
                 cx.update_window(handle, |_, w, cx| {
                     w.click(
-                        ElementId::Name(format!("resume-automation-{attention}").into()),
+                        ElementId::Name(format!("toggle-automation-{attention}").into()),
                         cx,
                     );
                 })
@@ -7041,13 +7044,7 @@ fn render_matrix(root: &Path, source: &Path) {
                 w.render_frame(cx);
                 assert!(
                     w.try_find(ElementId::Name(
-                        format!("pause-automation-{archived}").into()
-                    ))
-                    .is_none()
-                );
-                assert!(
-                    w.try_find(ElementId::Name(
-                        format!("resume-automation-{archived}").into()
+                        format!("toggle-automation-{archived}").into()
                     ))
                     .is_none()
                 );

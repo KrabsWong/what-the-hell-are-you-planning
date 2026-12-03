@@ -1243,11 +1243,15 @@ impl TaskApp {
     }
 
     pub fn pause_automation_ui(&mut self, id: u64, cx: &mut Context<Self>) {
+        let on_detail = self.automation_ui.selected == Some(id) && !self.automation_ui.creating;
         if self.automation_command_busy() {
-            self.automation_ui.feedback = Some(Err(
-                "Wait for the pending save or planning receipt before pausing this automation."
-                    .into(),
-            ));
+            let message =
+                "Wait for the pending save or planning receipt before pausing this automation.";
+            if on_detail {
+                self.automation_ui.feedback = Some(Err(message.into()));
+            } else {
+                self.toast = message.into();
+            }
             cx.notify();
             return;
         }
@@ -1264,9 +1268,12 @@ impl TaskApp {
         self.automation_ui.automation_command_inflight = Some(receipt.clone());
         match self.execute_command(command, cx) {
             Ok(crate::command_app::CommandRun::Saving { .. }) => {
-                self.automation_ui.feedback = Some(Ok(
-                    "Saving… the pause applies after the durable receipt.".into(),
-                ));
+                let message = "Saving… the pause applies after the durable receipt.";
+                if on_detail {
+                    self.automation_ui.feedback = Some(Ok(message.into()));
+                } else {
+                    self.toast = message.into();
+                }
             }
             Ok(crate::command_app::CommandRun::Durable(_)) => {
                 self.automation_ui.pending_command = None;
@@ -1278,18 +1285,26 @@ impl TaskApp {
             Err(error) => {
                 self.automation_ui.pending_command = None;
                 self.automation_ui.automation_command_inflight = None;
-                self.automation_ui.feedback = Some(Err(error));
+                if on_detail {
+                    self.automation_ui.feedback = Some(Err(error));
+                } else {
+                    self.toast = error.into();
+                }
             }
         }
         cx.notify();
     }
 
     pub fn resume_automation_schedule(&mut self, id: u64, cx: &mut Context<Self>) {
+        let on_detail = self.automation_ui.selected == Some(id) && !self.automation_ui.creating;
         if self.automation_command_busy() {
-            self.automation_ui.feedback = Some(Err(
-                "Wait for the pending save or planning receipt before resuming this automation."
-                    .into(),
-            ));
+            let message =
+                "Wait for the pending save or planning receipt before resuming this automation.";
+            if on_detail {
+                self.automation_ui.feedback = Some(Err(message.into()));
+            } else {
+                self.toast = message.into();
+            }
             cx.notify();
             return;
         }
@@ -1306,9 +1321,12 @@ impl TaskApp {
         self.automation_ui.automation_command_inflight = Some(receipt.clone());
         match self.execute_command(command, cx) {
             Ok(crate::command_app::CommandRun::Saving { .. }) => {
-                self.automation_ui.feedback = Some(Ok(
-                    "Saving… the schedule resumes after the durable receipt.".into(),
-                ));
+                let message = "Saving… the schedule resumes after the durable receipt.";
+                if on_detail {
+                    self.automation_ui.feedback = Some(Ok(message.into()));
+                } else {
+                    self.toast = message.into();
+                }
             }
             Ok(crate::command_app::CommandRun::Durable(_)) => {
                 self.automation_ui.pending_command = None;
@@ -1320,7 +1338,11 @@ impl TaskApp {
             Err(error) => {
                 self.automation_ui.pending_command = None;
                 self.automation_ui.automation_command_inflight = None;
-                self.automation_ui.feedback = Some(Err(error));
+                if on_detail {
+                    self.automation_ui.feedback = Some(Err(error));
+                } else {
+                    self.toast = error.into();
+                }
             }
         }
         cx.notify();

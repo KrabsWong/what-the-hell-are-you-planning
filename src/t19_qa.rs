@@ -290,7 +290,12 @@ fn visual_search(root: &Path, mode: Appearance, width: f32, height: f32) {
             .iter()
             .map(|hit| hit.target.id())
             .collect();
-        assert_eq!(targets, [1, 2, 3, 4, 5].into_iter().collect());
+        assert_eq!(
+            targets,
+            [1, 2, 3, 4, 5]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<u64>>()
+        );
         assert!(
             w.within("global-search-results")
                 .find("global-search-result-research-1")

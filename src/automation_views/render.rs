@@ -151,11 +151,10 @@ impl TaskApp {
                     .unwrap_or(colors.secondary)
             };
             content = content.child(
-                row()
+                col()
                     .id(format!("automation-row-{id}"))
                     .p_3()
-                    .gap_3()
-                    .items_center()
+                    .gap_1()
                     .flex_shrink_0()
                     .rounded(px(crate::appearance::GROUP_RADIUS))
                     .border_1()
@@ -193,16 +192,11 @@ impl TaskApp {
                         }),
                     )
                     .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
+                        row()
+                            .gap_2()
+                            .items_center()
                             .child(
                                 row()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        row()
                                             .flex_1()
                                             .min_w_0()
                                             .flex_wrap()
@@ -243,16 +237,26 @@ impl TaskApp {
                                     .child(
                                         row()
                                             .flex_shrink_0()
-                                            .gap_1()
+                                            .gap_2()
                                             .items_center()
-                                            .child(chip(
-                                                status,
-                                                crate::views::stage_color_for_definition(
-                                                    definition.status,
-                                                    cx,
+                                            .when(
+                                                matches!(
+                                                    lifecycle_status,
+                                                    DefinitionStatus::NeedsAttention
+                                                        | DefinitionStatus::Draft
+                                                        | DefinitionStatus::Archived
                                                 ),
-                                                cx,
-                                            ))
+                                                |d| {
+                                                    d.child(chip(
+                                                        status,
+                                                        crate::views::stage_color_for_definition(
+                                                            definition.status,
+                                                            cx,
+                                                        ),
+                                                        cx,
+                                                    ))
+                                                },
+                                            )
                                             .when(planning, |d| {
                                                 d.child(
                                                     chip(planning_state.label(), colors.accent, cx)
@@ -265,113 +269,139 @@ impl TaskApp {
                                                     colors.accent,
                                                     cx,
                                                 ))
-                                            }),
+                                            })
+                                            .when(lifecycle_status != DefinitionStatus::Archived, |d| {
+                                                d.child(
+                                                    tool_icon(
+                                                        format!("run-automation-{id}"),
+                                                        assets::IconName::Play,
+                                                        "Run manually",
+                                                    )
+                                                    .disabled(!run_enabled)
+                                                    .tooltip(crate::i18n::tr(if run_enabled {
+                                                        "Queue one manual period. The schedule does not move."
+                                                    } else {
+                                                        "Review and enable this version before running it."
+                                                    }))
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.run_automation_now(id, cx)
+                                                    })),
+                                                )
+                                            })
+                                            .when(
+                                                matches!(
+                                                    lifecycle_status,
+                                                    DefinitionStatus::Enabled
+                                                        | DefinitionStatus::Paused
+                                                        | DefinitionStatus::NeedsAttention
+                                                        | DefinitionStatus::Draft
+                                                ),
+                                                |d| {
+                                                    let is_enabled =
+                                                        lifecycle_status == DefinitionStatus::Enabled;
+                                                    let is_draft =
+                                                        lifecycle_status == DefinitionStatus::Draft;
+                                                    let switch_tooltip = match lifecycle_status {
+                                                        DefinitionStatus::Enabled => {
+                                                            "Stop future triggers and cancel unstarted requests. A running period can finish."
+                                                        }
+                                                        DefinitionStatus::Paused
+                                                        | DefinitionStatus::NeedsAttention => {
+                                                            "Enable again from now; paused time is not backfilled."
+                                                        }
+                                                        DefinitionStatus::Draft => {
+                                                            "Enable this automation before pausing it."
+                                                        }
+                                                        DefinitionStatus::Archived => "",
+                                                    };
+                                                    let switch_acc = match lifecycle_status {
+                                                        DefinitionStatus::Enabled => "Pause",
+                                                        DefinitionStatus::Paused
+                                                        | DefinitionStatus::NeedsAttention => {
+                                                            "Resume schedule"
+                                                        }
+                                                        DefinitionStatus::Draft => "Draft",
+                                                        DefinitionStatus::Archived => "",
+                                                    };
+                                                    d.child(
+                                                        div()
+                                                            .id(format!(
+                                                                "toggle-automation-wrap-{id}"
+                                                            ))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(|_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            })
+                                                            .child(
+                                                                Switch::new(format!(
+                                                                    "toggle-automation-{id}"
+                                                                ))
+                                                                .checked(is_enabled)
+                                                                .disabled(is_draft)
+                                                                .accessibility_label(
+                                                                    crate::i18n::tr(switch_acc),
+                                                                )
+                                                                .tooltip(crate::i18n::tr(
+                                                                    switch_tooltip,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |app, enabled, _, cx| {
+                                                                        if *enabled {
+                                                                            app.resume_automation_schedule(
+                                                                                id, cx,
+                                                                            );
+                                                                        } else {
+                                                                            app.pause_automation_ui(
+                                                                                id, cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
                                     ),
                             )
-                            .child(
-                                row()
-                                    .mt_2()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgb(colors.subtle_line))
-                                    .items_start()
-                                    .flex_wrap()
-                                    .gap_x_8()
-                                    .gap_y_2()
-                                    .child(
-                                        col().min_w(px(144.)).gap_1()
-                                            .child(label("Next run", cx))
-                                            .child(div().font_weight(FontWeight::MEDIUM).child(next)),
-                                    )
-                                    .child(
-                                        col().min_w_0().gap_1()
-                                            .id(format!("automation-latest-{id}"))
-                                            .child(label("Latest run", cx))
-                                            .child(
-                                                row().flex_wrap().gap_x_3().gap_y_1()
-                                                    .child(div().font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(latest_color)).child(latest_label))
-                                                    .when(!planning && latest_gap, |d| {
-                                                        d.child(crate::views::evidence_gap_tag(
-                                                            format!("automation-latest-evidence-gap-{id}"),
-                                                            crate::i18n::tr_result_gap_summary(),
-                                                            cx,
-                                                        ))
-                                                    })
-                                                    .when(!planning && !latest_activity.is_empty(), |d| {
-                                                        d.child(muted(latest_activity.clone(), cx).text_sm())
-                                                    }),
-                                            )
-                                            .map(observed),
-                                    ),
-                            ),
-                    )
                     .child(
                         row()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .items_center()
-                                    .when(lifecycle_status != DefinitionStatus::Archived, |d| {
-                                        match lifecycle_status {
-                                            DefinitionStatus::Enabled => d.child(
-                                                tool_icon(
-                                                    format!("pause-automation-{id}"),
-                                                    assets::IconName::Pause,
-                                                    "Pause",
-                                                )
-                                                .tooltip(crate::i18n::tr("Stop future triggers and cancel unstarted requests. A running period can finish."))
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.pause_automation_ui(id, cx)
-                                                })),
-                                            ),
-                                            DefinitionStatus::Paused
-                                            | DefinitionStatus::NeedsAttention => d.child(
-                                                tool_icon(
-                                                    format!("resume-automation-{id}"),
-                                                    assets::IconName::Power,
-                                                    "Resume schedule",
-                                                )
-                                                .tooltip(crate::i18n::tr("Enable again from now; paused time is not backfilled."))
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.resume_automation_schedule(id, cx)
-                                                })),
-                                            ),
-                                            DefinitionStatus::Draft => d.child(
-                                                tool_icon(
-                                                    format!("pause-automation-{id}"),
-                                                    assets::IconName::Pause,
-                                                    "Pause",
-                                                )
-                                                .disabled(true)
-                                                .tooltip(crate::i18n::tr("Enable this automation before pausing it.")),
-                                            ),
-                                            DefinitionStatus::Archived => d,
-                                        }
-                                    })
-                                    .when(lifecycle_status != DefinitionStatus::Archived, |d| {
-                                        d.child(
-                                            tool_icon(
-                                                format!("run-automation-{id}"),
-                                                assets::IconName::Play,
-                                                "Run manually",
-                                            )
-                                            .disabled(!run_enabled)
-                                            .tooltip(crate::i18n::tr(if run_enabled {
-                                                "Queue one manual period. The schedule does not move."
-                                            } else {
-                                                "Review and enable this version before running it."
-                                            }))
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                app.run_automation_now(id, cx)
-                                            })),
-                                        )
-                                    }),
-                    )
-                    .child(
-                        gpui_kit::component::Icon::new(assets::IconName::ChevronRight)
-                            .flex_shrink_0()
-                            .size(px(16.))
-                            .text_color(rgb(colors.muted)),
+                            .mt_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(colors.subtle_line))
+                            .items_start()
+                            .flex_wrap()
+                            .gap_x_8()
+                            .gap_y_2()
+                            .child(
+                                col().min_w(px(144.)).gap_1()
+                                    .child(label("Next run", cx))
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(next)),
+                            )
+                            .child(
+                                col().min_w_0().gap_1()
+                                    .id(format!("automation-latest-{id}"))
+                                    .child(label("Latest run", cx))
+                                    .child(
+                                        row().flex_wrap().gap_x_3().gap_y_1()
+                                            .child(div().font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(latest_color)).child(latest_label))
+                                            .when(!planning && latest_gap, |d| {
+                                                d.child(crate::views::evidence_gap_tag(
+                                                    format!("automation-latest-evidence-gap-{id}"),
+                                                    crate::i18n::tr_result_gap_summary(),
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(!planning && !latest_activity.is_empty(), |d| {
+                                                d.child(muted(latest_activity.clone(), cx).text_sm())
+                                            }),
+                                    )
+                                    .map(observed),
+                            ),
                     ),
             );
         }

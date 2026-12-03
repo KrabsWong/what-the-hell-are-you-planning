@@ -74,9 +74,10 @@ fn enabled_idle(mode: Appearance, width: f32, height: f32, directory: &Path) {
             w.try_find(ElementId::Name(format!("run-automation-{id}").into()))
                 .is_some()
         );
-        assert!(
-            w.try_find(ElementId::Name(format!("resume-automation-{id}").into()))
-                .is_none()
+        assert_eq!(
+            w.try_find(ElementId::Name(format!("toggle-automation-{id}").into()))
+                .and_then(|n| n.checked()),
+            Some(true)
         );
         let height = w
             .find(ElementId::Name(format!("run-automation-{id}").into()))
@@ -238,10 +239,11 @@ fn recovery_active(mode: Appearance, width: f32, height: f32, directory: &Path) 
             a.navigate(Scope::Automations, w, cx);
         });
         w.render_frame(cx);
-        // Resume schedule now lives on the automation list row.
-        assert!(
-            w.try_find(ElementId::Name(format!("resume-automation-{id}").into()))
-                .is_some()
+        // Schedule toggle now lives on the automation list row.
+        assert_eq!(
+            w.try_find(ElementId::Name(format!("toggle-automation-{id}").into()))
+                .and_then(|n| n.checked()),
+            Some(false)
         );
     })
     .unwrap();

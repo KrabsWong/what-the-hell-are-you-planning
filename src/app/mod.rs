@@ -468,6 +468,10 @@ pub struct TaskApp {
     /// retain only stable identities and are replayed from the bounded pump
     /// after acknowledgements free capacity; no user input or restart is needed.
     pub(crate) live_deferred_runs: std::collections::VecDeque<u64>,
+    pub(crate) floating_toasts: Vec<crate::views::FloatingToast>,
+    pub(crate) next_floating_toast_id: u64,
+    pub(crate) last_floating_toast_text: String,
+    pub(crate) last_floating_automation_feedback: Option<Result<String, String>>,
     pub(crate) live_deferred_after_run: std::collections::VecDeque<(u64, u64)>,
     pub(crate) live_deferred_recovery: bool,
     /// Graceful quit/close: the worker and lock stay alive until every accepted
@@ -921,6 +925,10 @@ impl TaskApp {
             live_pending_reason: None,
             live_retry_at: None,
             live_deferred_runs: std::collections::VecDeque::new(),
+            floating_toasts: Vec::new(),
+            next_floating_toast_id: 1,
+            last_floating_toast_text: String::new(),
+            last_floating_automation_feedback: None,
             live_deferred_after_run: std::collections::VecDeque::new(),
             live_deferred_recovery: false,
             quit_requested: false,

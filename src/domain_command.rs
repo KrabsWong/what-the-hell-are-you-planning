@@ -114,6 +114,7 @@ impl CommandBase {
             | Command::ResumeSchedule { id, .. }
             | Command::SetAutomationNotification { id, .. }
             | Command::SetAutomationPublish { id, .. }
+            | Command::SetAutomationExternalActions { id, .. }
             | Command::Archive { id, .. } => {
                 if let Some(definition) = store.automation(*id) {
                     base.automations.insert(
@@ -351,6 +352,12 @@ pub(crate) enum Command {
         id: u64,
         enabled: bool,
     },
+    /// Change one automation's authorized external-action opt-in without
+    /// creating a reviewed definition version.
+    SetAutomationExternalActions {
+        id: u64,
+        enabled: bool,
+    },
     ResumeSchedule {
         id: u64,
         now: i64,
@@ -424,6 +431,7 @@ impl Command {
             | Self::AutomationPause { .. }
             | Self::SetAutomationNotification { .. }
             | Self::SetAutomationPublish { .. }
+            | Self::SetAutomationExternalActions { .. }
             | Self::ResumeSchedule { .. }
             | Self::RetryOccurrence { .. }
             | Self::RunNow { .. }
@@ -463,6 +471,11 @@ impl Command {
                 "automation_publish",
                 *id,
                 format!("automation:{id}:publish:{enabled}"),
+            ),
+            Self::SetAutomationExternalActions { id, enabled } => CommandId::new(
+                "automation_external_actions",
+                *id,
+                format!("automation:{id}:external_actions:{enabled}"),
             ),
             Self::ResumeSchedule { id, .. } => {
                 CommandId::new("automation_resume", *id, format!("automation:{id}:resume"))
@@ -622,6 +635,7 @@ impl Command {
             | Self::SetRead { .. }
             | Self::SetAutomationNotification { .. }
             | Self::SetAutomationPublish { .. }
+            | Self::SetAutomationExternalActions { .. }
             | Self::CleanupLogs { .. }
             | Self::StopOccurrence { .. } => Ok(()),
             Self::Copy { .. } => Err(CommandError::Conflict(
@@ -909,6 +923,28 @@ impl Store {
                         }
                         .into(),
                         detail: "The preference applies to future completed periods.".into(),
+                    }),
+                }
+            }
+            Command::SetAutomationExternalActions { id, enabled } => {
+                let definition = staged
+                    .automation_mut(*id)
+                    .ok_or_else(|| CommandError::Rejected("Automation not found.".into()))?;
+                definition.policy.allow_external_actions = *enabled;
+                CommandOutcome {
+                    subject: Some(*id),
+                    effects: vec![],
+                    undo: UndoDecision::NotUndoable(
+                        "External-action preferences are saved as a separate operation.",
+                    ),
+                    feedback: Some(CommandFeedback {
+                        title: if *enabled {
+                            "Authorized external actions enabled"
+                        } else {
+                            "Authorized external actions disabled"
+                        }
+                        .into(),
+                        detail: "The preference applies to future runs of this automation.".into(),
                     }),
                 }
             }
@@ -2662,6 +2698,26 @@ mod tests {
         );
         let after = prepared.staged.automation(1).unwrap();
         assert!(after.policy.notify_on_completion);
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.approval, before.approval);
+    }
+
+    #[test]
+    fn automation_external_actions_command_preserves_definition_version_and_approval() {
+        let mut store = Store::mock();
+        store.push_automation(automation_definition(1, 1_000));
+        let before = store.automation(1).unwrap().clone();
+        assert!(!before.policy.allow_external_actions);
+        let command = Command::SetAutomationExternalActions {
+            id: 1,
+            enabled: true,
+        };
+        let prepared = store
+            .prepare_command(command.id(), CommandClass::StartOrExtend, command)
+            .unwrap();
+        assert_eq!(store.automation(1), Some(&before));
+        let after = prepared.staged.automation(1).unwrap();
+        assert!(after.policy.allow_external_actions);
         assert_eq!(after.version, before.version);
         assert_eq!(after.approval, before.approval);
     }

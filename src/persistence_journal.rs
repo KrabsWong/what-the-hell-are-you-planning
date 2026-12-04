@@ -1382,6 +1382,7 @@ fn research_config_heap(config: &ResearchConfig) -> usize {
         models,
         ego_path,
         ego_lite_enabled: _,
+        allow_external_actions: _,
         output_language: _,
     } = config;
     let mut value = size_of::<ResearchConfig>();

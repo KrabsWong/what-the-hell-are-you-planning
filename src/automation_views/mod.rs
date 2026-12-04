@@ -125,6 +125,7 @@ pub struct AutomationDraft {
     pub retention: String,
     pub notify_on_completion: bool,
     pub sync_final_report: bool,
+    pub allow_external_actions: bool,
     pub plan: Option<AutomationTemplate>,
 }
 
@@ -151,6 +152,7 @@ impl AutomationDraft {
             retention: "30".into(),
             notify_on_completion: false,
             sync_final_report: false,
+            allow_external_actions: false,
             plan: None,
         }
     }
@@ -174,6 +176,7 @@ impl AutomationDraft {
         draft.retention = definition.policy.log_retention_days.to_string();
         draft.notify_on_completion = definition.policy.notify_on_completion;
         draft.sync_final_report = definition.policy.sync_final_report;
+        draft.allow_external_actions = definition.policy.allow_external_actions;
         draft.plan = definition.template.clone();
         match &definition.schedule.spec {
             ScheduleSpec::Interval { minutes } => {
@@ -458,6 +461,8 @@ pub struct AutomationUi {
     pub notify_on_completion: bool,
     /// Research-only opt-in for syncing the final report to GitHub.
     pub sync_final_report: bool,
+    /// Opt-in allowing authorized external modifications described in instructions.
+    pub allow_external_actions: bool,
     pub kind: AutomationKind,
     pub interval_in_hours: bool,
     pub catch_up: CatchUp,
@@ -768,6 +773,7 @@ impl AutomationUi {
             show_advanced: false,
             notify_on_completion: false,
             sync_final_report: false,
+            allow_external_actions: false,
             kind: AutomationKind::Daily,
             interval_in_hours: false,
             catch_up: CatchUp::LatestOnly,
@@ -904,6 +910,7 @@ impl AutomationUi {
             retention: self.retention.read(cx).value().to_string(),
             notify_on_completion: self.notify_on_completion,
             sync_final_report: self.sync_final_report,
+            allow_external_actions: self.allow_external_actions,
             plan: self.plan.clone(),
         }
     }
@@ -924,6 +931,7 @@ impl AutomationUi {
         self.weekdays = draft.weekdays;
         self.notify_on_completion = draft.notify_on_completion;
         self.sync_final_report = draft.sync_final_report;
+        self.allow_external_actions = draft.allow_external_actions;
         self.plan = draft.plan.clone();
         set_input(cx, &self.name, &draft.name, window);
         set_textarea(cx, &self.objective, &draft.objective, window);
@@ -1036,6 +1044,7 @@ impl AutomationUi {
             } else {
                 self.sync_final_report
             },
+            allow_external_actions: self.allow_external_actions,
         };
         policy.validate()?;
         Ok(policy)

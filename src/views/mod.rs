@@ -259,6 +259,197 @@ pub(crate) fn notice(tone: NoticeTone, text: impl Into<SharedString>, cx: &App) 
         .child(selectable(text))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FloatingToast {
+    pub(crate) id: u64,
+    pub(crate) tone: NoticeTone,
+    pub(crate) message: String,
+}
+
+fn is_transient_progress_toast(message: &str) -> bool {
+    let trimmed = message.trim();
+    trimmed.is_empty()
+        || trimmed == "All changes saved"
+        || trimmed.starts_with("Saving")
+        || trimmed.starts_with("Verifying")
+        || trimmed.starts_with("Checking")
+        || trimmed == "Deleting archived research…"
+        || (trimmed.contains("research running") && trimmed.contains("automation running"))
+}
+
+fn infer_toast_tone(message: &str) -> NoticeTone {
+    let lower = message.to_lowercase();
+    if lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("unavailable")
+        || lower.contains("not closed")
+        || lower.contains("rejected")
+        || lower.contains("cannot")
+        || lower.contains("not delivered")
+        || lower.contains("still waiting")
+        || lower.contains("no active run")
+    {
+        NoticeTone::Danger
+    } else if lower.contains("changed") || lower.contains("waiting") || lower.contains("retry") {
+        NoticeTone::Warning
+    } else if lower.contains("saved")
+        || lower.contains("enabled")
+        || lower.contains("disabled")
+        || lower.contains("paused")
+        || lower.contains("archived")
+        || lower.contains("launched")
+        || lower.contains("created")
+        || lower.contains("copied")
+        || lower.contains("completed")
+        || lower.contains("added")
+        || lower.contains("delivered")
+        || lower.contains("undone")
+    {
+        NoticeTone::Success
+    } else {
+        NoticeTone::Info
+    }
+}
+
+impl TaskApp {
+    pub(crate) fn sync_floating_toasts(&mut self, cx: &mut Context<Self>) {
+        if self.toast != self.last_floating_toast_text {
+            self.last_floating_toast_text = self.toast.clone();
+            if !is_transient_progress_toast(&self.toast) {
+                let tone = infer_toast_tone(&self.toast);
+                let message = self.toast.clone();
+                self.push_floating_toast(tone, message, cx);
+            }
+        }
+        if self.automation_ui.feedback != self.last_floating_automation_feedback {
+            self.last_floating_automation_feedback = self.automation_ui.feedback.clone();
+            if let Some(feedback) = &self.automation_ui.feedback {
+                match feedback {
+                    Ok(message) if !is_transient_progress_toast(message) => {
+                        let concise = message
+                            .split_once(" · ")
+                            .map(|(title, _)| title.to_string())
+                            .unwrap_or_else(|| message.clone());
+                        self.push_floating_toast(NoticeTone::Success, concise, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let err = error.clone();
+                        self.push_floating_toast(NoticeTone::Danger, err, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_floating_toast(
+        &mut self,
+        tone: NoticeTone,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if message.trim().is_empty() {
+            return;
+        }
+        if self
+            .floating_toasts
+            .last()
+            .is_some_and(|existing| existing.message == message && existing.tone == tone)
+        {
+            return;
+        }
+        let id = self.next_floating_toast_id;
+        self.next_floating_toast_id = self.next_floating_toast_id.saturating_add(1);
+        self.floating_toasts.push(FloatingToast { id, tone, message });
+        if self.floating_toasts.len() > 3 {
+            self.floating_toasts.remove(0);
+        }
+        let seconds = match tone {
+            NoticeTone::Danger | NoticeTone::Warning => 6,
+            NoticeTone::Success | NoticeTone::Info => 4,
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(seconds))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let before = app.floating_toasts.len();
+                app.floating_toasts.retain(|toast| toast.id != id);
+                if app.floating_toasts.len() != before {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_floating_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let before = self.floating_toasts.len();
+        self.floating_toasts.retain(|toast| toast.id != id);
+        if self.floating_toasts.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn floating_toast_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.floating_toasts.is_empty() {
+            return div().into_any_element();
+        }
+        let colors = palette(cx);
+        let mut stack = col()
+            .id("floating-toast-stack")
+            .absolute()
+            .bottom(px(44.))
+            .right(px(20.))
+            .gap_2()
+            .max_w(px(420.))
+            .min_w(px(260.));
+        for toast in &self.floating_toasts {
+            let toast_id = toast.id;
+            let tone_color = toast.tone.color(&colors);
+            let icon = match toast.tone {
+                NoticeTone::Success => assets::IconName::CircleCheck,
+                NoticeTone::Info => assets::IconName::CircleDot,
+                NoticeTone::Warning | NoticeTone::Danger => assets::IconName::CircleAlert,
+            };
+            stack = stack.child(
+                row()
+                    .id(("floating-toast", toast_id as usize))
+                    .items_center()
+                    .gap_2p5()
+                    .px_3p5()
+                    .py_2()
+                    .map(|d| crate::appearance::frosted_toast_surface(d, cx))
+                    .child(
+                        gpui_kit::component::Icon::new(icon)
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(rgb(tone_color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(colors.text))
+                            .child(selectable(crate::i18n::tr(toast.message.clone()))),
+                    )
+                    .child(
+                        crate::controls::tool_icon(
+                            ("dismiss-toast", toast_id as usize),
+                            assets::IconName::Close,
+                            "Dismiss",
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.dismiss_floating_toast(toast_id, cx);
+                        })),
+                    ),
+            );
+        }
+        stack.into_any_element()
+    }
+}
+
 pub(crate) fn notice_panel(
     tone: NoticeTone,
     title: impl Into<SharedString>,
@@ -375,6 +566,7 @@ impl Render for TaskApp {
         self.apply_deferred_ui(window, cx);
         self.apply_pending_result_navigation(window, cx);
         self.apply_pending_period(window, cx);
+        self.sync_floating_toasts(cx);
         if self.navigation.pending_saved_exit.is_some() {
             let weak = cx.weak_entity();
             window.defer(cx, move |window, cx| {
@@ -855,6 +1047,7 @@ impl Render for TaskApp {
         if self.navigation.pending_exit.is_some() && self.research_save_impact.is_none() {
             root = root.child(self.dirty_exit_dialog(cx));
         }
+        root = root.child(self.floating_toast_overlay(cx));
         root.into_any_element()
     }
 }

@@ -1567,6 +1567,29 @@ impl TaskApp {
         cx.notify();
     }
 
+    pub fn set_automation_external_actions(
+        &mut self,
+        id: u64,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let command =
+            crate::domain_command::Command::SetAutomationExternalActions { id, enabled };
+        match self.execute_command(command, cx) {
+            Ok(crate::command_app::CommandRun::Saving { .. }) => {
+                self.automation_ui.feedback =
+                    Some(Ok("Saving… external-action preference.".into()));
+            }
+            Ok(crate::command_app::CommandRun::Durable(receipt)) => {
+                self.automation_ui.feedback = receipt
+                    .feedback
+                    .map(|feedback| Ok(format!("{} · {}", feedback.title, feedback.detail)));
+            }
+            Err(error) => self.automation_ui.feedback = Some(Err(error)),
+        }
+        cx.notify();
+    }
+
     pub fn automation_cleanup_preview(&mut self, id: u64, cx: &mut Context<Self>) {
         match self
             .store

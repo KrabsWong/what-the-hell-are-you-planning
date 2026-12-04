@@ -149,6 +149,11 @@ pub struct AutomationPolicy {
     /// opted out until the user enables it; Quick periods never publish.
     #[serde(default)]
     pub sync_final_report: bool,
+    /// Whether this automation is explicitly authorized to perform external
+    /// modifications described in its task instructions (still forbidding
+    /// unauthorized trading, payments, or messaging). Off by default.
+    #[serde(default)]
+    pub allow_external_actions: bool,
 }
 impl Default for AutomationPolicy {
     fn default() -> Self {
@@ -160,6 +165,7 @@ impl Default for AutomationPolicy {
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             notify_on_completion: false,
             sync_final_report: false,
+            allow_external_actions: false,
         }
     }
 }

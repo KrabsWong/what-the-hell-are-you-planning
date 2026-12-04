@@ -11,15 +11,10 @@ impl TaskApp {
         }
     }
 
-    fn automation_feedback(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(feedback) = &self.automation_ui.feedback else {
-            return div().into_any_element();
-        };
-        let (tone, text) = match feedback {
-            Ok(text) => (crate::views::NoticeTone::Success, text.clone()),
-            Err(text) => (crate::views::NoticeTone::Danger, text.clone()),
-        };
-        crate::views::notice(tone, text, cx).into_any_element()
+    fn automation_feedback(&self, _cx: &mut Context<Self>) -> AnyElement {
+        // Transient automation action feedback is surfaced by the bottom-right
+        // floating toast overlay instead of pushing page content down.
+        div().into_any_element()
     }
 
     /// Combine the durable planning state with the live in-memory token. The
@@ -1275,6 +1270,31 @@ impl TaskApp {
                         }),
                 )
             })
+            .child(
+                col().gap_2().pt_3().border_t_1().border_color(rgb(colors.subtle_line))
+                    .child(row().items_center().justify_between().gap_2()
+                        .w_full().pr_2()
+                        .child(overview_heading("Authorized external actions"))
+                        .child(
+                            Switch::new("automation-settings-external-actions")
+                                .checked(definition.policy.allow_external_actions)
+                                .flex_shrink_0()
+                                .accessibility_label(crate::i18n::tr("Allow authorized external actions"))
+                                .tooltip(crate::i18n::tr("Allows the agent to perform external modifications explicitly authorized in this automation's instructions instead of running read-only."))
+                                .on_click(cx.listener(move |app, enabled, _, cx| {
+                                    app.set_automation_external_actions(id, *enabled, cx);
+                                }))
+                        )
+                    )
+                    .child(overview_note(
+                        if definition.policy.allow_external_actions {
+                            "Enabled: the agent may perform external modifications explicitly authorized in the task instructions."
+                        } else {
+                            "Off by default (read-only): the agent will not modify external systems even if instructions mention changes."
+                        },
+                        cx,
+                    )),
+            )
             .child(
                 col().gap_2().pt_3().border_t_1().border_color(rgb(colors.subtle_line))
                     .child(overview_heading("Log storage"))
@@ -3158,6 +3178,22 @@ impl TaskApp {
                     )
                     .child(muted("Research automations only. Off by default; the shared repository is configured in Settings > Publishing.", cx))
                 })
+                .child(row().items_center().justify_between().gap_2()
+                    .w_full().pr_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable("Authorized external actions")))
+                    .child(
+                        Switch::new("automation-external-actions")
+                            .checked(self.automation_ui.allow_external_actions)
+                            .flex_shrink_0()
+                            .accessibility_label(crate::i18n::tr("Allow authorized external actions"))
+                            .tooltip(crate::i18n::tr("Allows the agent to perform external modifications explicitly authorized in this automation's instructions instead of running read-only."))
+                            .on_click(cx.listener(|app, enabled, _, cx| {
+                                app.automation_ui.allow_external_actions = *enabled;
+                                cx.notify();
+                            }))
+                    )
+                )
+                .child(muted("Off by default (read-only). Enable only when this automation is authorized to modify external systems as instructed.", cx))
                 .child(
                     row().justify_between()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable("Advanced limits")))

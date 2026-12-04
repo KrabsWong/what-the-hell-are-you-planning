@@ -2190,6 +2190,10 @@ impl Store {
     pub fn set_ego_lite_enabled(&mut self, enabled: bool) {
         self.research_config_mut().ego_lite_enabled = enabled;
     }
+
+    pub fn set_allow_external_actions(&mut self, enabled: bool) {
+        self.research_config_mut().allow_external_actions = enabled;
+    }
     pub fn report_publishing_mut(&mut self) -> &mut crate::report_publish::PublishingConfig {
         &mut self.report_publishing
     }

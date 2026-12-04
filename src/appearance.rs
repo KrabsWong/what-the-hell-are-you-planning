@@ -39,6 +39,28 @@ pub fn floating_surface<E: gpui_kit::Styled>(element: E, cx: &App) -> E {
         ])
 }
 
+/// Translucent, liquid-glass-inspired floating surface for transient toasts.
+pub fn frosted_toast_surface<E: gpui_kit::Styled>(element: E, cx: &App) -> E {
+    use gpui_kit::*;
+    let dark = Theme::global(cx).is_dark();
+    let (bg, rim, shadow_ambient, shadow_contact) = if dark {
+        (0x262422c4, 0xffffff28, 0x00000048, 0x00000028)
+    } else {
+        (0xfafaf8c8, 0xffffffc4, 0x0000001e, 0x00000010)
+    };
+    element
+        .rounded(px(14.))
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgba(rim))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(10.), rgba(shadow_ambient).into())
+                .blur_radius(px(28.)),
+            BoxShadow::new(px(0.), px(2.), rgba(shadow_contact).into())
+                .blur_radius(px(6.)),
+        ])
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {

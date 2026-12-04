@@ -1081,6 +1081,8 @@ impl Store {
         let mut snapshot = self.clone();
         snapshot.research_config_mut().models = occurrence.snapshot.models.clone();
         snapshot.research_config_mut().agents = occurrence.snapshot.agents.clone();
+        snapshot.research_config_mut().allow_external_actions =
+            occurrence.snapshot.policy.allow_external_actions;
         // The occurrence snapshot may name an agent that is no longer the default;
         // keep the effective agent explicit so the run uses the approved route.
         for kind in ResearchKind::ALL {
@@ -1134,9 +1136,13 @@ pub fn time_context_block(occurrence: &AutomationOccurrence) -> String {
             .map(|value| format!("{} ({})", value.utc, value.local))
             .unwrap_or_else(|| "none".into())
     };
+    let external_rule = if occurrence.snapshot.policy.allow_external_actions {
+        "- EXTERNAL ACTIONS AUTHORIZED: The user has explicitly enabled external actions for this automation. You may perform the specific external modifications explicitly authorized in the task instructions (including via tools or browser), and verify the result. Any earlier template wording restricting external system changes is superseded for those authorized actions. Still do not trade, place orders, make payments, or perform unauthorized external writes."
+    } else {
+        "- Do not schedule, publish, send, trade, or modify external systems."
+    };
     format!(
-        "AUTOMATION OCCURRENCE CONTEXT (authoritative; overrides general current-time wording):\n- Automation: {}\n- Occurrence: {} ({})\n- Trigger: {}\n- Period scheduled for: {} UTC\n- Actual start: {}\n- Time zone: {}\n- Reference time: {}\n- Data window: {}\n- This is one period of an approved recurring task. Interpret “yesterday”, “last week” and similar phrases against the reference time and time zone above, never against the actual start date.\n- A retry or resumed step keeps this same reference time window.\n- This period was started by a schedule, so no one is watching the session. If a source requires sign-in, a CAPTCHA or a browser handoff, record it as an evidence gap and continue with accessible sources instead of waiting for input.
-- Do not schedule, publish, send, trade, or modify external systems.",
+        "AUTOMATION OCCURRENCE CONTEXT (authoritative; overrides general current-time wording):\n- Automation: {}\n- Occurrence: {} ({})\n- Trigger: {}\n- Period scheduled for: {} UTC\n- Actual start: {}\n- Time zone: {}\n- Reference time: {}\n- Data window: {}\n- This is one period of an approved recurring task. Interpret “yesterday”, “last week” and similar phrases against the reference time and time zone above, never against the actual start date.\n- A retry or resumed step keeps this same reference time window.\n- This period was started by a schedule, so no one is watching the session. If a source requires sign-in, a CAPTCHA or a browser handoff, record it as an evidence gap and continue with accessible sources instead of waiting for input.\n{}",
         occurrence.snapshot.objective.chars().take(160).collect::<String>(),
         occurrence.id,
         occurrence.source.label(),
@@ -1153,6 +1159,7 @@ pub fn time_context_block(occurrence: &AutomationOccurrence) -> String {
             crate::automation::TimeWindowState::Resolved { start_utc, end_utc, label } =>
                 format!("resolved — {label} [{start_utc}, {end_utc}) UTC"),
         },
+        external_rule,
     )
 }
 
@@ -2601,5 +2608,52 @@ mod tests {
             store().automation_schema_version(),
             crate::automation::AUTOMATION_SCHEMA_VERSION
         );
+    }
+
+    #[test]
+    fn external_actions_opt_in_switches_occurrence_prompt_from_readonly_to_authorized() {
+        let mut readonly_store = store();
+        readonly_store.research_config_mut().models =
+            ["test/plan", "test/collect", "test/analyze", "test/advise"].map(String::from);
+        let id = definition(&mut readonly_store);
+        readonly_store
+            .approve_and_enable(id, vec![], 1_700_000_000)
+            .unwrap();
+        let occ_readonly = readonly_store
+            .request_manual_occurrence(id, "req-readonly", 1_700_000_010)
+            .unwrap();
+        let readonly_run = readonly_store
+            .prepare_occurrence_run(&occ_readonly, 1_700_000_010)
+            .unwrap();
+        assert!(readonly_run
+            .prompt
+            .contains("Do not schedule, publish, send, trade, or modify external systems."));
+        assert!(!readonly_run.prompt.contains("EXTERNAL ACTIONS AUTHORIZED"));
+
+        let mut auth_store = store();
+        auth_store.research_config_mut().models =
+            ["test/plan", "test/collect", "test/analyze", "test/advise"].map(String::from);
+        let auth_id = definition(&mut auth_store);
+        auth_store
+            .automation_mut(auth_id)
+            .unwrap()
+            .policy
+            .allow_external_actions = true;
+        auth_store
+            .approve_and_enable(auth_id, vec![], 1_700_000_000)
+            .unwrap();
+        let occ_auth = auth_store
+            .request_manual_occurrence(auth_id, "req-auth", 1_700_000_020)
+            .unwrap();
+        let auth_run = auth_store
+            .prepare_occurrence_run(&occ_auth, 1_700_000_020)
+            .unwrap();
+        assert!(auth_run.prompt.contains("EXTERNAL ACTIONS AUTHORIZED"));
+        assert!(!auth_run
+            .prompt
+            .contains("Do not schedule, publish, send, trade, or modify external systems."));
+        assert!(auth_run
+            .prompt
+            .contains("External actions explicitly authorized in the task instructions are permitted"));
     }
 }

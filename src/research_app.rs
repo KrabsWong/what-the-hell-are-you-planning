@@ -742,6 +742,11 @@ impl TaskApp {
             run.prompt.push_str("\nBROWSER CONTROL: This goal's browser was handed to the user. Browser access remains paused. Do not use browser tools, shell browser commands, other Spaces, other browsers, or background fetching. Continue offline with supplied materials and existing evidence. Return partial with explicit gaps when evidence is insufficient, not blocked solely for this handoff. No user takeover authorization is implied by running this step.\n");
         }
         if run.research_kind == Some(ResearchKind::Collect) && !browser_handed_off {
+            let allow_external_actions = task
+                .automation_id
+                .and_then(|automation| self.store.automation(automation))
+                .map(|definition| definition.policy.allow_external_actions)
+                .unwrap_or_else(|| self.store.research_config().allow_external_actions);
             let config = self.store.research_config();
             let plan = search::collection_plan(
                 search::gateway_ready(),
@@ -752,7 +757,11 @@ impl TaskApp {
                 search::CollectionRuntime::Search => {
                     run.prompt.push_str(&search::instructions(&run.agent));
                     if plan.browser_enabled {
-                        run.prompt.push_str("\nBROWSER CAPABILITY AVAILABLE: A local ego(lite) browser is enabled as an advanced capability. Use search and fetch for ordinary evidence; escalate to the browser only when a source genuinely requires a signed-in session, verification, interactive navigation or human review. Never log in with credentials or submit purchases or orders. On a browser permission prompt or Space handoff, return partial with blocker browser_handoff and wait for explicit confirmation; never bypass it with another browser or background fetching. If browser evidence is unavailable, record the gap and continue.\n");
+                        run.prompt.push_str("\nBROWSER CAPABILITY AVAILABLE: A local ego(lite) browser is enabled as an advanced capability. Use search and fetch for ordinary evidence; escalate to the browser only when a source genuinely requires a signed-in session, verification, interactive navigation or human review. Never log in with credentials or submit purchases or orders. On a browser permission prompt or Space handoff, return partial with blocker browser_handoff and wait for explicit confirmation; never bypass it with another browser or background fetching. If browser evidence is unavailable, record the gap and continue.");
+                        if allow_external_actions {
+                            run.prompt.push_str(" When the task instructions explicitly authorize browser modifications (such as organizing lists or updating items), you may use ego(lite) to execute and verify those authorized changes.");
+                        }
+                        run.prompt.push('\n');
                         if run.agent == "Codex" {
                             run.prompt.push_str("\nCODEX BROWSER TRANSPORT: planning_ego is a shell-independent MCP bridge; use its guide and run tools for browser scripts instead of invoking ego-browser from the shell or changing sandbox settings. planning_search remains the default for collection.\n");
                         }
@@ -771,6 +780,9 @@ impl TaskApp {
                             .unwrap_or_else(|| r.space_name.clone()),
                         &goal.title,
                     )?);
+                    if allow_external_actions {
+                        run.prompt.push_str("When the task instructions explicitly authorize browser modifications (such as organizing lists or updating items), you may use ego(lite) to execute and verify those authorized changes.\n");
+                    }
                     if run.agent == "Codex" {
                         run.prompt.push_str("\nCODEX BROWSER TRANSPORT: Use the planning_ego MCP server's guide tool to read the full installed browser guide, then its run tool for browser scripts. This replaces the shell-based ego-browser invocation described above and in older session messages. Codex shell sandbox cannot connect to the macOS browser service. Pass JavaScript directly as the script argument; do not invoke ego-browser through shell, request Full Access, or change sandbox settings. All Space ownership, user handoff and access restrictions above still apply. If the bridge is unavailable, report that specific blocker.\n");
                     }

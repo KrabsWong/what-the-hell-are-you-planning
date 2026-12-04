@@ -470,6 +470,20 @@ impl TaskApp {
                         })),
                 ))
             .child(label("Advanced: use a local browser for pages that need sign-in, verification or interactive handling. Requires an installed ego(lite) runtime and manual handoff when prompted.", cx))
+            .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child(selectable("External actions")))
+            .child(row().items_center().justify_between().gap_2().w_full().pr_2()
+                .child(div().child(selectable("Allow authorized external actions")))
+                .child(
+                    Switch::new("settings-allow-external-actions")
+                        .checked(self.store.research_config().allow_external_actions)
+                        .accessibility_label(crate::i18n::tr("Allow authorized external actions"))
+                        .on_click(cx.listener(|app, enabled, _, cx| {
+                            app.store.set_allow_external_actions(*enabled);
+                            app.persist_if_changed(true);
+                            cx.notify();
+                        })),
+                ))
+            .child(label("Off by default (read-only). When enabled, ordinary tasks may perform external modifications explicitly authorized in your task instructions; unauthorized trading, payments, or messaging remain forbidden.", cx))
             .child(div().h_3().border_b_1().border_color(rgb(colors.line)))
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child(selectable("Browser · ego(lite)")))
             .child(Input::new(&self.ego_input).id("ego-path"))

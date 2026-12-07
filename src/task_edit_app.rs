@@ -180,6 +180,17 @@ impl TaskApp {
         navigate_editor: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> TaskSaveOutcome {
+        let id = prepared.plan.id();
+        if self.server_research_mode()
+            && self
+                .store
+                .task(id)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            let message = "Task fields are managed by the central server in this mode.".to_string();
+            self.show_save_error(&message, cx);
+            return TaskSaveOutcome::Rejected(message);
+        }
         if let Err(message) = self.validate_live_task_edit_eligibility(&prepared.plan) {
             self.show_save_error(&message, cx);
             return TaskSaveOutcome::Rejected(message);
@@ -390,6 +401,17 @@ impl TaskApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> TaskSaveOutcome {
+        if self.server_research_mode()
+            && self
+                .store
+                .task(prepared.task)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            let message =
+                "Comments are managed by the central server in this mode.".to_string();
+            self.show_save_error(&message, cx);
+            return TaskSaveOutcome::Rejected(message);
+        }
         if self.live_persistence_active() {
             if let Err(error) = self.live_can_accept_primary() {
                 self.storage_error = error.clone();

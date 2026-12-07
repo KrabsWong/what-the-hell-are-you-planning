@@ -1,3 +1,4 @@
+use crate::execution_status::ExecutionStatusUi;
 use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1244,12 +1245,13 @@ impl TaskApp {
                     .map(observed),
             );
         }
-        let missing_folder = self
-            .store
-            .projects()
-            .iter()
-            .find(|p| p.id == t.project_id)
-            .is_none_or(|p| p.directory.is_empty());
+        let missing_folder = !self.server_configured()
+            && self
+                .store
+                .projects()
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .is_none_or(|p| p.directory.is_empty());
         let missing_model = t
             .research
             .as_ref()

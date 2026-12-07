@@ -506,6 +506,68 @@ impl TaskApp {
         start: bool,
         cx: &mut Context<Self>,
     ) -> RequestCaptureOutcome {
+        let project_is_automation = self
+            .store
+            .project(project)
+            .is_some_and(|project| project.kind == crate::domain::ProjectKind::Automation);
+        if self.server_research_mode() && !project_is_automation {
+            if input.trim().is_empty() {
+                let error = "Describe the research you need before generating a plan.".to_string();
+                self.error = error.clone();
+                cx.notify();
+                return RequestCaptureOutcome::Rejected(error);
+            }
+            let (project, topic) = if let Some(source) = self.planning_replan_source {
+                let project = self
+                    .store
+                    .topic(source)
+                    .map(|topic| topic.project_id)
+                    .unwrap_or(project);
+                (Some(project), Some(source))
+            } else {
+                (Some(project), topic)
+            };
+            match self.submit_server_command(
+                "Research request started on the central server",
+                crate::server_client::ServerCommand::StartResearch {
+                    project,
+                    topic,
+                    input: input.clone(),
+                },
+                cx,
+            ) {
+                Ok(()) => {
+                    self.planning_project = None;
+                    self.planning_topic = None;
+                    self.planning_replan_source = None;
+                    self.planning_destination = None;
+                    self.planning_destination_error = None;
+                    self.planning_opener_focus = None;
+                    self.navigation.planning_baseline.clear();
+                    self.error.clear();
+                    self.toast = "Research request started on the central server".into();
+                    cx.notify();
+                    RequestCaptureOutcome::Saved
+                }
+                Err(error) => {
+                    self.error = error.clone();
+                    cx.notify();
+                    RequestCaptureOutcome::Rejected(error)
+                }
+            }
+        } else {
+            self.capture_research_request_locally(project, topic, input, start, cx)
+        }
+    }
+
+    fn capture_research_request_locally(
+        &mut self,
+        project: u64,
+        topic: Option<u64>,
+        input: String,
+        start: bool,
+        cx: &mut Context<Self>,
+    ) -> RequestCaptureOutcome {
         let destination = self.planning_destination;
         let replan_source = self.planning_replan_source;
         let form_epoch = self.planning_form_epoch;
@@ -626,6 +688,40 @@ impl TaskApp {
         feedback: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.server_research_mode()
+            && self.store.research_requests().iter().any(|request| {
+                request.id == id && !self.store.request_is_automation_owned(request)
+            })
+        {
+            let Some(topic) = self
+                .store
+                .research_requests()
+                .iter()
+                .find(|request| request.id == id)
+                .and_then(|request| request.topic_id)
+            else {
+                self.error =
+                    "This research request has no topic on the central server.".into();
+                cx.notify();
+                return;
+            };
+            let command = match feedback {
+                Some(feedback) => crate::server_client::ServerCommand::Refine {
+                    topic,
+                    feedback,
+                },
+                None => crate::server_client::ServerCommand::ConfirmPlan { topic },
+            };
+            if let Err(error) = self.submit_server_command(
+                "Research understanding submitted to the central server",
+                command,
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         let mut staged = self.store.clone();
         let result = match feedback {
             Some(feedback) => staged.revise_request_understanding(id, feedback),
@@ -697,6 +793,31 @@ impl TaskApp {
     }
 
     fn dispatch_research_request(&mut self, id: u64, navigate: bool, cx: &mut Context<Self>) {
+        if let Some(request) = self
+            .store
+            .research_requests()
+            .iter()
+            .find(|request| request.id == id)
+            .cloned()
+            && self.server_research_mode()
+            && !self.store.request_is_automation_owned(&request)
+        {
+            let Some(topic) = request.topic_id else {
+                self.error =
+                    "This research request has no topic on the central server.".into();
+                cx.notify();
+                return;
+            };
+            if let Err(error) = self.submit_server_command(
+                "Understanding research on the central server",
+                crate::server_client::ServerCommand::Understand { topic, input: None },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         if !self.ready_to_run(cx) {
             return;
         }
@@ -954,6 +1075,39 @@ impl TaskApp {
         else {
             return;
         };
+        if self.server_research_mode()
+            && self
+                .store
+                .task(goal)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            let topic = self
+                .store
+                .task(goal)
+                .and_then(|task| task.topic_id)
+                .or_else(|| self.store.task(id).and_then(|task| task.topic_id));
+            if let Some(topic) = topic
+                && let Err(error) = self.submit_server_command(
+                    "Approving research goals on the central server",
+                    crate::server_client::ServerCommand::ApproveGoals { topic },
+                    cx,
+                )
+            {
+                self.error = error;
+                cx.notify();
+                return;
+            }
+            if let Err(error) = self.submit_server_command(
+                "Starting the research goal on the central server",
+                crate::server_client::ServerCommand::GoalStart { goal },
+                cx,
+            ) {
+                self.error = error;
+                self.task_start_feedback = Some((goal, self.error.clone()));
+                cx.notify();
+            }
+            return;
+        }
         self.error.clear();
         self.task_start_feedback = None;
         let approved = self.store.approve_goal_plan(goal).is_some();

@@ -274,6 +274,17 @@ impl TaskApp {
         prepared: PreparedMaterialSave,
         cx: &mut Context<Self>,
     ) -> TaskSaveOutcome {
+        if self.server_research_mode()
+            && self
+                .store
+                .task(prepared.id())
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            let message =
+                "Research materials are managed by the central server in this mode.".to_string();
+            self.show_save_error(&message, cx);
+            return TaskSaveOutcome::Rejected(message);
+        }
         if prepared
             .reference_paths()
             .iter()

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::execution_status::ExecutionStatusUi;
+
 impl TaskApp {
     pub(crate) fn automations(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.automation_ui.creating {

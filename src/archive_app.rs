@@ -1,45 +1,8 @@
 //! Archiving closes execution admission before cancelling associated work.
-use crate::{app::TaskApp, domain::Store, opencode};
+use crate::{app::TaskApp, opencode};
 use gpui_kit::*;
 
-#[derive(Clone, Copy)]
-pub(crate) enum ArchiveTarget {
-    Topic(u64),
-    Task(u64),
-}
-impl ArchiveTarget {
-    fn contains(self, store: &Store, id: u64) -> bool {
-        match self {
-            Self::Topic(topic) => store.task_topic(id).is_some_and(|t| t.id == topic),
-            Self::Task(root) => {
-                let mut current = Some(id);
-                let mut seen = std::collections::HashSet::new();
-                while let Some(id) = current {
-                    if id == root {
-                        return true;
-                    }
-                    if !seen.insert(id) {
-                        break;
-                    }
-                    current = store.task(id).and_then(|t| {
-                        t.parent_id
-                            .or_else(|| t.research.as_ref().map(|r| r.goal_id).filter(|g| *g != id))
-                    });
-                }
-                false
-            }
-        }
-    }
-    fn runs(self, store: &Store) -> Vec<u64> {
-        store.runs().iter().filter(|r| {
-            let related = if r.project_plan.is_some() {
-                matches!(self, Self::Topic(topic) if store.request_for_run(r.id).is_some_and(|q| q.topic_id == Some(topic)))
-            } else { self.contains(store, r.task_id) };
-            related && (matches!(r.status.as_str(), "Queued" | "Running" | "Cancelling" | "Recovering")
-                || store.is_recovery_candidate(r))
-        }).map(|r| r.id).collect()
-    }
-}
+pub use planning_core::archive_delete::ArchiveTarget;
 impl TaskApp {
     fn deletion_ready(&self) -> Result<(), String> {
         self.live_can_accept_primary()?;
@@ -138,6 +101,39 @@ impl TaskApp {
         reviewed: crate::archive_delete::ArchiveDeletion,
         cx: &mut Context<Self>,
     ) {
+        if self.server_research_mode() {
+            match target {
+                ArchiveTarget::Task(id) => {
+                    let automation_owned = self
+                        .store
+                        .task(id)
+                        .is_some_and(|task| self.store.task_is_automation_owned(task));
+                    if !automation_owned {
+                        self.show_save_error(
+                            "Deleting an archived Research goal is managed by the central server.",
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                ArchiveTarget::Topic(id) => {
+                    let automation_owned = self
+                        .store
+                        .topic(id)
+                        .is_some_and(|topic| self.store.topic_is_automation_owned(topic));
+                    if !automation_owned {
+                        if let Err(error) = self.submit_server_command(
+                            "Deleting the archived topic on the central server",
+                            crate::server_client::ServerCommand::DeleteTopic { id },
+                            cx,
+                        ) {
+                            self.show_save_error(error, cx);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if let Err(error) = self.deletion_ready() {
             self.show_save_error(error, cx);
             return;

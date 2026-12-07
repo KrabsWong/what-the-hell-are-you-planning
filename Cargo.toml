@@ -4,14 +4,16 @@ version = "1.2.14"
 edition = "2024"
 
 [features]
-qa = ["gpui-kit/test-support"]
+qa = ["gpui-kit/test-support", "planning-core/qa", "agent-runtime/qa"]
 sparkle = []
 
 [workspace]
-members = ["crates/search-core", "crates/search-mcp"]
+members = ["crates/search-core", "crates/search-mcp", "crates/planning-core", "crates/agent-runtime", "crates/planning-server"]
 resolver = "2"
 
 [dependencies]
+planning-core = { path = "crates/planning-core" }
+agent-runtime = { path = "crates/agent-runtime" }
 markdown = "=1.0.0"
 gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,8 +33,11 @@ typst-kit = { version = "0.15.1", default-features = false, features = ["embedde
 usvg = "0.46"
 chrono-tz = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "rustls-tls"] }
+tungstenite = { version = "0.27", default-features = false, features = ["handshake", "url", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
+planning-core = { path = "crates/planning-core", features = ["qa"] }
+agent-runtime = { path = "crates/agent-runtime", features = ["qa"] }
 gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

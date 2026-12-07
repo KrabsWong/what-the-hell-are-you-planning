@@ -9,11 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub struct ActiveRun {
-    pub id: u64,
-    pub(crate) handle: opencode::Running,
-    pub(crate) had_error: bool,
-}
+pub use agent_runtime::research_runtime::ActiveRun;
 pub enum AttachmentImport {
     Progress(String),
     /// Completion carries the workspace root captured when the import started.
@@ -237,32 +233,7 @@ impl UndoStack {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AllStatus {
-    All,
-    Open,
-    Stage(Stage),
-    Execution(crate::workflow::ExecutionGroup),
-}
-impl AllStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All statuses",
-            Self::Open => "Open",
-            Self::Stage(stage) => crate::workflow::phase_label(stage),
-            Self::Execution(group) => group.label(),
-        }
-    }
-    pub fn matches(self, status: &crate::workflow::TaskStatus) -> bool {
-        let stage = status.phase;
-        match self {
-            Self::All => true,
-            Self::Open => !stage.is_closed(),
-            Self::Stage(value) => stage == value,
-            Self::Execution(group) => status.group == Some(group),
-        }
-    }
-}
+pub use planning_core::workflow::AllStatus;
 pub struct Draft {
     pub id: u64,
     pub project: u64,
@@ -459,6 +430,17 @@ pub struct TaskApp {
     /// Cloud-primary session for this window. `None` means the local SQLite
     /// backend is active.
     pub(crate) remote_attach: Option<crate::remote_storage::RemoteRuntime>,
+    /// Central `planning-server` Research session. `None` for local and
+    /// Cloudflare D1 modes.
+    pub(crate) server_attach: Option<crate::server_client::ServerSession>,
+    pub(crate) server_stream: Option<crate::server_client::ServerEventStream>,
+    pub(crate) server_status: crate::server_client::ServerConnectionStatus,
+    pub(crate) server_status_reason: Option<String>,
+    pub(crate) server_applied_rev: u64,
+    pub(crate) server_run_text: std::collections::BTreeMap<u64, String>,
+    /// True while the app is configured for `storage_mode: "server"`, even
+    /// before the first bootstrap finishes.
+    pub(crate) server_mode: bool,
     /// Idle `/v1/changes` watcher for cross-device refreshes.
     pub(crate) remote_refresh: Option<crate::remote_refresh::RemoteRefresh>,
     pub(crate) remote_refresh_error: Option<String>,
@@ -610,13 +592,19 @@ impl TaskApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::with_store(Store::empty(), window, cx);
         app.workspace_required = true;
-        match crate::remote_config::RemoteConfig::load_remote() {
-            Ok(Some(config)) => {
+        match crate::remote_config::RemoteConfig::load() {
+            Ok(Some(config)) if config.is_server() => {
+                app.server_mode = true;
+                app.workspace_root =
+                    Some(std::path::PathBuf::from(config.local_workspace_dir.trim()));
+                app.begin_server_workspace_open(config, cx);
+            }
+            Ok(Some(config)) if config.is_remote() => {
                 app.workspace_root =
                     Some(std::path::PathBuf::from(config.local_workspace_dir.trim()));
                 app.begin_remote_workspace_open(config, cx);
             }
-            Ok(None) => match crate::workspace::configured() {
+            Ok(_) => match crate::workspace::configured() {
                 Ok(Some(root)) => {
                     app.workspace_root = Some(root.clone());
                     app.begin_workspace_open(
@@ -935,6 +923,13 @@ impl TaskApp {
             live_required: false,
             live_attach: None,
             remote_attach: None,
+            server_attach: None,
+            server_stream: None,
+            server_status: crate::server_client::ServerConnectionStatus::Offline,
+            server_status_reason: None,
+            server_applied_rev: 0,
+            server_run_text: std::collections::BTreeMap::new(),
+            server_mode: false,
             remote_refresh: None,
             remote_refresh_error: None,
             remote_attachment_fetches: Default::default(),
@@ -1242,6 +1237,187 @@ impl TaskApp {
     /// Execute a bounded domain command against the live store. The command
     /// records only its own write set; there is no whole-Store staging clone.
     /// A failed durable save rolls the command back through that same write set.
+    /// In central server mode ordinary Research edits are server commands; the
+    /// local Store is never mutated optimistically. Local Automation rows keep
+    /// the existing local command path.
+    fn intercept_server_domain_command(
+        &mut self,
+        command: &crate::scoped_domain::DomainCommand,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<crate::scoped_domain::DomainOutcome>> {
+        use crate::scoped_domain::DomainCommand;
+        if !self.server_research_mode() {
+            return None;
+        }
+        let goal_automation = |store: &Store, goal: u64| {
+            store
+                .task(goal)
+                .is_some_and(|task| store.task_is_automation_owned(task))
+        };
+        let task_automation = |store: &Store, task: u64| {
+            store
+                .task(task)
+                .is_some_and(|task| store.task_is_automation_owned(task))
+        };
+        let topic_automation = |store: &Store, topic: u64| {
+            store
+                .topic(topic)
+                .is_some_and(|topic| store.topic_is_automation_owned(topic))
+        };
+        let project_automation = |store: &Store, project: u64| {
+            store
+                .project(project)
+                .is_some_and(|project| project.kind == ProjectKind::Automation)
+        };
+        match command {
+            DomainCommand::ModelAgent { .. }
+            | DomainCommand::FallbackModelAgent { .. }
+            | DomainCommand::UseGlobalForStage { .. }
+            | DomainCommand::ModelValue { .. }
+            | DomainCommand::FallbackModelValue { .. }
+            | DomainCommand::ModelsToGlobal
+            | DomainCommand::ApplyModelProfile { .. }
+            | DomainCommand::CreateModelProfile { .. }
+            | DomainCommand::UpdateModelProfile { .. }
+            | DomainCommand::DeleteModelProfile { .. }
+            | DomainCommand::Publishing { .. }
+            | DomainCommand::PublishingAutomatic { .. }
+            | DomainCommand::Notification { .. } => {
+                let mut staged = self.store.clone();
+                if let Err(error) = command.clone().execute(&mut staged) {
+                    self.show_save_error(error, cx);
+                    return Some(None);
+                }
+                let update = planning_core::server_protocol::SettingsUpdate {
+                    research_config: Some(staged.research_config().clone()),
+                    model_profiles: Some(staged.model_profiles().to_vec()),
+                    active_model_profile: Some(staged.active_model_profile().clone()),
+                    report_publishing: Some(staged.report_publishing().clone()),
+                    notification_config: Some(staged.notification_config().clone()),
+                    max_concurrent_runs: Some(staged.max_concurrent_runs()),
+                };
+                return match self.submit_server_command(
+                    "Research settings saved on the central server",
+                    crate::server_client::ServerCommand::PutSettings { update },
+                    cx,
+                ) {
+                    Ok(()) => Some(Some(crate::scoped_domain::DomainOutcome {
+                        undo: Default::default(),
+                        created_topic: None,
+                        created_project: None,
+                    })),
+                    Err(error) => {
+                        self.show_save_error(error, cx);
+                        Some(None)
+                    }
+                };
+            }
+            _ => {}
+        }
+        let command = match command {
+            DomainCommand::ProjectCreate { name, .. } => {
+                crate::server_client::ServerCommand::CreateProject {
+                    name: name.clone(),
+                }
+            }
+            DomainCommand::ProjectRename { project, name } => {
+                if project_automation(&self.store, *project) {
+                    return None;
+                }
+                crate::server_client::ServerCommand::PatchProject {
+                    id: *project,
+                    body: serde_json::json!({ "name": name }),
+                }
+            }
+            DomainCommand::ProjectDirectory { project, .. } => {
+                if project_automation(&self.store, *project) {
+                    return None;
+                }
+                self.show_save_error(
+                    "Working folders are managed on the central server and cannot be changed from this Mac.",
+                    cx,
+                );
+                return Some(None);
+            }
+            DomainCommand::TopicCreate { project, name } => {
+                if project_automation(&self.store, *project) {
+                    return None;
+                }
+                crate::server_client::ServerCommand::CreateTopic {
+                    project: *project,
+                    name: name.clone(),
+                }
+            }
+            DomainCommand::TopicRename { topic, name } => {
+                if topic_automation(&self.store, *topic) {
+                    return None;
+                }
+                crate::server_client::ServerCommand::PatchTopic {
+                    id: *topic,
+                    body: serde_json::json!({ "name": name }),
+                }
+            }
+            DomainCommand::TopicArchive { topic, archived } => {
+                if topic_automation(&self.store, *topic) {
+                    return None;
+                }
+                crate::server_client::ServerCommand::PatchTopic {
+                    id: *topic,
+                    body: serde_json::json!({ "archived": archived }),
+                }
+            }
+            DomainCommand::TopicMove { topic, .. } => {
+                if topic_automation(&self.store, *topic) {
+                    return None;
+                }
+                self.show_save_error(
+                    "Moving topics between projects is not available in central server mode.",
+                    cx,
+                );
+                return Some(None);
+            }
+            DomainCommand::GoalTopic { goal, .. } if !goal_automation(&self.store, *goal) => {
+                self.show_save_error(
+                    "Goal and topic links are managed by the central server.",
+                    cx,
+                );
+                return Some(None);
+            }
+            DomainCommand::TaskParent { task, .. } if !task_automation(&self.store, *task) => {
+                self.show_save_error("Task parents are managed by the central server.", cx);
+                return Some(None);
+            }
+            DomainCommand::TaskTitle { task, .. } if !task_automation(&self.store, *task) => {
+                self.show_save_error("Task titles are managed by the central server.", cx);
+                return Some(None);
+            }
+            DomainCommand::TaskLabels { task, .. } if !task_automation(&self.store, *task) => {
+                self.show_save_error("Task labels are managed by the central server.", cx);
+                return Some(None);
+            }
+            DomainCommand::TaskArchive { task, .. } if !task_automation(&self.store, *task) => {
+                self.show_save_error("Task archiving is managed by the central server.", cx);
+                return Some(None);
+            }
+            DomainCommand::RestoreArchived { task } if !task_automation(&self.store, *task) => {
+                self.show_save_error("Task restore is managed by the central server.", cx);
+                return Some(None);
+            }
+            _ => return None,
+        };
+        match self.submit_server_command("Research change sent to the central server", command, cx) {
+            Ok(()) => Some(Some(crate::scoped_domain::DomainOutcome {
+                undo: Default::default(),
+                created_topic: None,
+                created_project: None,
+            })),
+            Err(error) => {
+                self.show_save_error(error, cx);
+                Some(None)
+            }
+        }
+    }
+
     pub(crate) fn apply_domain_command(
         &mut self,
         command: crate::scoped_domain::DomainCommand,
@@ -1249,6 +1425,11 @@ impl TaskApp {
         undoable: bool,
         cx: &mut Context<Self>,
     ) -> Option<crate::scoped_domain::DomainOutcome> {
+        if self.server_research_mode()
+            && let Some(result) = self.intercept_server_domain_command(&command, cx)
+        {
+            return result;
+        }
         if let Err(error) = self.live_can_accept_auxiliary() {
             self.storage_error = error.clone();
             self.show_save_error(error, cx);
@@ -2735,7 +2916,7 @@ impl TaskApp {
         }
     }
 
-    fn hydrate_loaded_store(
+    pub(crate) fn hydrate_loaded_store(
         &mut self,
         store: Option<Store>,
         remote: bool,
@@ -3082,122 +3263,11 @@ impl TaskApp {
     }
 }
 
-pub(crate) const MAX_RUN_LOGS: usize = 16;
+#[allow(unused_imports)]
+pub(crate) use agent_runtime::research_runtime::{
+    MAX_RUN_LOGS, push_slim_run_log, record_events,
+};
 
-const ALLOWED_RUN_LOG_PREFIXES: [&str; 14] = [
-    "[error]",
-    "[stream error]",
-    "[stderr]",
-    "[retry]",
-    "[fallback]",
-    "[browser]",
-    "[browser-handoff]",
-    "[research]",
-    "[automation]",
-    "[process]",
-    "[interrupted]",
-    "[recovery]",
-    "[workspace]",
-    "[run]",
-];
-
-fn is_protected_run_log(line: &str) -> bool {
-    line == crate::research::BROWSER_HANDOFF_LOG
-        || line.starts_with("[research] Regenerating report from run #")
-        || line.starts_with("[error] [validation] ")
-        || crate::run_errors::model_unavailable(line)
-}
-
-/// Append a lifecycle or diagnostic log line while enforcing the slim cap and
-/// preserving domain signals required by retries, browser handoff, and recovery.
-pub(crate) fn push_slim_run_log(logs: &mut Vec<String>, line: String) {
-    let trimmed = line.trim();
-    if !ALLOWED_RUN_LOG_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return;
-    }
-    logs.push(opencode::clip(trimmed, opencode::MAX_LOG_CHARS));
-    while logs.len() > MAX_RUN_LOGS {
-        if let Some(evict) = logs.iter().position(|entry| !is_protected_run_log(entry)) {
-            logs.remove(evict);
-        } else {
-            logs.remove(0);
-        }
-    }
-}
-
-pub(crate) fn record_events(
-    run: &mut AgentRun,
-    had_error: &mut bool,
-    events: Vec<opencode::Event>,
-) -> bool {
-    let mut finished = false;
-    for event in events {
-        match event {
-            opencode::Event::Log(text) => {
-                if text.starts_with("[error]") || text.starts_with("[stream error]") {
-                    *had_error = true;
-                }
-                push_slim_run_log(&mut run.logs, text);
-            }
-            opencode::Event::Text(text) => {
-                run.output = text;
-            }
-            opencode::Event::Session(id) => run.session_id = Some(id),
-            opencode::Event::BrowserBlocked(message) => {
-                run.status = "Blocked".into();
-                push_slim_run_log(
-                    &mut run.logs,
-                    format!("[browser] Access paused · {message}"),
-                );
-                push_slim_run_log(&mut run.logs, crate::research::BROWSER_HANDOFF_LOG.into());
-            }
-            opencode::Event::Finished {
-                code,
-                cancelled,
-                error,
-            } => {
-                run.exit_code = code;
-                run.ended_at = Some(opencode::timestamp());
-                run.status = if run.status == "Blocked" {
-                    "Blocked"
-                } else if cancelled || run.status == "Cancelling" {
-                    "Cancelled"
-                } else if code == Some(0) && error.is_none() && !*had_error {
-                    "Succeeded"
-                } else {
-                    "Failed"
-                }
-                .into();
-                if let Some(e) = error {
-                    push_slim_run_log(&mut run.logs, format!("[error] {e}"));
-                }
-                let process_line = format!(
-                    "[process] {} · exit {}",
-                    if run.status == "Succeeded" {
-                        "Exited normally (process only)"
-                    } else if run.status == "Blocked"
-                        && run
-                            .logs
-                            .iter()
-                            .any(|line| line == crate::research::BROWSER_HANDOFF_LOG)
-                    {
-                        "Stopped for browser handoff (research result pending)"
-                    } else {
-                        &run.status
-                    },
-                    code.map(|c| c.to_string())
-                        .unwrap_or("signal / unavailable".into())
-                );
-                push_slim_run_log(&mut run.logs, process_line);
-                finished = true;
-            }
-        }
-    }
-    finished
-}
 pub fn valid_date(s: &str) -> bool {
     let p: Vec<_> = s.split('-').collect();
     if p.len() != 3 || p[0].len() != 4 || p[1].len() != 2 || p[2].len() != 2 {

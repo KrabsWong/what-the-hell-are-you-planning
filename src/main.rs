@@ -4,48 +4,48 @@ mod affordance_qa;
 mod app;
 mod appearance;
 mod archive_app;
-mod archive_delete;
+mod archive_delete { pub use planning_core::archive_delete::*; }
 #[cfg(test)]
 mod archive_delete_tests;
-mod archive_presentation;
+mod archive_presentation { pub use planning_core::archive_presentation::*; }
 #[cfg(feature = "qa")]
 mod archive_qa;
-mod attachments;
-mod automation;
-mod automation_activity;
-mod automation_execution;
+mod attachments { pub use planning_core::attachments::*; }
+mod automation { pub use planning_core::automation::*; }
+mod automation_activity { pub use planning_core::automation_activity::*; }
+mod automation_execution { pub use planning_core::automation_execution::*; }
 mod automation_planning_state;
-mod automation_policy;
+mod automation_policy { pub use planning_core::automation_policy::*; }
 #[cfg(feature = "qa")]
 mod automation_qa;
 mod automation_runtime;
-mod automation_schedule;
+mod automation_schedule { pub use planning_core::automation_schedule::*; }
 mod automation_views;
-mod batch;
+mod batch { pub use planning_core::batch::*; }
 mod batch_app;
 #[cfg(feature = "qa")]
 mod batch_qa;
 mod brand;
-mod codex;
+mod codex { pub use agent_runtime::codex::*; }
 mod command_app;
 #[cfg(feature = "qa")]
 mod command_qa;
 #[cfg(feature = "qa")]
 mod concurrency_qa;
 mod controls;
-mod diagram_renderer;
+mod diagram_renderer { pub use agent_runtime::diagram_renderer::*; }
 mod diagram_viewer;
-mod dispatch_admission;
+mod dispatch_admission { pub use agent_runtime::dispatch_admission::*; }
 #[cfg(feature = "qa")]
 mod dispatch_admission_qa;
-mod dispatch_intent;
-mod display_order;
-mod domain;
-mod domain_command;
+mod dispatch_intent { pub use planning_core::dispatch_intent::*; }
+mod display_order { pub use planning_core::display_order::*; }
+mod domain { pub use planning_core::domain::*; }
+mod domain_command { pub use planning_core::domain_command::*; }
 mod draft_exit;
-mod ego;
+mod ego { pub use agent_runtime::ego::*; }
 mod ego_mcp;
-mod execution_eligibility;
+mod execution_eligibility { pub use planning_core::execution_eligibility::*; }
 #[cfg(feature = "qa")]
 mod execution_eligibility_qa;
 mod execution_status;
@@ -53,20 +53,12 @@ mod global_search;
 #[cfg(feature = "qa")]
 mod global_search_qa;
 mod goal_steps;
-mod history_reader;
+mod history_reader { pub use planning_core::history_reader::*; }
 mod i18n;
-mod i18n_catalog;
-mod i18n_catalog_audit_automation;
-mod i18n_catalog_audit_core;
-mod i18n_catalog_audit_domain;
-mod i18n_catalog_automation;
-mod i18n_catalog_core;
-mod i18n_catalog_domain;
-mod i18n_catalog_export;
 #[cfg(feature = "qa")]
 mod intake_qa;
 mod intake_views;
-mod legacy_execution_migration;
+mod legacy_execution_migration { pub use planning_core::legacy_execution_migration::*; }
 #[cfg(feature = "qa")]
 mod live_performance_qa;
 #[cfg(feature = "qa")]
@@ -75,8 +67,8 @@ mod live_save_app;
 mod material_app;
 #[cfg(feature = "qa")]
 mod material_qa;
-mod material_verify;
-mod model_profiles;
+mod material_verify { pub use planning_core::material_verify::*; }
+mod model_profiles { pub use planning_core::model_profiles::*; }
 #[cfg(target_os = "macos")]
 mod native_glass;
 mod navigation;
@@ -88,16 +80,16 @@ mod navigation_context_qa;
 mod navigation_qa;
 mod navigation_route;
 mod notification;
-mod opencode;
-mod persistence;
-mod persistence_journal;
-mod persistence_live;
-mod persistence_metrics;
+mod opencode { pub use agent_runtime::opencode::*; }
+mod persistence { pub use planning_core::persistence::*; }
+mod persistence_journal { pub use planning_core::persistence_journal::*; }
+mod persistence_live { pub use planning_core::persistence_live::*; }
+mod persistence_metrics { pub use planning_core::persistence_metrics::*; }
 #[cfg(feature = "qa")]
 mod persistence_qa;
-mod persistence_worker;
+mod persistence_worker { pub use planning_core::persistence_worker::*; }
 mod project_app;
-mod project_planning;
+mod project_planning { pub use planning_core::project_planning::*; }
 #[cfg(feature = "qa")]
 mod project_qa;
 mod project_views;
@@ -106,19 +98,20 @@ mod publishing_qa;
 #[cfg(feature = "qa")]
 mod qa;
 mod recovery;
-mod remote_api;
-mod remote_config;
+mod remote_api { pub use planning_core::remote_api::*; }
+mod remote_config { pub use planning_core::remote_config::*; }
 mod remote_refresh;
-mod remote_storage;
+mod remote_storage { pub use planning_core::remote_storage::*; }
+mod server_client;
 #[cfg(feature = "qa")]
 mod render_qa;
-mod report_git;
-mod report_html;
+mod report_git { pub use agent_runtime::report_git::*; }
+mod report_html { pub use agent_runtime::report_html::*; }
 mod report_publish;
-mod request_planning;
-mod research;
+mod request_planning { pub use planning_core::request_planning::*; }
+mod research { pub use planning_core::research::*; }
 mod research_app;
-mod research_input;
+mod research_input { pub use planning_core::research_input::*; }
 mod research_input_app;
 #[cfg(feature = "qa")]
 mod research_input_qa;
@@ -126,21 +119,21 @@ mod research_input_views;
 #[cfg(feature = "qa")]
 mod research_qa;
 mod research_views;
-mod result_presentation;
+mod result_presentation { pub use planning_core::result_presentation::*; }
 #[cfg(feature = "qa")]
 mod result_presentation_qa;
-mod retries;
+mod retries { pub use planning_core::retries::*; }
 #[cfg(feature = "qa")]
 mod retry_qa;
 mod rich_markdown;
-mod run_errors;
+mod run_errors { pub use planning_core::run_errors::*; }
 mod run_views;
-mod scheduler;
-mod scoped_domain;
-mod scoped_edit;
-mod scoped_material;
-mod scoped_settings;
-mod search;
+mod scheduler { pub use planning_core::scheduler::*; }
+mod scoped_domain { pub use planning_core::scoped_domain::*; }
+mod scoped_edit { pub use planning_core::scoped_edit::*; }
+mod scoped_material { pub use planning_core::scoped_material::*; }
+mod scoped_settings { pub use planning_core::scoped_settings::*; }
+mod search { pub use agent_runtime::search::*; }
 #[cfg(feature = "qa")]
 mod set_read_qa;
 #[cfg(feature = "qa")]
@@ -149,8 +142,8 @@ mod settings_views;
 mod shell_surfaces;
 #[cfg(feature = "qa")]
 mod simplify_qa;
-mod sqlite_storage;
-mod sqlite_v4;
+mod sqlite_storage { pub use planning_core::sqlite_storage::*; }
+mod sqlite_v4 { pub use planning_core::sqlite_v4::*; }
 mod startup;
 mod stop_intent;
 #[cfg(feature = "qa")]
@@ -160,7 +153,7 @@ mod t19_qa;
 mod task_edit_app;
 #[cfg(feature = "qa")]
 mod task_edit_qa;
-mod time_display;
+mod time_display { pub use planning_core::time_display::*; }
 #[cfg(feature = "qa")]
 mod topic_qa;
 #[cfg(feature = "qa")]
@@ -169,11 +162,11 @@ mod topic_views;
 mod ui_assets;
 mod updater;
 mod views;
-mod workflow;
+mod workflow { pub use planning_core::workflow::*; }
 #[cfg(feature = "qa")]
 mod workflow_qa;
 mod workflow_views;
-mod workspace;
+mod workspace { pub use planning_core::workspace::*; }
 #[cfg(feature = "qa")]
 mod workspace_qa;
 

@@ -1,4 +1,5 @@
 use crate::app::TaskApp;
+use crate::execution_status::ExecutionStatusUi;
 
 #[cfg(feature = "qa")]
 pub(crate) static STATUS_COMPUTATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

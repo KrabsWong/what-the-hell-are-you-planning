@@ -214,6 +214,12 @@ impl TaskApp {
         cx.notify();
     }
     pub fn check_ego(&mut self, cx: &mut Context<Self>) {
+        if self.server_configured() {
+            self.ego_status =
+                "Browser integration is disabled in central server mode.".into();
+            cx.notify();
+            return;
+        }
         if self.ego_probe.is_some() {
             return;
         }
@@ -256,6 +262,23 @@ impl TaskApp {
     }
     pub fn run_research_next(&mut self, goal: u64, continuous: bool, cx: &mut Context<Self>) {
         if self.route_automation_goal(goal, cx) {
+            return;
+        }
+        if self.server_research_mode()
+            && self
+                .store
+                .task(goal)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            if let Err(error) = self.submit_server_command(
+                "Starting the research goal on the central server",
+                crate::server_client::ServerCommand::GoalStart { goal },
+                cx,
+            ) {
+                self.error = error.clone();
+                self.task_start_feedback = Some((goal, error));
+            }
+            cx.notify();
             return;
         }
         self.error.clear();
@@ -467,7 +490,9 @@ impl TaskApp {
         attachment: &attachments::Attachment,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_attach.is_none() || attachment.content_sha256.len() != 64 {
+        if (self.remote_attach.is_none() && self.server_attach.is_none())
+            || attachment.content_sha256.len() != 64
+        {
             return;
         }
         let sha = attachment.content_sha256.clone();
@@ -665,6 +690,25 @@ impl TaskApp {
     }
     pub fn regenerate_report(&mut self, source_id: u64, style: &str, cx: &mut Context<Self>) {
         self.error.clear();
+        if self.server_research_mode()
+            && let Some(run) = self.store.runs().iter().find(|run| run.id == source_id)
+            && !self.store.run_is_automation_owned(run)
+        {
+            let task = run.task_id;
+            if let Err(error) = self.submit_server_command(
+                "Regenerating the report on the central server",
+                crate::server_client::ServerCommand::RegenerateReport {
+                    task,
+                    run_id: Some(source_id),
+                    style: Some(style.to_string()),
+                },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         if !self.ready_to_run(cx) {
             return;
         }
@@ -753,44 +797,57 @@ impl TaskApp {
                 &config.ego_path,
                 config.ego_lite_enabled,
             );
-            match plan.runtime {
+            let runtime = match plan.runtime {
                 search::CollectionRuntime::Search => {
-                    run.prompt.push_str(&search::instructions(&run.agent));
-                    if plan.browser_enabled {
-                        run.prompt.push_str("\nBROWSER CAPABILITY AVAILABLE: A local ego(lite) browser is enabled as an advanced capability. Use search and fetch for ordinary evidence; escalate to the browser only when a source genuinely requires a signed-in session, verification, interactive navigation or human review. Never log in with credentials or submit purchases or orders. On a browser permission prompt or Space handoff, return partial with blocker browser_handoff and wait for explicit confirmation; never bypass it with another browser or background fetching. If browser evidence is unavailable, record the gap and continue.");
-                        if allow_external_actions {
-                            run.prompt.push_str(" When the task instructions explicitly authorize browser modifications (such as organizing lists or updating items), you may use ego(lite) to execute and verify those authorized changes.");
-                        }
-                        run.prompt.push('\n');
-                        if run.agent == "Codex" {
-                            run.prompt.push_str("\nCODEX BROWSER TRANSPORT: planning_ego is a shell-independent MCP bridge; use its guide and run tools for browser scripts instead of invoking ego-browser from the shell or changing sandbox settings. planning_search remains the default for collection.\n");
-                        }
-                    } else if run.agent == "Codex" {
-                        run.prompt.push_str("\nCODEX SEARCH TRANSPORT: Use only the planning_search MCP tools. Ignore any browser instructions from older sessions; the browser capability is disabled for this workspace. If the search bridge is unavailable, report that specific blocker.\n");
-                    }
+                    planning_core::research_prompt::CollectionRuntime::Search
                 }
                 search::CollectionRuntime::Browser => {
-                    let r = task.research.as_ref().unwrap();
-                    let goal = self.store.task(r.goal_id).ok_or("Goal not found.")?;
-                    run.prompt.push_str(&ego::instructions(
-                        &config.ego_path,
-                        &self
-                            .store
-                            .research_space(id)
-                            .unwrap_or_else(|| r.space_name.clone()),
-                        &goal.title,
-                    )?);
-                    if allow_external_actions {
-                        run.prompt.push_str("When the task instructions explicitly authorize browser modifications (such as organizing lists or updating items), you may use ego(lite) to execute and verify those authorized changes.\n");
-                    }
-                    if run.agent == "Codex" {
-                        run.prompt.push_str("\nCODEX BROWSER TRANSPORT: Use the planning_ego MCP server's guide tool to read the full installed browser guide, then its run tool for browser scripts. This replaces the shell-based ego-browser invocation described above and in older session messages. Codex shell sandbox cannot connect to the macOS browser service. Pass JavaScript directly as the script argument; do not invoke ego-browser through shell, request Full Access, or change sandbox settings. All Space ownership, user handoff and access restrictions above still apply. If the bridge is unavailable, report that specific blocker.\n");
-                    }
+                    planning_core::research_prompt::CollectionRuntime::Browser
                 }
                 search::CollectionRuntime::Unavailable => {
-                    run.prompt.push_str("\nCOLLECTION RUNTIME UNAVAILABLE: The search MCP is not installed at the configured path and the ego(lite) browser capability is not enabled. Do not use a browser or any background fetching. Continue with the supplied materials and existing evidence, record this as an evidence gap, and return partial results with explicit gaps rather than fabricating sources. The user can set up the search runtime or enable the ego(lite) capability in Settings.\n");
+                    planning_core::research_prompt::CollectionRuntime::Unavailable
                 }
-            }
+            };
+            let allow_browser = match runtime {
+                planning_core::research_prompt::CollectionRuntime::Search => {
+                    plan.browser_enabled
+                }
+                planning_core::research_prompt::CollectionRuntime::Browser => true,
+                planning_core::research_prompt::CollectionRuntime::Unavailable => false,
+            };
+            let browser_instructions = if allow_browser
+                && runtime == planning_core::research_prompt::CollectionRuntime::Browser
+            {
+                let r = task.research.as_ref().unwrap();
+                let goal = self.store.task(r.goal_id).ok_or("Goal not found.")?;
+                Some(ego::instructions(
+                    &config.ego_path,
+                    &self
+                        .store
+                        .research_space(id)
+                        .unwrap_or_else(|| r.space_name.clone()),
+                    &goal.title,
+                )?)
+            } else {
+                None
+            };
+            let search_instructions = search::instructions(&run.agent);
+            planning_core::research_prompt::append_collection_prompt(
+                &mut run.prompt,
+                runtime,
+                &planning_core::research_prompt::ResearchPromptContext {
+                    agent: &run.agent,
+                    allow_browser,
+                    allow_model_native_search: matches!(
+                        runtime,
+                        planning_core::research_prompt::CollectionRuntime::Search
+                            | planning_core::research_prompt::CollectionRuntime::Browser
+                    ),
+                    allow_external_actions,
+                    search_instructions: Some(&search_instructions),
+                    browser_instructions: browser_instructions.as_deref(),
+                },
+            )?;
         }
         let mut materials = vec![];
         // Carry original materials through dependency chains, not only parent links.
@@ -1038,9 +1095,11 @@ impl TaskApp {
             .is_some_and(|occurrence| occurrence.status.is_terminal());
         if !automation_terminal
             && self.storage_error.is_empty()
-            && let Some(retry) = self
-                .store
-                .prepare_auto_retry(run_id, chrono::Utc::now().timestamp())
+            && let Some(retry) = agent_runtime::research_runtime::ResearchRuntime::prepare_auto_retry(
+                &mut self.store,
+                run_id,
+                chrono::Utc::now().timestamp(),
+            )
         {
             if let Err(error) = self.live_can_accept_auxiliary() {
                 self.error = error;

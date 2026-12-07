@@ -1,670 +1,16 @@
-//! Durable Topic publication snapshots. Publishing never changes research status.
-use crate::{app::TaskApp, domain::Store, research::ResearchKind, views::*};
+//! Publication UI glue. Snapshot and sync logic lives in `agent-runtime`.
+pub use agent_runtime::report_publish::*;
+pub use planning_core::report_publish::{Publication, PublishingConfig};
+
+use crate::app::TaskApp;
+use crate::domain::Store;
+use crate::views::*;
 use gpui_kit::{
     component::{Disableable, input::Input, switch::Switch},
     prelude::FluentBuilder,
     *,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{io::Read, sync::mpsc};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PublishingConfig {
-    pub repository: String,
-    pub branch: String,
-    pub base_url: String,
-    pub automatic: bool,
-}
-impl Default for PublishingConfig {
-    fn default() -> Self {
-        Self {
-            repository: String::new(),
-            branch: "main".into(),
-            base_url: "https://report.krabs.wang".into(),
-            automatic: true,
-        }
-    }
-}
-impl PublishingConfig {
-    fn validate(&self) -> Result<(), String> {
-        crate::report_git::validate(&self.repository, &self.branch)?;
-        let host = self
-            .base_url
-            .strip_prefix("https://")
-            .ok_or("The public site URL must use HTTPS.")?;
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
-            || !host.contains('.')
-        {
-            return Err("Enter an HTTPS site origin, without a path, credentials or query.".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Publication {
-    pub id: String,
-    pub topic: u64,
-    pub fingerprint: String,
-    pub config: PublishingConfig,
-    pub title: String,
-    pub markdown: String,
-    pub status: String,
-    pub commit: Option<String>,
-    pub message: String,
-    /// Repository-relative directory containing this report. Empty for legacy
-    /// publications that still live at the repository root and keep their URL.
-    #[serde(default)]
-    pub path_prefix: String,
-}
-impl Publication {
-    /// The single source of truth for both the written file path and the
-    /// verified public URL. Keeping them derived from one function avoids a
-    /// mismatch where the page is pushed to one location and checked at another.
-    pub fn remote_dir(&self) -> String {
-        if self.path_prefix.is_empty() {
-            self.id.clone()
-        } else {
-            format!("{}/{}", self.path_prefix, self.id)
-        }
-    }
-    pub fn url(&self) -> String {
-        format!("{}/{}/", self.config.base_url, self.remote_dir())
-    }
-    fn presentation(&self) -> (&str, &str) {
-        match self.status.as_str() {
-            "Pushed · verifying live page" => (
-                "GitHub synced · checking page",
-                "Report pushed to GitHub successfully. Checking the public page; no new push is needed.",
-            ),
-            "Pushed · awaiting deployment" => (
-                "GitHub synced · awaiting deployment",
-                if self.message.is_empty() {
-                    "Report pushed to GitHub successfully. Waiting for the public page to serve this version."
-                } else {
-                    &self.message
-                },
-            ),
-            "Pushed · site access error" => (
-                "GitHub synced · site access error",
-                if self.message.is_empty() {
-                    "Report pushed to GitHub successfully, but the public page could not be verified. Use Check status to retry without pushing again."
-                } else {
-                    &self.message
-                },
-            ),
-            "Online" => ("Online", "Report is live and ready to share."),
-            "Failed" | "Interrupted" => (
-                &self.status,
-                if self.message.is_empty() {
-                    "Publishing stopped. You can retry from the button above."
-                } else {
-                    &self.message
-                },
-            ),
-            _ => (
-                &self.status,
-                "Preparing and publishing the report. Your research results are saved.",
-            ),
-        }
-    }
-}
-pub enum PublishEvent {
-    Progress(String, Option<String>),
-    Complete(PublishOutcome),
-}
-pub struct PublishOutcome {
-    commit: Option<String>,
-    page: Option<PageCheck>,
-    error: Option<String>,
-}
-
-#[derive(Debug, PartialEq)]
-enum PageCheck {
-    Online,
-    Awaiting(String),
-    AccessError(String),
-}
-
-fn classify_page(curl_code: Option<i32>, output: &[u8], marker: &str) -> PageCheck {
-    let synced = crate::i18n::tr_string("Report pushed to GitHub successfully.");
-    if curl_code != Some(0) {
-        let reason: &str = match curl_code {
-            Some(5) => "Could not resolve the proxy",
-            Some(6) => "Could not resolve the site hostname",
-            Some(7) => "Could not connect to the site",
-            Some(28) => "Page check timed out after 15 seconds",
-            Some(35) => "TLS connection failed",
-            Some(60) => "Site TLS certificate verification failed",
-            Some(63) => "Page exceeds the 10 MB verification limit",
-            _ => "Page request failed",
-        };
-        let reason = crate::i18n::tr_string(reason);
-        let code = curl_code
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| crate::i18n::tr_string("terminated"));
-        return PageCheck::AccessError(format!(
-            "{synced} {reason} (curl {code}). Check the site or network, then use Check status; no new push is needed."
-        ));
-    }
-    let output = String::from_utf8_lossy(output);
-    let Some((body, code)) = output.rsplit_once('\n') else {
-        return PageCheck::AccessError(format!(
-            "{synced} Page check returned no HTTP status. Use Check status to retry."
-        ));
-    };
-    let code = code.trim().parse::<u16>().unwrap_or(0);
-    match code {
-        200..=299 if body.contains(marker) => PageCheck::Online,
-        200..=299 => PageCheck::Awaiting(format!(
-            "{synced} HTTP {code}: the page is reachable but does not yet contain this report version. Wait for deployment/cache refresh, then use Check status."
-        )),
-        404 | 423 => PageCheck::Awaiting(format!(
-            "{synced} HTTP {code}: the report page is not available yet. Check EdgeOne deployment, then use Check status."
-        )),
-        _ => {
-            let detail = if code == 545 {
-                crate::i18n::tr_string(" EdgeOne reports an edge function execution error.")
-            } else {
-                String::new()
-            };
-            PageCheck::AccessError(format!(
-                "{synced} Public page returned HTTP {code}.{detail} Check the hosting service, then use Check status; no new push is needed."
-            ))
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PublicationAction {
-    Publish(bool),
-    Retry(String),
-    Verify(String),
-    Open(String),
-}
-impl PublicationAction {
-    pub(crate) fn label(&self) -> &'static str {
-        match self {
-            Self::Publish(false) => "Publish report",
-            Self::Publish(true) => "Publish update",
-            Self::Retry(_) => "Publish update",
-            Self::Verify(_) => "Check status",
-            Self::Open(_) => "View report",
-        }
-    }
-    pub(crate) fn help(&self) -> &'static str {
-        match self {
-            Self::Publish(_) => "Publish the current final reports to GitHub",
-            Self::Retry(_) => "Publish the saved snapshot again to update the report URL",
-            Self::Verify(_) => "Check the public page only; does not commit or push to GitHub",
-            Self::Open(_) => "Open the published report",
-        }
-    }
-}
-pub(crate) fn publication_action(
-    publication: Option<&Publication>,
-    changed: bool,
-) -> PublicationAction {
-    let Some(p) = publication else {
-        return PublicationAction::Publish(false);
-    };
-    if changed {
-        return PublicationAction::Publish(true);
-    }
-    if p.status == "Online" {
-        PublicationAction::Open(p.url())
-    } else if p.commit.is_some() {
-        PublicationAction::Verify(p.id.clone())
-    } else {
-        PublicationAction::Retry(p.id.clone())
-    }
-}
-
-impl Store {
-    pub(crate) fn topic_share_content(&self, topic: u64) -> Option<(String, String)> {
-        self.topic_publication_content(topic).ok()
-    }
-
-    pub(crate) fn topic_share_content_with_mode(
-        &self,
-        topic: u64,
-        allow_automation: bool,
-    ) -> Option<(String, String)> {
-        self.topic_publication_content_with_mode(topic, allow_automation)
-            .ok()
-    }
-
-    pub(crate) fn topic_publication_blocker(&self, topic_id: u64) -> Option<String> {
-        self.topic_publication_blocker_with_mode(topic_id, false)
-    }
-
-    pub(crate) fn topic_publication_blocker_with_mode(
-        &self,
-        topic_id: u64,
-        allow_automation: bool,
-    ) -> Option<String> {
-        let Some(topic) = self.topics().iter().find(|topic| topic.id == topic_id) else {
-            return Some("Choose an active research topic before publishing.".into());
-        };
-        if topic.archived {
-            return Some("Restore this topic before publishing.".into());
-        }
-        if topic.automation_id.is_some() && !allow_automation {
-            return Some("Automation topics cannot be published from Research.".into());
-        }
-        if allow_automation {
-            if let Some(automation) = topic.automation_id {
-                if !self.automation_publish_enabled(automation) {
-                    return Some("GitHub sync is off for this automation. Enable it in the automation's Settings.".into());
-                }
-            }
-        }
-        if let Some(status) = self.topic_planning_status(topic.id) {
-            return Some(format!(
-                "Finish topic planning before publishing. Current planning status: {status}."
-            ));
-        }
-        let goals: Vec<_> = self
-            .tasks()
-            .iter()
-            .filter(|task| {
-                task.topic_id == Some(topic.id)
-                    && task
-                        .research
-                        .as_ref()
-                        .is_some_and(|research| research.kind == ResearchKind::Goal)
-                    && !self.task_is_archived(task.id)
-            })
-            .collect();
-        if goals.is_empty() {
-            return Some("Add at least one research goal before publishing.".into());
-        }
-        for goal in goals {
-            if goal.stage != crate::domain::Stage::Done {
-                return Some(format!(
-                    "Complete the research goal \"{}\" before publishing. Current status: {}.",
-                    goal.title.replace(['\n', '\r'], " "),
-                    goal.stage.label()
-                ));
-            }
-            if let Some(blocker) = self.goal_publication_blocker(goal.id) {
-                return Some(blocker);
-            }
-            let reports: Vec<_> = self
-                .research_children(goal.id)
-                .into_iter()
-                .filter(|id| {
-                    self.task(*id)
-                        .and_then(|task| task.research.as_ref())
-                        .is_some_and(|research| research.kind == ResearchKind::Advise)
-                })
-                .collect();
-            if reports.is_empty() {
-                return Some(format!(
-                    "The research goal \"{}\" has no final report step.",
-                    goal.title.replace(['\n', '\r'], " ")
-                ));
-            }
-            for report in reports {
-                if !self.publication_result_available_or_loadable(report) {
-                    return Some(format!(
-                        "The final report \"{}\" does not have a current saved result. Wait for its rerun to finish, or rerun the report after its inputs change.",
-                        self.task(report)
-                            .map(|task| task.title.replace(['\n', '\r'], " "))
-                            .unwrap_or_else(|| "Final report".into())
-                    ));
-                }
-            }
-        }
-        None
-    }
-
-    fn goal_publication_blocker(&self, goal_id: u64) -> Option<String> {
-        let goal_title = self
-            .task(goal_id)
-            .map(|task| task.title.replace(['\n', '\r'], " "))
-            .unwrap_or_else(|| "Research goal".into());
-        if !self.has_research_plan(goal_id) {
-            return Some(format!(
-                "Generate and approve a research plan for \"{goal_title}\" before publishing."
-            ));
-        }
-        for step in self.research_children(goal_id) {
-            let Some(task) = self.task(step) else {
-                continue;
-            };
-            if task.stage != crate::domain::Stage::Done {
-                return Some(format!(
-                    "Wait for the research step \"{}\" to finish before publishing. Current status: {}.",
-                    task.title.replace(['\n', '\r'], " "),
-                    task.stage.label()
-                ));
-            }
-            if !self.publication_result_available_or_loadable(step) {
-                return Some(format!(
-                    "The research step \"{}\" does not have a current saved result. Rerun it after its inputs change, then publish.",
-                    task.title.replace(['\n', '\r'], " ")
-                ));
-            }
-        }
-        None
-    }
-
-    fn publication_result_available_or_loadable(&self, task_id: u64) -> bool {
-        self.research_result_available_or_pending(task_id)
-            || self
-                .runs()
-                .iter()
-                .rev()
-                .find(|run| run.task_id == task_id && run.status != "Simulated")
-                .is_some_and(|run| run.status == "Succeeded" && run.output.is_empty())
-    }
-
-    pub(crate) fn topic_publication_result_run_ids(&self, topic_id: u64) -> Vec<u64> {
-        let Some(topic) = self.topics().iter().find(|topic| topic.id == topic_id) else {
-            return vec![];
-        };
-        let mut ids = std::collections::BTreeSet::new();
-        let goals = self.tasks().iter().filter(|task| {
-            task.topic_id == Some(topic.id)
-                && task
-                    .research
-                    .as_ref()
-                    .is_some_and(|research| research.kind == ResearchKind::Goal)
-                && !self.task_is_archived(task.id)
-        });
-        for goal in goals {
-            for step in self.research_children(goal.id) {
-                if let Some(run) = self
-                    .runs()
-                    .iter()
-                    .rev()
-                    .find(|run| run.task_id == step && run.status != "Simulated")
-                    && run.status == "Succeeded"
-                {
-                    ids.insert(run.id);
-                }
-            }
-        }
-        ids.into_iter().collect()
-    }
-
-    pub(crate) fn topic_publication_content(
-        &self,
-        topic_id: u64,
-    ) -> Result<(String, String), String> {
-        self.topic_publication_content_with_mode(topic_id, false)
-    }
-
-    pub(crate) fn topic_publication_content_with_mode(
-        &self,
-        topic_id: u64,
-        allow_automation: bool,
-    ) -> Result<(String, String), String> {
-        if let Some(blocker) = self.topic_publication_blocker_with_mode(topic_id, allow_automation)
-        {
-            return Err(blocker);
-        }
-        let topic = self
-            .topics()
-            .iter()
-            .find(|t| t.id == topic_id)
-            .ok_or("Choose an active research topic before publishing.")?;
-        let goals: Vec<_> = self
-            .tasks()
-            .iter()
-            .filter(|t| {
-                t.topic_id == Some(topic.id)
-                    && t.research
-                        .as_ref()
-                        .is_some_and(|r| r.kind == ResearchKind::Goal)
-                    && !self.task_is_archived(t.id)
-            })
-            .collect();
-        let mut markdown = String::new();
-        for goal in goals {
-            let reports: Vec<_> = self
-                .research_children(goal.id)
-                .into_iter()
-                .filter(|id| {
-                    self.task(*id)
-                        .and_then(|t| t.research.as_ref())
-                        .is_some_and(|r| r.kind == ResearchKind::Advise)
-                })
-                .collect();
-            markdown.push_str(&format!("## {}\n\n", goal.title.replace(['\n', '\r'], " ")));
-            for report in reports {
-                let run = self.research_result(report).ok_or_else(|| {
-                    format!(
-                        "The final report \"{}\" does not have a current saved result.",
-                        self.task(report)
-                            .map(|task| task.title.replace(['\n', '\r'], " "))
-                            .unwrap_or_else(|| "Final report".into())
-                    )
-                })?;
-                markdown.push_str(&run.output);
-                markdown.push_str(&format!(
-                    "\n\n### {}\n\n",
-                    crate::i18n::tr_string("Sources")
-                ));
-                for source in &run.sources {
-                    // Titles are text, never raw HTML; the renderer handles URL policy.
-                    markdown.push_str(&format!(
-                        "- {}: <{}> ({})\n",
-                        source.title.replace(['\n', '\r'], " "),
-                        source.url,
-                        source.published_at
-                    ));
-                }
-                markdown.push('\n');
-            }
-        }
-        Ok((topic.name.clone(), markdown))
-    }
-}
-pub(crate) fn fingerprint(config: &PublishingConfig, title: &str, markdown: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(
-                &config.repository,
-                &config.branch,
-                &config.base_url,
-                title,
-                markdown
-            ))
-            .unwrap()
-        )
-    )
-}
-/// A Topic has one permanent public URL. The first successfully pushed
-/// publication owns it; earlier builds also created one record per content
-/// version, so older duplicates are treated as history rather than as new
-/// canonical URLs.
-pub(crate) fn current_publication_index(publications: &[Publication], topic: u64) -> Option<usize> {
-    let mut first = None;
-    for (index, publication) in publications.iter().enumerate() {
-        if publication.topic != topic {
-            continue;
-        }
-        if publication.commit.is_some() {
-            return Some(index);
-        }
-        first.get_or_insert(index);
-    }
-    first
-}
-impl Store {
-    /// GitHub sync is an explicit per-automation opt-in for Research periods.
-    /// Quick periods have no Topic or report, so the shape check is defensive.
-    pub(crate) fn automation_publish_enabled(&self, automation: u64) -> bool {
-        self.automation(automation).is_some_and(|definition| {
-            !definition.shape.is_quick() && definition.policy.sync_final_report
-        })
-    }
-}
-
-/// New reports are grouped by origin: ordinary research under `research/`,
-/// research automation periods under `automations/<id>/<occurrence>/`. Legacy
-/// publications keep their empty prefix and therefore their permanent root URL.
-fn publication_path_prefix(store: &Store, topic: u64) -> String {
-    let Some(automation_id) = store.topic(topic).and_then(|topic| topic.automation_id) else {
-        return "research".into();
-    };
-    let occurrence_id = store
-        .all_occurrences()
-        .iter()
-        .find(|occurrence| occurrence.research_topic_id == Some(topic))
-        .map(|occurrence| occurrence.id);
-    match occurrence_id {
-        Some(occurrence_id) => format!("automations/{automation_id}/{occurrence_id}"),
-        None => format!("automations/{automation_id}"),
-    }
-}
-
-fn claim_publication(
-    store: &mut Store,
-    topic: u64,
-    config: PublishingConfig,
-    title: String,
-    markdown: String,
-    fingerprint: String,
-) -> Result<String, String> {
-    let Some(index) = current_publication_index(store.publications(), topic) else {
-        let id = random_id()?;
-        let path_prefix = publication_path_prefix(store, topic);
-        store.push_publication(Publication {
-            id: id.clone(),
-            topic,
-            fingerprint,
-            config,
-            title,
-            markdown,
-            status: "Pending".into(),
-            commit: None,
-            message: String::new(),
-            path_prefix,
-        });
-        return Ok(id);
-    };
-    let mut publication = store.publications()[index].clone();
-    let id = publication.id.clone();
-    store.remove_publication(&id);
-    // The URL is now permanent, so extra records for the same Topic are no
-    // longer separate public versions. Their pages remain in Git history.
-    store.retain_publications(|p| p.topic != topic);
-    if publication.fingerprint != fingerprint {
-        publication.fingerprint = fingerprint;
-        publication.config = config;
-        publication.title = title;
-        publication.markdown = markdown;
-        publication.status = "Pending".into();
-        publication.commit = None;
-        publication.message.clear();
-    }
-    let id = publication.id.clone();
-    store.push_publication(publication);
-    Ok(id)
-}
-fn random_id() -> Result<String, String> {
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|_| "Could not generate a secure report ID.")?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-fn publish(
-    root: std::path::PathBuf,
-    publication: Publication,
-    tx: &mpsc::Sender<PublishEvent>,
-) -> PublishOutcome {
-    let _ = tx.send(PublishEvent::Progress("Generating HTML".into(), None));
-    let marker = format!("<!-- report-version:{} -->", publication.fingerprint);
-    let html = format!(
-        "{}\n{marker}",
-        crate::report_html::render(
-            &publication.title,
-            &publication.markdown,
-            &crate::report_html::ReportLabels::localized(),
-        )
-    );
-    let files = vec![(
-        format!("{}/index.html", publication.remote_dir()),
-        html.into_bytes(),
-    )];
-    let commit = match crate::report_git::publish(
-        &root,
-        &publication.config.repository,
-        &publication.config.branch,
-        &files,
-        &publication.config.base_url,
-        |stage| {
-            let _ = tx.send(PublishEvent::Progress(stage.into(), None));
-        },
-    ) {
-        Ok(commit) => commit,
-        Err(error) => {
-            return PublishOutcome {
-                commit: None,
-                page: None,
-                error: Some(error),
-            };
-        }
-    };
-    let _ = tx.send(PublishEvent::Progress(
-        "Pushed · verifying live page".into(),
-        Some(commit.clone()),
-    ));
-    verify_page(&publication, commit)
-}
-
-fn verify_page(publication: &Publication, commit: String) -> PublishOutcome {
-    let marker = format!("<!-- report-version:{} -->", publication.fingerprint);
-    // Keep HTTP status separate from the body: an error page must never verify a report.
-    for attempt in 0..6 {
-        let page = match std::process::Command::new("curl")
-            .args([
-                "--silent",
-                "--show-error",
-                "--location",
-                "--max-redirs",
-                "5",
-                "--max-time",
-                "15",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-filesize",
-                "10000000",
-                "--write-out",
-                "\n%{http_code}",
-                &publication.url(),
-            ])
-            .output()
-        {
-            Ok(output) => classify_page(output.status.code(), &output.stdout, &marker),
-            Err(error) => PageCheck::AccessError(format!(
-                "Report pushed to GitHub successfully. Could not start the page checker ({:?}). Use Check status to retry; no new push is needed.",
-                error.kind()
-            )),
-        };
-        // Deployment can take time; actual access errors should be visible immediately.
-        if !matches!(page, PageCheck::Awaiting(_)) || attempt == 5 {
-            return PublishOutcome {
-                commit: Some(commit),
-                page: Some(page),
-                error: None,
-            };
-        }
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
-    unreachable!()
-}
+use std::sync::mpsc;
 
 impl TaskApp {
     pub(crate) fn enqueue_topic_notification(&mut self, topic: u64, occurrence: Option<u64>) {
@@ -806,7 +152,7 @@ impl TaskApp {
                 .into(),
             automatic: self.store.report_publishing().automatic,
         };
-        if let Err(error) = config.validate() {
+        if let Err(error) = validate_config(&config) {
             self.show_save_error(error, cx);
             return;
         }
@@ -866,11 +212,36 @@ impl TaskApp {
         cx.notify();
     }
     pub(crate) fn request_topic_publication(&mut self, topic: u64, cx: &mut Context<Self>) {
+        if self.server_research_mode()
+            && self
+                .store
+                .topic(topic)
+                .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
+        {
+            let id = current_publication_index(&self.store.publications(), topic)
+                .map(|index| self.store.publications()[index].id.clone());
+            if let Some(id) = id {
+                if let Err(error) = self.submit_server_command(
+                    "Publishing the report on the central server",
+                    crate::server_client::ServerCommand::Publish { publication: id },
+                    cx,
+                ) {
+                    self.error = error;
+                    cx.notify();
+                }
+            } else {
+                self.show_action_error(
+                    "Publishing is managed by the central server and starts automatically when a report is ready.",
+                    cx,
+                );
+            }
+            return;
+        }
         if self.publishing_job.is_some() {
             return;
         }
         let config = self.store.report_publishing().clone();
-        if let Err(error) = config.validate() {
+        if let Err(error) = validate_config(&config) {
             self.show_action_error(error, cx);
             return;
         }
@@ -1058,6 +429,31 @@ impl TaskApp {
         self.start_publication_mode(id, false, cx);
     }
     fn start_publication_mode(&mut self, id: &str, verify_only: bool, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            let topic = self
+                .store
+                .publications()
+                .iter()
+                .find(|publication| publication.id == id)
+                .map(|publication| publication.topic);
+            if topic.is_none_or(|topic| {
+                self.store
+                    .topic(topic)
+                    .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
+            }) {
+                if let Err(error) = self.submit_server_command(
+                    "Publishing the report on the central server",
+                    crate::server_client::ServerCommand::Publish {
+                        publication: id.to_string(),
+                    },
+                    cx,
+                ) {
+                    self.error = error;
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if self.publishing_job.is_some() {
             return;
         }
@@ -1248,7 +644,7 @@ impl TaskApp {
                         .accessibility_label(crate::i18n::tr("Publish completed Topics automatically"))
                         .disabled(self.publishing_job.is_some())
                         .on_click(cx.listener(|a, enabled, _, cx| {
-                            if *enabled && let Err(error) = a.store.report_publishing().validate() {
+                            if *enabled && let Err(error) = validate_config(a.store.report_publishing()) {
                                 a.show_save_error(error, cx);
                                 return;
                             }
@@ -1529,6 +925,7 @@ fn claim_publication_in_vec(
 
 #[cfg(test)]
 mod tests {
+    use super::validate_config;
     use super::{PublishingConfig, fingerprint};
     use crate::domain::{Stage, Store};
     #[test]
@@ -1749,20 +1146,18 @@ mod tests {
             "https://github.com/a/b?token=x",
         ] {
             assert!(
-                PublishingConfig {
+                validate_config(&PublishingConfig {
                     repository: repository.into(),
                     ..Default::default()
-                }
-                .validate()
+                })
                 .is_err()
             );
         }
         assert!(
-            PublishingConfig {
+            validate_config(&PublishingConfig {
                 repository: "git@github.com:owner/reports.git".into(),
                 ..Default::default()
-            }
-            .validate()
+            })
             .is_ok()
         );
     }

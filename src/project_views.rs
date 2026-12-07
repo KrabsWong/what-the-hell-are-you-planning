@@ -85,6 +85,7 @@ impl TaskApp {
 
     pub fn project_toolbar_actions(&self, project: u64, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
+        let server_mode = self.server_configured();
         row()
             .gap_1()
             .child(
@@ -112,13 +113,17 @@ impl TaskApp {
                             },
                         ),
                     )
-                    .item(
-                        PopupMenuItem::new(crate::i18n::tr("Working folder…")).on_click(
-                            move |_, w, cx| {
-                                let _ = folder.update(cx, |a, cx| a.open_directory(project, w, cx));
-                            },
-                        ),
-                    )
+                    .when(!server_mode, |menu| {
+                        menu.item(
+                            PopupMenuItem::new(crate::i18n::tr("Working folder…")).on_click(
+                                move |_, w, cx| {
+                                    let _ = folder.update(cx, |a, cx| {
+                                        a.open_directory(project, w, cx)
+                                    });
+                                },
+                            ),
+                        )
+                    })
                 }),
             )
             .into_any_element()

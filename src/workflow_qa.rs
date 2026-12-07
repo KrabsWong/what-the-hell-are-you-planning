@@ -1,4 +1,5 @@
 //! Isolated native workflow acceptance. Never invokes a configured real agent.
+use crate::execution_status::ExecutionStatusUi;
 use crate::{
     app::{AllStatus, Scope, TaskApp},
     batch::{BatchState, TodoBatch},

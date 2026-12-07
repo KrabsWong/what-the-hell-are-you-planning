@@ -4,7 +4,6 @@ use gpui_kit::{
     component::{Theme, ThemeMode},
     px, rgb,
 };
-use serde::{Deserialize, Serialize};
 
 // Geometry is shared by library controls and application-owned surfaces.
 pub const CONTROL_RADIUS: f32 = 8.;
@@ -61,32 +60,8 @@ pub fn frosted_toast_surface<E: gpui_kit::Styled>(element: E, cx: &App) -> E {
         ])
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Appearance {
-    #[default]
-    Light,
-    Dark,
-    System,
-}
-impl Appearance {
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-}
-#[cfg(any(test, feature = "qa"))]
-impl Appearance {
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark | Self::System => Self::Light,
-        }
-    }
-}
+pub use planning_core::appearance::Appearance;
+
 pub fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
     // Match native titlebar chrome to the app, and release the override in System mode.
     cx.set_window_appearance(match appearance {

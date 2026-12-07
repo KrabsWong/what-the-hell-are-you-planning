@@ -390,6 +390,9 @@ impl TaskApp {
     }
 
     pub fn agent_settings_panel(&self, cx: &mut Context<Self>) -> Div {
+        if self.server_configured() {
+            return self.server_agent_panel(cx);
+        }
         let colors = palette(cx);
         let mut agents = col().gap_3();
         for agent in ["OpenCode", "Codex"] {

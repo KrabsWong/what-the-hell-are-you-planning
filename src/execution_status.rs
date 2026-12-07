@@ -6,51 +6,33 @@ use crate::{
     research::ResearchKind,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecutionStatus {
-    Running,
-    /// The period already ended, but a session from this step is still shutting
-    /// down. It cannot extend the period, so it must not read as live work.
-    Stopping,
-    Queued,
-    Retrying,
-    Waiting,
-    Ready,
-    Paused,
-    Blocked,
-    Done,
-    Approval,
-    Stage(Stage),
+pub use planning_core::execution_status::ExecutionStatus;
+
+/// GPUI presentation for the shared, process-free execution status.
+pub trait ExecutionStatusUi {
+    fn icon(self) -> gpui_kit::assets::IconName;
+    fn status_dot(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        frame: f32,
+        dot: f32,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement;
+    fn compact_icon_view(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement;
+    fn icon_view(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement;
+    fn color(self, cx: &gpui_kit::App) -> u32;
 }
-impl ExecutionStatus {
-    pub(crate) const ALL: [Self; 10] = [
-        Self::Running,
-        Self::Stopping,
-        Self::Queued,
-        Self::Retrying,
-        Self::Waiting,
-        Self::Ready,
-        Self::Paused,
-        Self::Blocked,
-        Self::Approval,
-        Self::Done,
-    ];
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Running => "Running",
-            Self::Stopping => "Stopping",
-            Self::Queued => "Queued",
-            Self::Retrying => "Retrying",
-            Self::Waiting => "Waiting",
-            Self::Ready => "Ready",
-            Self::Paused => "Paused",
-            Self::Blocked => "Blocked",
-            Self::Done => "Done",
-            Self::Approval => "Approval",
-            Self::Stage(stage) => stage.label(),
-        }
-    }
-    pub(crate) fn icon(self) -> gpui_kit::assets::IconName {
+
+impl ExecutionStatusUi for ExecutionStatus {
+    fn icon(self) -> gpui_kit::assets::IconName {
         use gpui_kit::assets::IconName;
         match self {
             Self::Running | Self::Stage(Stage::InProgress) => IconName::CircleDot,
@@ -66,20 +48,6 @@ impl ExecutionStatus {
             _ => IconName::Circle,
         }
     }
-    /// Only active/in-flight and failed states render a visual status dot;
-    /// completed and idle tasks stay visually quiet.
-    pub(crate) fn shows_dot(self) -> bool {
-        matches!(
-            self,
-            Self::Running
-                | Self::Retrying
-                | Self::Stopping
-                | Self::Queued
-                | Self::Paused
-                | Self::Blocked
-        )
-    }
-
     /// Shared colored dot indicator with ripple animation for active states.
     ///
     /// Used everywhere execution status is displayed (sidebar tree, task detail
@@ -146,7 +114,7 @@ impl ExecutionStatus {
     }
 
     /// Compact dot variant for dense sidebar tree rows (16 px frame, 7 px dot).
-    pub(crate) fn compact_icon_view(
+    fn compact_icon_view(
         self,
         id: impl Into<gpui_kit::ElementId>,
         cx: &gpui_kit::App,
@@ -155,39 +123,14 @@ impl ExecutionStatus {
     }
 
     /// Standard dot indicator shared by headers, step lists, and run rows (20 px frame, 8 px dot).
-    pub(crate) fn icon_view(
+    fn icon_view(
         self,
         id: impl Into<gpui_kit::ElementId>,
         cx: &gpui_kit::App,
     ) -> gpui_kit::AnyElement {
         self.status_dot(id, 20., 8., cx)
     }
-    pub(crate) fn hint(self) -> &'static str {
-        match self {
-            Self::Running => "Execution is active.",
-            Self::Queued => {
-                "Queued to start automatically when this topic or an execution slot becomes available."
-            }
-            Self::Retrying => {
-                "Automatic retry is queued after a failure; waiting for the retry delay or an execution slot."
-            }
-            Self::Waiting => "Waiting for prerequisite tasks to finish successfully.",
-            Self::Stopping => {
-                "The period has ended; a background session from this step is still shutting down. It cannot extend the period."
-            }
-            Self::Ready => "Ready to run. Run the goal to continue.",
-            Self::Paused => {
-                "The topic queue is paused. Review the queue message and continue when ready."
-            }
-            Self::Blocked => {
-                "This task or one of its prerequisites needs attention. Open the task for details."
-            }
-            Self::Done => "Completed result is available.",
-            Self::Approval => "Run goal to approve and start.",
-            Self::Stage(_) => "Workflow stage; no active execution.",
-        }
-    }
-    pub(crate) fn color(self, cx: &gpui_kit::App) -> u32 {
+    fn color(self, cx: &gpui_kit::App) -> u32 {
         let p = crate::appearance::palette(cx);
         match self {
             Self::Running | Self::Retrying => p.warning,
@@ -199,171 +142,6 @@ impl ExecutionStatus {
             Self::Waiting | Self::Ready => p.muted,
             Self::Stage(stage) => crate::views::stage_color(stage, cx),
         }
-    }
-}
-impl Store {
-    pub(crate) fn execution_status(&self, id: u64, batch: Option<&TodoBatch>) -> ExecutionStatus {
-        use ExecutionStatus::*;
-        let Some(task) = self.task(id) else {
-            return Blocked;
-        };
-        let goal = self.owning_research_goal(id).unwrap_or(id);
-        let is_goal = task
-            .research
-            .as_ref()
-            .is_some_and(|r| r.kind == ResearchKind::Goal);
-        // Automation-owned steps share one eligibility source with dispatch.
-        // Definition state stays outside this result; a paused definition never
-        // turns an active period into an ordinary paused Research queue.
-        if !is_goal {
-            if let Some(eligibility) = self.automation_execution_eligibility(id) {
-                return eligibility.execution_status();
-            }
-        }
-        // Goals aggregate real run records, rather than treating their workflow stage as activity.
-        let ids = if is_goal {
-            let mut ids = self.research_children(id);
-            ids.push(id);
-            ids
-        } else {
-            vec![id]
-        };
-        let latest: Vec<_> = ids
-            .iter()
-            .filter_map(|id| {
-                self.runs()
-                    .iter()
-                    .rev()
-                    .find(|r| r.task_id == *id && r.project_plan.is_none())
-            })
-            .collect();
-        if latest
-            .iter()
-            .any(|r| matches!(r.status.as_str(), "Running" | "Cancelling" | "Recovering"))
-        {
-            return Running;
-        }
-        if (is_goal && (self.goal_tasks_complete(id) || self.goal_tasks_present(id)))
-            || (!is_goal && self.step_state(id) == StepState::Done)
-        {
-            return Done;
-        }
-        let pending = batch.filter(|b| b.contains_pending(goal));
-        if latest
-            .iter()
-            .any(|r| r.status == "Queued" && r.auto_retry_attempt > 0)
-        {
-            return Retrying;
-        }
-        if latest.iter().any(|r| r.status == "Queued") {
-            return Queued;
-        }
-        if !is_goal
-            && task.research.is_none()
-            && pending.is_some_and(|b| !b.current_items(self).contains(&goal))
-        {
-            return Queued;
-        }
-        if is_goal {
-            if !self.goal_execution_approved(id) {
-                return Approval;
-            }
-            let goal_state = self.goal_execution_state(id);
-            if goal_state.is_paused()
-                || pending.is_some_and(|b| matches!(b.state, BatchState::Paused(_)))
-            {
-                return Paused;
-            }
-            if goal_state.is_attention() {
-                return Blocked;
-            }
-            if goal_state.is_active() && !self.goal_is_active_topic_head(id) {
-                return Queued;
-            }
-            let queued = pending.is_some_and(|batch| {
-                batch.contains_pending(id)
-                    && batch.pending_topics(self).first() != Some(&self.execution_topic(id))
-            });
-            if queued {
-                return Queued;
-            }
-            let children = self.research_children(id);
-            if children
-                .iter()
-                .any(|id| self.step_state(*id) == StepState::Blocked)
-                || batch.is_some_and(|b| b.failed_items.contains(&id))
-            {
-                return Blocked;
-            }
-            return if self
-                .ready_research_tasks(id)
-                .is_ok_and(|ids| !ids.is_empty())
-            {
-                if pending.is_some() || goal_state.is_active() {
-                    Queued
-                } else {
-                    Ready
-                }
-            } else {
-                Waiting
-            };
-        }
-        if !is_goal && task.research.is_some() {
-            if self.step_state(id) == StepState::Blocked {
-                return Blocked;
-            }
-            let goal_state = self.goal_execution_state(goal);
-            if goal_state.is_paused()
-                || pending.is_some_and(|batch| matches!(batch.state, BatchState::Paused(_)))
-            {
-                return Paused;
-            }
-            if self.research_pending_approval(id) {
-                return Approval;
-            }
-            if task
-                .research
-                .as_ref()
-                .unwrap()
-                .depends_on
-                .iter()
-                .any(|dep| {
-                    self.task(*dep)
-                        .is_none_or(|t| t.stage != crate::domain::Stage::Done)
-                        || self.research_result(*dep).is_none()
-                })
-            {
-                return Waiting;
-            }
-            return if goal_state.is_active()
-                || pending.is_some_and(|batch| batch.contains_pending(goal))
-            {
-                Queued
-            } else {
-                Ready
-            };
-        }
-        if pending.is_some() {
-            return Queued;
-        }
-        if !task.stage.is_closed()
-            && latest.iter().any(|r| {
-                matches!(
-                    r.status.as_str(),
-                    "Failed" | "Blocked" | "Interrupted" | "Cancelled"
-                )
-            })
-        {
-            return Blocked;
-        }
-        if matches!(task.stage, crate::domain::Stage::InProgress)
-            && latest
-                .iter()
-                .any(|r| r.status == "Succeeded" && r.stage == task.stage)
-        {
-            return Stage(crate::domain::Stage::Review);
-        }
-        Stage(task.stage)
     }
 }
 

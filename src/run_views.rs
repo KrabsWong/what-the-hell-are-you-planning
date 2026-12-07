@@ -1,3 +1,4 @@
+use crate::execution_status::ExecutionStatusUi;
 use crate::app::Scope;
 use crate::{app::*, appearance::palette, domain::AgentRun, research::ResearchKind, views::*};
 use gpui_kit::{
@@ -872,7 +873,7 @@ impl TaskApp {
                 let Some(task) = self.store.task(task_id) else {
                     continue;
                 };
-                use crate::execution_status::ExecutionStatus;
+                use crate::execution_status::{ExecutionStatus, ExecutionStatusUi};
                 let status = self.display_task_status(task_id);
                 let result_run = (status.execution == ExecutionStatus::Done)
                     .then(|| self.store.research_result(task_id).map(|r| r.id))

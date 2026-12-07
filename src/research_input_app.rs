@@ -66,6 +66,18 @@ impl TaskApp {
         if self.research_save_impact.is_some() {
             return TaskSaveOutcome::Rejected("Review the pending save impact first.".into());
         }
+        if self.server_research_mode()
+            && let Some(input) = self.task_edit_input(cx)
+            && self
+                .store
+                .task(input.id)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            let message =
+                "Task fields are managed by the central server in this mode.".to_string();
+            self.show_save_error(&message, cx);
+            return TaskSaveOutcome::Rejected(message);
+        }
         self.pending_task_edit = None;
         #[cfg(feature = "qa")]
         let prepare_started = std::time::Instant::now();
@@ -338,6 +350,18 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.research_save_impact.is_some() {
+            return false;
+        }
+        if self.server_research_mode()
+            && self
+                .store
+                .task(id)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            self.show_save_error(
+                "Comments are managed by the central server in this mode.",
+                cx,
+            );
             return false;
         }
         let prepared = match self.prepare_comment_save(id, body) {

@@ -28,6 +28,10 @@ impl TaskApp {
         self.codex_discovery.is_some()
     }
     pub fn discover_codex_models(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            self.discover_server_agents(cx);
+            return;
+        }
         if self.codex_discovery.is_some() {
             return;
         }
@@ -51,6 +55,10 @@ impl TaskApp {
         self.poll_runtime(cx)
     }
     pub fn discover_models(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            self.discover_server_agents(cx);
+            return;
+        }
         if self.discovery.is_some() {
             return;
         }
@@ -131,6 +139,22 @@ impl TaskApp {
             .map(|entry| entry.id.run_id)
             .collect();
         if self.route_automation_task(id, cx) {
+            return RunSubmission::Rejected;
+        }
+        if self.server_research_mode()
+            && self
+                .store
+                .task(id)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            if let Err(error) = self.submit_server_command(
+                "Starting the research step on the central server",
+                crate::server_client::ServerCommand::StartTask { task: id },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
             return RunSubmission::Rejected;
         }
         self.store.reconcile_goal_approvals();
@@ -559,56 +583,16 @@ impl TaskApp {
             .find(|run| run.id == run_id)
             .is_some_and(|run| self.store.run_is_automation_owned(run))
     }
-    /// Research occupancy. Automation steps keep only their own automation pool
-    /// busy, even though both kinds share the same physical queue and resources.
+    /// Research occupancy, computed by the shared runtime loop.
     pub(crate) fn research_slots_used(&self) -> usize {
-        self.active_runs
-            .iter()
-            .filter(|active| !self.run_is_automation_owned(active.id))
-            .count()
-            + self
-                .store
-                .runs()
-                .iter()
-                .filter(|run| {
-                    run.automation_occurrence_id.is_none()
-                        && run.status == "Recovering"
-                        && self.store.is_recovery_candidate(run)
-                })
-                .count()
+        agent_runtime::research_runtime::research_slots_used(&self.active_runs, &self.store)
     }
-    /// Automation occupancy: running periods plus any automation process still
-    /// recovering. Queued periods and periods waiting for a retry do not consume
-    /// a slot. Count once per occurrence so a period that is between steps still
-    /// holds the slot it already owns.
+
+    /// Automation occupancy, computed by the shared runtime loop.
     pub(crate) fn automation_slots_used(&self) -> usize {
-        let mut occupied = std::collections::BTreeSet::new();
-        for occurrence in self.store.all_occurrences() {
-            if occurrence.status == crate::automation::OccurrenceStatus::Running {
-                occupied.insert(occurrence.id);
-            }
-        }
-        for active in &self.active_runs {
-            if let Some(occurrence) = self
-                .store
-                .runs()
-                .iter()
-                .find(|run| run.id == active.id)
-                .and_then(|run| run.automation_occurrence_id)
-            {
-                occupied.insert(occurrence);
-            }
-        }
-        for run in self.store.runs() {
-            if run.status == "Recovering"
-                && self.store.is_recovery_candidate(run)
-                && let Some(occurrence) = run.automation_occurrence_id
-            {
-                occupied.insert(occurrence);
-            }
-        }
-        occupied.len()
+        agent_runtime::research_runtime::automation_slots_used(&self.active_runs, &self.store)
     }
+
     fn dispatch_runs(&mut self, cx: &mut Context<Self>) {
         // Admission QA records launches at the queue-effect boundary. Runtime
         // polling must not turn those fake launches into real agent processes.
@@ -620,9 +604,12 @@ impl TaskApp {
             return;
         }
         loop {
-            let research_full = self.research_slots_used() >= self.store.concurrency_limit();
-            let automation_full =
-                self.automation_slots_used() >= self.store.automation_concurrency_limit();
+            let admission = agent_runtime::research_runtime::slot_admission(
+                &self.active_runs,
+                &self.store,
+            );
+            let research_full = admission.research_full;
+            let automation_full = admission.automation_full;
             if research_full && automation_full {
                 break;
             }
@@ -956,26 +943,11 @@ impl TaskApp {
                 }
             }
             let run = self.store.runs()[index].clone();
-            let request = opencode::Request {
-                agent: None,
-                browser_executable: (run.agent == "Codex"
-                    && run.research_kind == Some(crate::research::ResearchKind::Collect)
-                    && self.store.research_config().ego_lite_enabled
-                    && crate::ego::executable(&self.store.research_config().ego_path).is_ok()
-                    && !self
-                        .store
-                        .owning_research_goal(run.task_id)
-                        .is_some_and(|goal| self.store.research_browser_handed_off(goal)))
-                .then(|| PathBuf::from(&self.store.research_config().ego_path)),
-                gateway_url: crate::search::gateway_credentials().map(|(url, _)| url),
-                files,
-                session_id: run.session_id.clone(),
-                executable: PathBuf::from(self.store.agent_path(&run.agent)),
-                directory: PathBuf::from(&run.directory),
-                model: run.model.clone(),
-                prompt: run.prompt.clone(),
-                title: run.task_title.clone(),
-            };
+            let request = agent_runtime::research_runtime::ResearchRuntime::new(
+                &mut self.active_runs,
+                &mut self.queued_runs,
+            )
+            .build_request(&self.store, &run, files, true);
             self.store.run_at_mut(index).unwrap().status = "Running".into();
             self.store.run_at_mut(index).unwrap().started_at = opencode::timestamp();
             {
@@ -1052,6 +1024,21 @@ impl TaskApp {
         }
     }
     pub fn cancel_run_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.server_research_mode()
+            && let Some(run) = self.store.runs().iter().find(|run| run.id == id)
+            && !self.store.run_is_automation_owned(run)
+        {
+            let task = run.task_id;
+            if let Err(error) = self.submit_server_command(
+                "Stopping the research step on the central server",
+                crate::server_client::ServerCommand::CancelTask { task },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         // A run can be durable but still between its receipt and the launch
         // claim/queue effect. It is in neither `active_runs` nor `queued_runs`,
         // so cancel it through the admission path; otherwise the later claim
@@ -1229,34 +1216,16 @@ impl TaskApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let mut completed = vec![];
-        let mut changed = false;
-        for active in &mut self.active_runs {
-            // Bound per-worker draining so a noisy session cannot starve others or the UI.
-            let events: Vec<_> = active.handle.events.try_iter().take(128).collect();
-            if events.is_empty() {
-                // Mutable access marks the run dirty even if record_events
-                // receives nothing. Idle workers must not generate save/ACK
-                // notifications and invalidate the whole interface at 80 ms.
-                continue;
-            }
-            changed = true;
-            if let Some(message) = events.iter().find_map(|event| match event {
-                opencode::Event::BrowserBlocked(message) => Some(message.clone()),
-                _ => None,
-            }) {
-                active.handle.cancel();
-                self.toast =
-                    format!("Browser paused; research will continue with evidence gaps. {message}");
-            }
-            if let Some(run) = self.store.run_mut(active.id) {
-                if record_events(&mut *run, &mut active.had_error, events) {
-                    completed.push(active.id);
-                }
-            }
+        let drained = agent_runtime::research_runtime::drain_collect(
+            &mut self.active_runs,
+            &mut self.queued_runs,
+            &mut self.store,
+        );
+        let changed = drained.changed;
+        if let Some(toast) = drained.toast {
+            self.toast = toast;
         }
-        self.active_runs.retain(|a| !completed.contains(&a.id));
-        for id in completed {
+        for id in drained.completed {
             self.complete_research_run(id, cx);
         }
         self.advance_todo_batch(cx);

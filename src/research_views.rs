@@ -1,4 +1,5 @@
 use crate::appearance::palette;
+use crate::execution_status::ExecutionStatusUi;
 use crate::{
     app::TaskApp,
     domain::AgentRun,
@@ -103,7 +104,9 @@ impl TaskApp {
             .child(row().flex_wrap().children(self.store.visible_projects().map(|p|{let id=p.id;select_button(format!("research-project-{id}"),p.name.clone(),self.research_project==id,cx).on_click(cx.listener(move|this,_,_,cx|{this.research_project=id;this.research_topic=None;cx.notify();}))})))
             .child(
                 row().flex_wrap()
-                    .child(button("research-folder", "Set working folder…").on_click(cx.listener(|this, _, w, cx| this.open_directory(this.research_project, w, cx))))
+                    .when(!self.server_configured(), |d| {
+                        d.child(button("research-folder", "Set working folder…").on_click(cx.listener(|this, _, w, cx| this.open_directory(this.research_project, w, cx))))
+                    })
                     .child(primary_button("create-research", "Generate research plan").on_click(cx.listener(|this, _, w, cx| this.create_research(w, cx))))
                     .when(has_composer_draft, |d| {
                         d.child(
@@ -462,14 +465,22 @@ impl TaskApp {
                 .child(
                     Switch::new("settings-ego-lite")
                         .checked(self.store.research_config().ego_lite_enabled)
+                        .disabled(self.server_configured())
                         .accessibility_label(crate::i18n::tr("Enable ego(lite) browser"))
                         .on_click(cx.listener(|app, enabled, _, cx| {
+                            if app.server_configured() {
+                                return;
+                            }
                             app.store.set_ego_lite_enabled(*enabled);
                             app.persist_if_changed(true);
                             cx.notify();
                         })),
                 ))
-            .child(label("Advanced: use a local browser for pages that need sign-in, verification or interactive handling. Requires an installed ego(lite) runtime and manual handoff when prompted.", cx))
+            .child(if self.server_configured() {
+                label("Browser integration is disabled in central server mode; Research runs use model-native search.", cx)
+            } else {
+                label("Advanced: use a local browser for pages that need sign-in, verification or interactive handling. Requires an installed ego(lite) runtime and manual handoff when prompted.", cx)
+            })
             .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child(selectable("External actions")))
             .child(row().items_center().justify_between().gap_2().w_full().pr_2()
                 .child(div().child(selectable("Allow authorized external actions")))
@@ -484,18 +495,20 @@ impl TaskApp {
                         })),
                 ))
             .child(label("Off by default (read-only). When enabled, ordinary tasks may perform external modifications explicitly authorized in your task instructions; unauthorized trading, payments, or messaging remain forbidden.", cx))
-            .child(div().h_3().border_b_1().border_color(rgb(colors.line)))
-            .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child(selectable("Browser · ego(lite)")))
-            .child(Input::new(&self.ego_input).id("ego-path"))
-            .child(button("check-ego","Check runtime").disabled(self.ego_probe.is_some()).on_click(cx.listener(|this,_,_,cx|this.check_ego(cx))))
-            .child(
-                label(self.ego_status.clone(), cx)
-                    .id("ego-status")
-                    .aria_label(crate::i18n::tr(self.ego_status.clone()))
-                    .map(observed),
-            )
-            .when(!crate::ego::is_installed(&self.ego_input.read(cx).value()), |d| d.child(link_button("install-ego","Install ego(lite)").icon(assets::IconName::ExternalLink).on_click(|_,_,cx|cx.open_url("https://lite.ego.app"))))
-            .child(label("Pages open in a local Space. Use the browser's Space menu to watch or take over. First launch must be completed in ego(lite).", cx));
+            .when(!self.server_configured(), |d| {
+                d.child(div().h_3().border_b_1().border_color(rgb(colors.line)))
+                    .child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child(selectable("Browser · ego(lite)")))
+                    .child(Input::new(&self.ego_input).id("ego-path"))
+                    .child(button("check-ego","Check runtime").disabled(self.ego_probe.is_some()).on_click(cx.listener(|this,_,_,cx|this.check_ego(cx))))
+                    .child(
+                        label(self.ego_status.clone(), cx)
+                            .id("ego-status")
+                            .aria_label(crate::i18n::tr(self.ego_status.clone()))
+                            .map(observed),
+                    )
+                    .when(!crate::ego::is_installed(&self.ego_input.read(cx).value()), |d| d.child(link_button("install-ego","Install ego(lite)").icon(assets::IconName::ExternalLink).on_click(|_,_,cx|cx.open_url("https://lite.ego.app"))))
+                    .child(label("Pages open in a local Space. Use the browser's Space menu to watch or take over. First launch must be completed in ego(lite).", cx))
+            });
         settings
     }
 

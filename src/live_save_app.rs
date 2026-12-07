@@ -1140,6 +1140,27 @@ impl TaskApp {
         }
     }
 
+    pub(crate) fn start_history_reader_server(
+        &mut self,
+        session: &crate::server_client::ServerSession,
+    ) {
+        let source: std::sync::Arc<dyn crate::history_reader::RemoteBodySource> =
+            std::sync::Arc::new(session.client.clone());
+        match crate::history_reader::HistoryReader::start_server(
+            source,
+            &session.local_automations_db,
+            &session.data_dir,
+            session.local_automations_incarnation,
+        ) {
+            Ok(reader) => self.history_reader = Some(reader),
+            Err(error) => {
+                self.storage_error = format!(
+                    "Indexed history and lazy report loading are unavailable; the workspace remains readable from the loaded copy: {error}"
+                );
+            }
+        }
+    }
+
     pub(crate) fn current_history_automation(&self) -> Option<u64> {
         self.automation_detail_id().or(self.automation_ui.selected)
     }
@@ -1332,7 +1353,9 @@ impl TaskApp {
             .iter()
             .find(|run| run.id == run_id)
             .is_some_and(|run| self.store.run_is_automation_owned(run));
-        let target = if self.remote_attach.is_some() && !is_local_automation {
+        let target = if (self.remote_attach.is_some() || self.server_attach.is_some())
+            && !is_local_automation
+        {
             crate::history_reader::BodyTarget::Remote
         } else {
             crate::history_reader::BodyTarget::Local

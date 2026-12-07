@@ -1,0 +1,35 @@
+[package]
+name = "planning-server"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "planning_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "planning-server"
+path = "src/main.rs"
+
+[dependencies]
+agent-runtime = { path = "../agent-runtime" }
+planning-core = { path = "../planning-core" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+chrono = "0.4"
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+bytes = "1"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tempfile = "3"
+tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "handshake"] }

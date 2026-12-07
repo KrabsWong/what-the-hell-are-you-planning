@@ -1,3 +1,4 @@
+use crate::execution_status::ExecutionStatusUi;
 use crate::app::Scope;
 use crate::appearance::{
     CONTROL_RADIUS, GROUP_RADIUS, SHELL_INSET, SURFACE_GUTTER, SURFACE_RADIUS, floating_surface,
@@ -882,6 +883,9 @@ impl Render for TaskApp {
                                     .min_w_0()
                                     .h_full()
                                     .child(self.navigation_header(window, cx))
+                                    .when(self.server_research_mode(), |d| {
+                                        d.child(self.server_connection_banner(cx))
+                                    })
                                     .when(self.save_feedback.is_some(), |d| {
                                         d.child(self.save_feedback_view(cx))
                                     })
@@ -1055,6 +1059,22 @@ impl Render for TaskApp {
                                                 if name.trim().is_empty() {
                                                     this.error =
                                                         "A project name is required".into();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if this.server_research_mode() {
+                                                    let name = name.trim().to_string();
+                                                    match this.submit_server_command(
+                                                        "Project created on the central server",
+                                                        crate::server_client::ServerCommand::CreateProject { name },
+                                                        cx,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            this.new_project = None;
+                                                            this.error.clear();
+                                                        }
+                                                        Err(error) => this.error = error,
+                                                    }
                                                     cx.notify();
                                                     return;
                                                 }

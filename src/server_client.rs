@@ -1,0 +1,1766 @@
+//! Thin Research client for a central `planning-server`.
+//!
+//! The desktop never mutates ordinary Research locally in `storage_mode:
+//! "server"`. Commands are sent over HTTPS with an `Idempotency-Key`, state
+//! arrives over the WebSocket event stream, and device-local Automations keep
+//! using `automations.sqlite3` through `planning_core::server_storage`.
+//!
+//! Automation modules must not depend on this file: it is Research transport
+//! only.
+
+use planning_core::{
+    domain::Store,
+    remote_config::RemoteConfig,
+    server_protocol::{
+        AgentDiscovery, BootstrapResponse, CommandResponse, ErrorResponse, ServerCapabilities,
+        ServerEvent, SettingsUpdate,
+    },
+    server_storage::ServerLocalSession,
+    sqlite_v4::SqliteV4,
+};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{InteractiveElement, IntoElement, ParentElement, Styled, px};
+use serde::de::DeserializeOwned;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Debug)]
+pub struct ServerError {
+    pub status: Option<u16>,
+    pub code: String,
+    pub message: String,
+}
+
+impl ServerError {
+    pub fn is_conflict(&self) -> bool {
+        matches!(self.status, Some(409 | 422))
+    }
+
+    fn offline(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            code: "offline".into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// Content-addressed attachment transport for `planning-server`.
+#[derive(Clone)]
+struct ServerAttachmentTransport {
+    client: ServerClient,
+}
+
+impl planning_core::remote_storage::AttachmentTransport for ServerAttachmentTransport {
+    fn head(&self, sha256: &str) -> Result<bool, String> {
+        self.client.attachment_head(sha256).map_err(|e| e.message)
+    }
+
+    fn get(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        self.client
+            .attachment_get(sha256)
+            .map_err(|error| error.message)
+    }
+
+    fn put(
+        &self,
+        sha256: &str,
+        bytes: &[u8],
+        media_type: &str,
+        extension: &str,
+    ) -> Result<(), String> {
+        self.client
+            .attachment_put(sha256, bytes, media_type, extension)
+            .map_err(|error| error.message)
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerClient {
+    client: reqwest::blocking::Client,
+    base: String,
+    token: String,
+}
+
+impl ServerClient {
+    pub fn new(config: &RemoteConfig) -> Result<Self, String> {
+        let base = config.api_base_url.trim().trim_end_matches('/').to_owned();
+        reqwest::Url::parse(&base).map_err(|error| format!("Invalid server URL: {error}"))?;
+        let token = config.auth_token.trim().to_owned();
+        if token.is_empty() {
+            return Err("Central server mode requires auth_token.".into());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .gzip(true)
+            .user_agent("what-the-hell-are-you-planning")
+            .build()
+            .map_err(|error| format!("Cannot build server HTTP client: {error}"))?;
+        Ok(Self {
+            client,
+            base,
+            token,
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base, path)
+    }
+
+    fn request(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        idempotency: bool,
+    ) -> Result<reqwest::blocking::Response, ServerError> {
+        let request = request.bearer_auth(&self.token);
+        let request = if idempotency {
+            request.header("Idempotency-Key", next_idempotency_key())
+        } else {
+            request
+        };
+        let response = request.send().map_err(|error| {
+            ServerError::offline(format!(
+                "Cannot reach the central server. Check the connection and retry: {error}"
+            ))
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let code = status.as_u16();
+        let text = response.text().unwrap_or_default();
+        let mut parsed = serde_json::from_str::<ErrorResponse>(text.trim()).ok();
+        let message = match code {
+            401 => "Central server authentication failed; check auth_token in remote-config.json."
+                .to_owned(),
+            409 | 422 => parsed
+                .take()
+                .map(|error| error.error)
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or_else(|| "The server rejected this change.".into()),
+            _ => parsed
+                .take()
+                .map(|error| error.error)
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("Central server request failed with HTTP {code}.")
+                    } else {
+                        format!("Central server request failed with HTTP {code}: {}", text.trim())
+                    }
+                }),
+        };
+        Err(ServerError {
+            status: Some(code),
+            code: parsed.map(|error| error.code).unwrap_or_default(),
+            message,
+        })
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ServerError> {
+        let response = self.request(self.client.get(self.url(path)), false)?;
+        response.json::<T>().map_err(|error| ServerError {
+            status: None,
+            code: "decode".into(),
+            message: format!("Invalid server response for {path}: {error}"),
+        })
+    }
+
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        builder: reqwest::blocking::RequestBuilder,
+        path: &str,
+    ) -> Result<T, ServerError> {
+        let response = self.request(builder, true)?;
+        response.json::<T>().map_err(|error| ServerError {
+            status: None,
+            code: "decode".into(),
+            message: format!("Invalid server response for {path}: {error}"),
+        })
+    }
+
+    pub fn bootstrap(&self) -> Result<BootstrapResponse, ServerError> {
+        self.get_json("/v1/bootstrap")
+    }
+
+    pub fn run_body(&self, run_id: u64) -> Result<Option<String>, ServerError> {
+        let value = self.get_json::<serde_json::Value>(&format!("/v1/runs/{run_id}/body"))?;
+        Ok(value
+            .get("output")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned))
+    }
+
+    pub fn create_project(&self, name: &str) -> Result<CommandResponse, ServerError> {
+        self.send_json(
+            self.client
+                .post(self.url("/v1/projects"))
+                .json(&serde_json::json!({ "name": name })),
+            "/v1/projects",
+        )
+    }
+
+    pub fn patch_project(
+        &self,
+        id: u64,
+        body: serde_json::Value,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/projects/{id}");
+        self.send_json(self.client.patch(self.url(&path)).json(&body), &path)
+    }
+
+    pub fn delete_project(&self, id: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/projects/{id}");
+        self.send_json(self.client.delete(self.url(&path)), &path)
+    }
+
+    pub fn create_topic(&self, project: u64, name: &str) -> Result<CommandResponse, ServerError> {
+        self.send_json(
+            self.client
+                .post(self.url("/v1/topics"))
+                .json(&serde_json::json!({ "project_id": project, "name": name })),
+            "/v1/topics",
+        )
+    }
+
+    pub fn patch_topic(
+        &self,
+        id: u64,
+        body: serde_json::Value,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{id}");
+        self.send_json(self.client.patch(self.url(&path)).json(&body), &path)
+    }
+
+    pub fn copy_topic(
+        &self,
+        id: u64,
+        name: Option<&str>,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{id}/copy");
+        self.send_json(
+            self.client
+                .post(self.url(&path))
+                .json(&serde_json::json!({ "name": name })),
+            &path,
+        )
+    }
+
+    pub fn delete_topic(&self, id: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{id}");
+        self.send_json(self.client.delete(self.url(&path)), &path)
+    }
+
+    pub fn understand(
+        &self,
+        topic: u64,
+        input: Option<&str>,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{topic}/understand");
+        let body = input
+            .map(|input| serde_json::json!({ "input": input }))
+            .unwrap_or_else(|| serde_json::json!({}));
+        self.send_json(self.client.post(self.url(&path)).json(&body), &path)
+    }
+
+    pub fn refine(&self, topic: u64, feedback: &str) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{topic}/refine");
+        self.send_json(
+            self.client
+                .post(self.url(&path))
+                .json(&serde_json::json!({ "feedback": feedback })),
+            &path,
+        )
+    }
+
+    pub fn confirm_plan(&self, topic: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{topic}/confirm-plan");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn approve_goals(&self, topic: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/topics/{topic}/approve-goals");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn start_task(&self, task: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/start");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn cancel_task(&self, task: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/cancel");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn retry_task(&self, task: u64) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/retry");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn regenerate_report(
+        &self,
+        task: u64,
+        run_id: Option<u64>,
+        style: Option<&str>,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/regenerate-report");
+        self.send_json(
+            self.client
+                .post(self.url(&path))
+                .json(&serde_json::json!({ "run_id": run_id, "style": style })),
+            &path,
+        )
+    }
+
+    fn goal_action(&self, goal: u64, action: &str) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/goals/{goal}/{action}");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn goal_start(&self, goal: u64) -> Result<CommandResponse, ServerError> {
+        self.goal_action(goal, "start")
+    }
+
+    pub fn goal_pause(&self, goal: u64) -> Result<CommandResponse, ServerError> {
+        self.goal_action(goal, "pause")
+    }
+
+    pub fn goal_stop(&self, goal: u64) -> Result<CommandResponse, ServerError> {
+        self.goal_action(goal, "stop")
+    }
+
+    pub fn goal_archive(&self, goal: u64) -> Result<CommandResponse, ServerError> {
+        self.goal_action(goal, "archive")
+    }
+
+    pub fn publish(&self, publication: &str) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/publications/{publication}/publish");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn retry_notification(&self, notification: &str) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/notifications/{notification}/retry");
+        self.send_json(self.client.post(self.url(&path)), &path)
+    }
+
+    pub fn put_settings(
+        &self,
+        update: &SettingsUpdate,
+    ) -> Result<CommandResponse, ServerError> {
+        self.send_json(
+            self.client.put(self.url("/v1/settings")).json(update),
+            "/v1/settings",
+        )
+    }
+
+    pub fn discover_agents(&self) -> Result<AgentDiscovery, ServerError> {
+        let response = self.send_json::<CommandResponse>(
+            self.client.post(self.url("/v1/agents/discover")),
+            "/v1/agents/discover",
+        )?;
+        serde_json::from_value(response.result).map_err(|error| ServerError {
+            status: None,
+            code: "decode".into(),
+            message: format!("Invalid discovery response: {error}"),
+        })
+    }
+
+    fn attachment_head(&self, sha256: &str) -> Result<bool, ServerError> {
+        let response = self.request(
+            self.client
+                .head(self.url(&format!("/v1/attachments/{sha256}")))
+                .timeout(Duration::from_secs(20)),
+            false,
+        );
+        match response {
+            Ok(_) => Ok(true),
+            Err(error) if error.status == Some(404) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn attachment_get(&self, sha256: &str) -> Result<Vec<u8>, ServerError> {
+        let response = self.request(
+            self.client
+                .get(self.url(&format!("/v1/attachments/{sha256}")))
+                .timeout(Duration::from_secs(180)),
+            false,
+        )?;
+        response.bytes().map(|bytes| bytes.to_vec()).map_err(|error| {
+            ServerError::offline(format!("Cannot read server attachment: {error}"))
+        })
+    }
+
+    pub fn attachment_put(
+        &self,
+        sha256: &str,
+        bytes: &[u8],
+        media_type: &str,
+        extension: &str,
+    ) -> Result<(), ServerError> {
+        self.request(
+            self.client
+                .put(self.url(&format!("/v1/attachments/{sha256}")))
+                .header("Content-Type", media_type)
+                .header("X-Attachment-Ext", extension)
+                .body(bytes.to_vec()),
+            true,
+        )
+        .map(|_| ())
+    }
+}
+
+impl planning_core::history_reader::RemoteBodySource for ServerClient {
+    fn body(&self, run_id: u64) -> Result<Option<String>, String> {
+        self.run_body(run_id).map_err(|error| error.message)
+    }
+}
+
+fn topic_name(input: &str) -> String {
+    let line = input
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Research");
+    let mut name: String = line.chars().take(80).collect();
+    if name.trim().is_empty() {
+        name = "Research".into();
+    }
+    name
+}
+
+fn next_idempotency_key() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos:x}-{sequence}", std::process::id())
+}
+
+// ---------------------------------------------------------------------------
+// Command worker
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum ServerFollowUp {
+    None,
+    ProjectCreated(u64),
+    TopicCreated(u64),
+    TopicCopied(u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum ServerCommand {
+    CreateProject {
+        name: String,
+    },
+    PatchProject {
+        id: u64,
+        body: serde_json::Value,
+    },
+    DeleteProject {
+        id: u64,
+    },
+    CreateTopic {
+        project: u64,
+        name: String,
+    },
+    PatchTopic {
+        id: u64,
+        body: serde_json::Value,
+    },
+    CopyTopic {
+        id: u64,
+        name: Option<String>,
+    },
+    DeleteTopic {
+        id: u64,
+    },
+    Understand {
+        topic: u64,
+        input: Option<String>,
+    },
+    /// Create a topic when needed and enqueue its understanding run in one
+    /// ordered server command.
+    StartResearch {
+        project: Option<u64>,
+        topic: Option<u64>,
+        input: String,
+    },
+    Refine {
+        topic: u64,
+        feedback: String,
+    },
+    ConfirmPlan {
+        topic: u64,
+    },
+    ApproveGoals {
+        topic: u64,
+    },
+    StartTask {
+        task: u64,
+    },
+    CancelTask {
+        task: u64,
+    },
+    RetryTask {
+        task: u64,
+    },
+    RegenerateReport {
+        task: u64,
+        run_id: Option<u64>,
+        style: Option<String>,
+    },
+    GoalStart {
+        goal: u64,
+    },
+    GoalPause {
+        goal: u64,
+    },
+    GoalStop {
+        goal: u64,
+    },
+    GoalArchive {
+        goal: u64,
+    },
+    Publish {
+        publication: String,
+    },
+    RetryNotification {
+        notification: String,
+    },
+    PutSettings {
+        update: SettingsUpdate,
+    },
+    DiscoverAgents,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerCommandJob {
+    pub label: String,
+    pub command: ServerCommand,
+}
+
+#[derive(Debug)]
+pub struct ServerCommandOutcome {
+    pub label: String,
+    pub follow_up: ServerFollowUp,
+    pub result: Result<CommandResponse, ServerError>,
+    pub discovery: Option<AgentDiscovery>,
+}
+
+fn run_command(
+    client: &ServerClient,
+    command: ServerCommand,
+) -> (
+    Result<CommandResponse, ServerError>,
+    ServerFollowUp,
+    Option<AgentDiscovery>,
+) {
+    match command {
+        ServerCommand::CreateProject { name } => {
+            let result = client.create_project(&name);
+            let id = result
+                .as_ref()
+                .ok()
+                .and_then(|response| response.result.get("project_id"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            (result, ServerFollowUp::ProjectCreated(id), None)
+        }
+        ServerCommand::PatchProject { id, body } => {
+            (client.patch_project(id, body), ServerFollowUp::None, None)
+        }
+        ServerCommand::DeleteProject { id } => {
+            (client.delete_project(id), ServerFollowUp::None, None)
+        }
+        ServerCommand::CreateTopic { project, name } => {
+            let result = client.create_topic(project, &name);
+            let id = result
+                .as_ref()
+                .ok()
+                .and_then(|response| response.result.get("topic_id"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            (result, ServerFollowUp::TopicCreated(id), None)
+        }
+        ServerCommand::PatchTopic { id, body } => {
+            (client.patch_topic(id, body), ServerFollowUp::None, None)
+        }
+        ServerCommand::CopyTopic { id, name } => {
+            let result = client.copy_topic(id, name.as_deref());
+            let id = result
+                .as_ref()
+                .ok()
+                .and_then(|response| response.result.get("topic_id"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            (result, ServerFollowUp::TopicCopied(id), None)
+        }
+        ServerCommand::DeleteTopic { id } => {
+            (client.delete_topic(id), ServerFollowUp::None, None)
+        }
+        ServerCommand::Understand { topic, input } => (
+            client.understand(topic, input.as_deref()),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::StartResearch {
+            project,
+            topic,
+            input,
+        } => {
+            let topic = match topic {
+                Some(topic) => Some(topic),
+                None => {
+                    let Some(project) = project else {
+                        return (
+                            Err(ServerError {
+                                status: Some(422),
+                                code: "missing_project".into(),
+                                message: "Choose a project before starting research.".into(),
+                            }),
+                            ServerFollowUp::None,
+                            None,
+                        );
+                    };
+                    let name = topic_name(&input);
+                    match client.create_topic(project, &name) {
+                        Ok(response) => response
+                            .result
+                            .get("topic_id")
+                            .and_then(|value| value.as_u64()),
+                        Err(error) => return (Err(error), ServerFollowUp::None, None),
+                    }
+                }
+            };
+            let Some(topic) = topic else {
+                return (
+                    Err(ServerError {
+                        status: None,
+                        code: "decode".into(),
+                        message: "The server did not return a topic id.".into(),
+                    }),
+                    ServerFollowUp::None,
+                    None,
+                );
+            };
+            (
+                client.understand(topic, Some(&input)),
+                ServerFollowUp::TopicCreated(topic),
+                None,
+            )
+        }
+        ServerCommand::Refine { topic, feedback } => {
+            (client.refine(topic, &feedback), ServerFollowUp::None, None)
+        }
+        ServerCommand::ConfirmPlan { topic } => {
+            (client.confirm_plan(topic), ServerFollowUp::None, None)
+        }
+        ServerCommand::ApproveGoals { topic } => {
+            (client.approve_goals(topic), ServerFollowUp::None, None)
+        }
+        ServerCommand::StartTask { task } => {
+            (client.start_task(task), ServerFollowUp::None, None)
+        }
+        ServerCommand::CancelTask { task } => {
+            (client.cancel_task(task), ServerFollowUp::None, None)
+        }
+        ServerCommand::RetryTask { task } => {
+            (client.retry_task(task), ServerFollowUp::None, None)
+        }
+        ServerCommand::RegenerateReport {
+            task,
+            run_id,
+            style,
+        } => (
+            client.regenerate_report(task, run_id, style.as_deref()),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::GoalStart { goal } => {
+            (client.goal_start(goal), ServerFollowUp::None, None)
+        }
+        ServerCommand::GoalPause { goal } => {
+            (client.goal_pause(goal), ServerFollowUp::None, None)
+        }
+        ServerCommand::GoalStop { goal } => {
+            (client.goal_stop(goal), ServerFollowUp::None, None)
+        }
+        ServerCommand::GoalArchive { goal } => {
+            (client.goal_archive(goal), ServerFollowUp::None, None)
+        }
+        ServerCommand::Publish { publication } => (
+            client.publish(&publication),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::RetryNotification { notification } => (
+            client.retry_notification(&notification),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::PutSettings { update } => (
+            client.put_settings(&update),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::DiscoverAgents => match client.discover_agents() {
+            Ok(discovery) => (
+                Ok(CommandResponse {
+                    server_rev: 0,
+                    result: serde_json::Value::Null,
+                }),
+                ServerFollowUp::None,
+                Some(discovery),
+            ),
+            Err(error) => (Err(error), ServerFollowUp::None, None),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket event stream
+// ---------------------------------------------------------------------------
+
+/// Authoritative owner of Ordinary Research for the current window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResearchBackend {
+    Local,
+    RemoteD1,
+    Server,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerConnectionStatus {
+    Connected,
+    Reconnecting { delay_secs: u64 },
+    Offline,
+}
+
+impl Default for ServerConnectionStatus {
+    fn default() -> Self {
+        Self::Offline
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ServerStreamEvent {
+    Connected { server_rev: u64 },
+    Reconnecting { attempt: u32, delay_secs: u64, reason: String },
+    Event(ServerEvent),
+}
+
+pub struct ServerEventStream {
+    stop: Arc<AtomicBool>,
+    events: Receiver<ServerStreamEvent>,
+}
+
+impl ServerEventStream {
+    pub fn start(
+        client: ServerClient,
+        rev: Arc<AtomicU64>,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let (sender, events) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("server-events".into())
+            .spawn(move || event_loop(client, rev, thread_stop, sender))
+            .map_err(|error| format!("Cannot start the server event stream: {error}"))?;
+        Ok(Self { stop, events })
+    }
+
+    pub fn try_recv(&self) -> Option<ServerStreamEvent> {
+        self.events.try_recv().ok()
+    }
+}
+
+impl Drop for ServerEventStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn event_loop(
+    client: ServerClient,
+    rev: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    sender: mpsc::Sender<ServerStreamEvent>,
+) {
+    use tungstenite::{Message, client::IntoClientRequest};
+
+    let mut attempt = 0u32;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let ws_base = if let Some(rest) = client.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = client.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            let _ = sender.send(ServerStreamEvent::Reconnecting {
+                attempt,
+                delay_secs: 30,
+                reason: "Central server URL must use https:// or http://.".into(),
+            });
+            if !sleep_backoff(&stop, 30) {
+                return;
+            }
+            continue;
+        };
+        let url = format!("{ws_base}/v1/events?since_rev={}", rev.load(Ordering::Relaxed));
+        let connect = (|| -> Result<_, String> {
+            let mut request = url
+                .into_client_request()
+                .map_err(|error| format!("Invalid event stream URL: {error}"))?;
+            let header = format!("Bearer {}", client.token);
+            request.headers_mut().insert(
+                "Authorization",
+                header
+                    .parse()
+                    .map_err(|error| format!("Invalid bearer header: {error}"))?,
+            );
+            tungstenite::connect(request).map_err(|error| error.to_string())
+        })();
+        match connect {
+            Ok((mut socket, _response)) => {
+                attempt = 0;
+                let _ = sender.send(ServerStreamEvent::Connected {
+                    server_rev: rev.load(Ordering::Relaxed),
+                });
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        let _ = socket.close(None);
+                        return;
+                    }
+                    match socket.read() {
+                        Ok(Message::Text(text)) => match serde_json::from_str::<ServerEvent>(&text)
+                        {
+                            Ok(ServerEvent::StorePatched(patch)) => {
+                                rev.fetch_max(patch.server_rev, Ordering::Relaxed);
+                                let _ = sender.send(ServerStreamEvent::Event(ServerEvent::StorePatched(
+                                    patch,
+                                )));
+                            }
+                            Ok(event) => {
+                                if let ServerEvent::SnapshotRequired { server_rev, .. } = &event {
+                                    rev.fetch_max(*server_rev, Ordering::Relaxed);
+                                }
+                                let _ = sender.send(ServerStreamEvent::Event(event));
+                            }
+                            Err(error) => {
+                                let _ = sender.send(ServerStreamEvent::Reconnecting {
+                                    attempt,
+                                    delay_secs: 1,
+                                    reason: format!("Invalid server event: {error}"),
+                                });
+                                break;
+                            }
+                        },
+                        Ok(Message::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(error) => {
+                            let _ = sender.send(ServerStreamEvent::Reconnecting {
+                                attempt,
+                                delay_secs: backoff_secs(attempt),
+                                reason: error.to_string(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                let delay_secs = backoff_secs(attempt);
+                let _ = sender.send(ServerStreamEvent::Reconnecting {
+                    attempt,
+                    delay_secs,
+                    reason,
+                });
+            }
+        }
+        let delay = backoff_secs(attempt);
+        attempt = attempt.saturating_add(1);
+        if !sleep_backoff(&stop, delay) {
+            return;
+        }
+    }
+}
+
+fn backoff_secs(attempt: u32) -> u64 {
+    1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30)
+}
+
+fn sleep_backoff(stop: &AtomicBool, seconds: u64) -> bool {
+    for _ in 0..seconds {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+pub struct ServerSession {
+    pub client: ServerClient,
+    pub config: RemoteConfig,
+    pub data_dir: PathBuf,
+    pub workspace: u64,
+    pub rev: Arc<AtomicU64>,
+    pub local_automations_db: PathBuf,
+    pub local_automations_incarnation: u64,
+    pub local_session: ServerLocalSession,
+    pub capabilities: ServerCapabilities,
+    commands: SyncSender<ServerCommandJob>,
+    outcomes: Receiver<ServerCommandOutcome>,
+    discovery: Arc<Mutex<Option<AgentDiscovery>>>,
+}
+
+impl ServerSession {
+    pub fn open(config: RemoteConfig) -> Result<(Self, Store), String> {
+        config.validate()?;
+        let client = ServerClient::new(&config)?;
+        let bootstrap = client
+            .bootstrap()
+            .map_err(|error| format!("Cannot load the central workspace: {error}"))?;
+        let data_dir = config.data_dir();
+        std::fs::create_dir_all(data_dir.join("cache"))
+            .map_err(|error| format!("Cannot create server workspace cache: {error}"))?;
+        let temporary = data_dir.join("cache/server-bootstrap.sqlite3");
+        let mut snapshot = bootstrap.snapshot.clone();
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert(
+                "server_rev".into(),
+                serde_json::json!(bootstrap.server_rev),
+            );
+        }
+        let mut server_store =
+            planning_core::sqlite_v4::store_from_remote_bootstrap(
+                &data_dir,
+                &temporary,
+                &mut snapshot,
+            )?;
+        server_store.strip_automation_data();
+        planning_core::persistence_live::normalize_loaded(&mut server_store)?;
+        let server_store = server_store.into_durably_saved();
+
+        let local_db_path = data_dir.join("automations.sqlite3");
+        let (local_db, local_incarnation) =
+            SqliteV4::open_or_create_local_automations(&local_db_path, &data_dir)?;
+        let local_store = local_db.load_store_lazy()?;
+        drop(local_db);
+        let mut store = Store::merge_local_automations(server_store, &local_store)?;
+        planning_core::persistence_live::normalize_loaded(&mut store)?;
+        let mut store = store.into_durably_saved();
+        let device_id = config.device_id.max(1);
+        store.set_remote_device_id(device_id, config.id_epoch_ms);
+        store.set_appearance(local_store.appearance());
+        store.set_liquid_glass(local_store.liquid_glass());
+        store.set_interface_language(local_store.interface_language());
+        store.set_last_active_project(local_store.last_active_project());
+        if !local_store.opencode_path().is_empty() {
+            store.set_opencode_path(local_store.opencode_path().clone());
+        }
+        let workspace = synthetic_workspace();
+        let cache_dir = data_dir.join("cache/attachments");
+        planning_core::remote_storage::configure_attachment_transport(
+            Arc::new(ServerAttachmentTransport {
+                client: client.clone(),
+            }),
+            cache_dir,
+        )?;
+        let local_session = ServerLocalSession {
+            data_dir: data_dir.clone(),
+            workspace,
+            local_automations_db: local_db_path.clone(),
+            local_automations_incarnation: local_incarnation,
+            local_store: local_store.clone(),
+        };
+        let rev = Arc::new(AtomicU64::new(bootstrap.server_rev));
+        let discovery = Arc::new(Mutex::new(None));
+        let (commands, jobs) = mpsc::sync_channel::<ServerCommandJob>(32);
+        let (outcomes_tx, outcomes) = mpsc::channel();
+        {
+            let client = client.clone();
+            let discovery = discovery.clone();
+            std::thread::Builder::new()
+                .name("server-commands".into())
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        let (result, follow_up, discovered) =
+                            run_command(&client, job.command);
+                        if let Some(discovered) = &discovered
+                            && let Ok(mut slot) = discovery.lock()
+                        {
+                            *slot = Some(discovered.clone());
+                        }
+                        let _ = outcomes_tx.send(ServerCommandOutcome {
+                            label: job.label,
+                            follow_up,
+                            result,
+                            discovery: discovered,
+                        });
+                    }
+                })
+                .map_err(|error| format!("Cannot start the server command worker: {error}"))?;
+        }
+        Ok((
+            Self {
+                client,
+                config,
+                data_dir,
+                workspace,
+                rev,
+                local_automations_db: local_db_path,
+                local_automations_incarnation: local_incarnation,
+                local_session,
+                capabilities: bootstrap.server_capabilities,
+                commands,
+                outcomes,
+                discovery,
+            },
+            store,
+        ))
+    }
+
+    pub fn submit(&self, label: impl Into<String>, command: ServerCommand) -> Result<(), String> {
+        self.commands
+            .try_send(ServerCommandJob {
+                label: label.into(),
+                command,
+            })
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    "The server command queue is busy; retry shortly.".to_string()
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    "The server command worker is unavailable.".to_string()
+                }
+            })
+    }
+
+    pub fn try_outcome(&self) -> Option<ServerCommandOutcome> {
+        self.outcomes.try_recv().ok()
+    }
+
+    pub fn discovery(&self) -> Option<AgentDiscovery> {
+        self.discovery.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    pub fn set_rev(&self, rev: u64) {
+        self.rev.fetch_max(rev, Ordering::Relaxed);
+    }
+
+    pub fn fetch_server_store(&self) -> Result<(u64, Store, ServerCapabilities), String> {
+        fetch_server_store(
+            &self.client,
+            &self.data_dir,
+            self.rev.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn latest_automation_store(&self) -> Result<Store, String> {
+        let database = SqliteV4::open(
+            &self.local_automations_db,
+            &self.data_dir,
+            self.local_automations_incarnation,
+        )?;
+        database.load_store_lazy()
+    }
+}
+
+pub fn fetch_server_store(
+    client: &ServerClient,
+    data_dir: &std::path::Path,
+    revision: u64,
+) -> Result<(u64, Store, ServerCapabilities), String> {
+    let bootstrap = client
+        .bootstrap()
+        .map_err(|error| format!("Cannot refresh the central workspace: {error}"))?;
+    let temporary = data_dir.join(format!(
+        "cache/server-refresh-{}-{revision}.sqlite3",
+        std::process::id()
+    ));
+    let mut snapshot = bootstrap.snapshot;
+    if let Some(object) = snapshot.as_object_mut() {
+        object.insert(
+            "server_rev".into(),
+            serde_json::json!(bootstrap.server_rev),
+        );
+    }
+    let mut store =
+        planning_core::sqlite_v4::store_from_remote_bootstrap(data_dir, &temporary, &mut snapshot)?;
+    store.strip_automation_data();
+    planning_core::persistence_live::normalize_loaded(&mut store)?;
+    Ok((
+        bootstrap.server_rev,
+        store.into_durably_saved(),
+        bootstrap.server_capabilities,
+    ))
+}
+
+pub fn apply_server_patch(store: &mut Store, patch: &planning_core::server_protocol::StorePatched) {
+    use planning_core::persistence_journal::EntityChange;
+    for payload in &patch.upserts {
+        store.apply_entity_change(&EntityChange::Upsert(payload.clone()));
+    }
+    for key in &patch.deletions {
+        store.apply_entity_change(&EntityChange::Delete(*key));
+    }
+    for delta in &patch.meta {
+        store.apply_loaded_metadata(delta.clone());
+    }
+}
+
+fn synthetic_workspace() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(1);
+    (nanos ^ (u64::from(std::process::id()) << 32) ^ 0xA5A5_5A5A_1234_5678) & (i64::MAX as u64)
+}
+
+/// Preserve machine-local preferences when replacing the Research view with a
+/// fresh server snapshot.
+pub fn preserve_machine_preferences(store: &mut Store, previous: &Store) {
+    store.set_appearance(previous.appearance());
+    store.set_liquid_glass(previous.liquid_glass());
+    store.set_interface_language(previous.interface_language());
+    store.set_last_active_project(previous.last_active_project());
+    if !previous.opencode_path().is_empty() {
+        store.set_opencode_path(previous.opencode_path().clone());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TaskApp integration (Research only)
+// ---------------------------------------------------------------------------
+
+impl crate::app::TaskApp {
+    pub(crate) fn research_backend(&self) -> ResearchBackend {
+        if self.server_attach.is_some() || self.server_mode {
+            ResearchBackend::Server
+        } else if self.remote_attach.is_some() {
+            ResearchBackend::RemoteD1
+        } else {
+            ResearchBackend::Local
+        }
+    }
+
+    /// True when ordinary Research is owned by a central server. Automations
+    /// remain local and must not be routed through this client.
+    pub(crate) fn server_research_mode(&self) -> bool {
+        matches!(self.research_backend(), ResearchBackend::Server)
+    }
+
+    /// True while the app is configured for server mode (even before the first
+    /// bootstrap succeeds). Used by startup/settings UI.
+    pub(crate) fn server_configured(&self) -> bool {
+        self.server_attach.is_some() || self.server_mode
+    }
+
+    pub(crate) fn server_connection_ready(&self) -> bool {
+        !self.server_research_mode()
+            || self.server_status == ServerConnectionStatus::Connected
+    }
+
+    pub(crate) fn server_guard_research(&self) -> Result<(), String> {
+        if self.server_research_mode()
+            && self.server_status != ServerConnectionStatus::Connected
+        {
+            return Err(
+                "Reconnecting to the central server. Research changes are paused; local Automations stay available."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_server_command(
+        &mut self,
+        label: impl Into<String>,
+        command: ServerCommand,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Result<(), String> {
+        self.server_guard_research()?;
+        let Some(session) = self.server_attach.as_ref() else {
+            return Err("Central server mode is not active.".into());
+        };
+        match session.submit(label, command) {
+            Ok(()) => {
+                self.error.clear();
+                self.toast = "Sending the change to the central server…".into();
+                cx.notify();
+                Ok(())
+            }
+            Err(error) => {
+                self.error = error.clone();
+                cx.notify();
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn submit_server_settings(
+        &mut self,
+        update: SettingsUpdate,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Result<(), String> {
+        self.submit_server_command("Settings saved on the central server", ServerCommand::PutSettings { update }, cx)
+    }
+
+    pub(crate) fn discover_server_agents(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if let Err(error) =
+            self.submit_server_command("Discovering server agents and models…", ServerCommand::DiscoverAgents, cx)
+        {
+            self.error = error;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn attach_loaded_server(
+        &mut self,
+        storage: crate::persistence::Storage,
+        lock: std::fs::File,
+        store: Option<Store>,
+        session: ServerSession,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.reset_live_state();
+        self._storage_lock = Some(lock);
+        self.hydrate_loaded_store(store, true, window, cx);
+        self.live_required = true;
+        self.live_attach = None;
+        self.live_recovery_path = None;
+        self.remote_attach = None;
+        self.server_mode = true;
+        self.server_status = ServerConnectionStatus::Reconnecting { delay_secs: 1 };
+        self.server_status_reason = Some("Opening the live Research event stream.".into());
+        self.server_applied_rev = session.rev.load(std::sync::atomic::Ordering::Relaxed);
+        let intent_path = session.data_dir.join("dispatch-intents.json");
+        match self.attach_dispatch_admission_server(&session, intent_path) {
+            Ok(()) => {
+                self.live_save_enabled = true;
+                self.live_workspace = Some(session.workspace);
+                self.start_history_reader_server(&session);
+                self.storage_error.clear();
+                self.start_pump(cx);
+            }
+            Err(error) => {
+                self.live_save_enabled = false;
+                self.storage_error = format!(
+                    "Local Automations persistence could not start. Research remains read-only until the worker reattaches: {error}"
+                );
+                self.toast = "Automations are not being saved".into();
+            }
+        }
+        let client = session.client.clone();
+        let rev = session.rev.clone();
+        match ServerEventStream::start(client, rev) {
+            Ok(stream) => {
+                self.server_stream = Some(stream);
+                self.start_server_event_pump(cx);
+            }
+            Err(error) => {
+                self.server_status = ServerConnectionStatus::Offline;
+                self.server_status_reason = Some(error.clone());
+                self.storage_error = error;
+            }
+        }
+        self.server_attach = Some(session);
+        self.storage = Some(storage);
+        // The bootstrap is an authoritative server snapshot, not unsaved local
+        // work. Only later Automation edits may enter the local write queue.
+        self.last_saved = self.store.clone();
+        let stop_ready = self.prepare_stop_recovery(cx);
+        if stop_ready {
+            self.recover_automations(cx);
+        } else {
+            self.cancel_automation_timer();
+        }
+    }
+
+    fn start_server_event_pump(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.poll_server_events(cx);
+                        this.server_stream.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn poll_server_events(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(stream) = self.server_stream.as_ref() else {
+            return;
+        };
+        let mut events = Vec::new();
+        while let Some(event) = stream.try_recv() {
+            events.push(event);
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut snapshot_required = false;
+        for event in events {
+            match event {
+                ServerStreamEvent::Connected { .. } => {
+                    self.server_status = ServerConnectionStatus::Connected;
+                    self.server_status_reason = None;
+                }
+                ServerStreamEvent::Reconnecting {
+                    delay_secs, reason, ..
+                } => {
+                    self.server_status = ServerConnectionStatus::Reconnecting { delay_secs };
+                    self.server_status_reason = Some(reason);
+                }
+                ServerStreamEvent::Event(ServerEvent::StorePatched(patch)) => {
+                    self.apply_server_patch(patch, cx);
+                }
+                ServerStreamEvent::Event(ServerEvent::SnapshotRequired {
+                    server_rev,
+                    reason,
+                }) => {
+                    if let Some(session) = self.server_attach.as_ref() {
+                        session.set_rev(server_rev);
+                    }
+                    self.server_status_reason = Some(reason);
+                    snapshot_required = true;
+                }
+                ServerStreamEvent::Event(ServerEvent::RunTextDelta(delta)) => {
+                    let entry = self.server_run_text.entry(delta.run_id).or_default();
+                    entry.push_str(&delta.chunk);
+                }
+                ServerStreamEvent::Event(ServerEvent::RunDiagnostic(diagnostic)) => {
+                    if let Some(run) = self
+                        .store
+                        .runs()
+                        .iter()
+                        .find(|run| run.id == diagnostic.run_id)
+                    {
+                        let _ = run;
+                    }
+                }
+                ServerStreamEvent::Event(ServerEvent::AgentDiscoveryUpdated(discovery)) => {
+                    self.apply_server_discovery(discovery);
+                }
+                ServerStreamEvent::Event(ServerEvent::Heartbeat(_)) => {
+                    if self.server_status != ServerConnectionStatus::Connected {
+                        self.server_status = ServerConnectionStatus::Connected;
+                        self.server_status_reason = None;
+                    }
+                }
+            }
+        }
+        self.poll_server_command_outcomes(cx);
+        if snapshot_required {
+            self.refresh_server_snapshot(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_server_discovery(&mut self, discovery: AgentDiscovery) {
+        if discovery.opencode.available {
+            self.opencode_version = Some((
+                self.store.opencode_path().clone(),
+                discovery.opencode.version.clone(),
+            ));
+            self.available_models = discovery.opencode.models.clone();
+            self.connection_status = format!("Managed by server · {}", discovery.opencode.status);
+        } else {
+            self.available_models.clear();
+            self.connection_status = format!("Managed by server · {}", discovery.opencode.status);
+        }
+        self.codex_version = discovery.codex.available.then(|| discovery.codex.version.clone());
+        self.codex_models = discovery.codex.models.clone();
+        self.codex_status = format!("Managed by server · {}", discovery.codex.status);
+    }
+
+    fn poll_server_command_outcomes(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(session) = self.server_attach.as_ref() else {
+            return;
+        };
+        let mut outcomes = Vec::new();
+        while let Some(outcome) = session.try_outcome() {
+            outcomes.push(outcome);
+        }
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(_) => {
+                    self.error.clear();
+                    self.toast = outcome.label;
+                    if let Some(discovery) = outcome.discovery {
+                        self.apply_server_discovery(discovery);
+                    }
+                    match outcome.follow_up {
+                        ServerFollowUp::ProjectCreated(_)
+                        | ServerFollowUp::TopicCreated(_)
+                        | ServerFollowUp::TopicCopied(_)
+                        | ServerFollowUp::None => {}
+                    }
+                }
+                Err(error) => {
+                    self.error = error.message.clone();
+                    self.toast = if error.is_conflict() {
+                        "The server rejected this change".into()
+                    } else {
+                        "Central server request failed".into()
+                    };
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_server_patch(
+        &mut self,
+        patch: planning_core::server_protocol::StorePatched,
+        _cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if patch.server_rev <= self.server_applied_rev {
+            return;
+        }
+        let had_unsaved = self.store.has_tracked_changes();
+        let previous = self.store.clone();
+        let mut next = previous.clone();
+        apply_server_patch(&mut next, &patch);
+        let local = next.extract_automation_store();
+        let mut merged = match Store::merge_local_automations(next, &local) {
+            Ok(merged) => merged,
+            Err(error) => {
+                self.error = error;
+                return;
+            }
+        };
+        preserve_machine_preferences(&mut merged, &previous);
+        self.server_applied_rev = patch.server_rev;
+        self.store = merged;
+        let live_runs: std::collections::BTreeSet<u64> = self
+            .store
+            .runs()
+            .iter()
+            .filter(|run| matches!(run.status.as_str(), "Queued" | "Running"))
+            .map(|run| run.id)
+            .collect();
+        self.server_run_text
+            .retain(|run_id, _| live_runs.contains(run_id));
+        if !had_unsaved {
+            self.last_saved = self.store.clone();
+        }
+        self.automation_ui.clear_store_caches();
+        self.render_statuses.borrow_mut().clear();
+        self.render_executions.borrow_mut().clear();
+        self.reconcile_nav_after_store_change();
+        if !self.automation_timer_armed {
+            self.arm_automation_timer(_cx);
+        }
+    }
+
+    fn refresh_server_snapshot(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let Some(session) = self.server_attach.as_ref() else {
+            return;
+        };
+        let client = session.client.clone();
+        let data_dir = session.data_dir.clone();
+        let revision = session.rev.load(std::sync::atomic::Ordering::Relaxed);
+        self.toast = "Resynchronizing the Research workspace…".into();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fetch_server_store(&client, &data_dir, revision) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((rev, server_store, _capabilities)) => {
+                        let previous = this.store.clone();
+                        let local = previous.extract_automation_store();
+                        let mut merged = match Store::merge_local_automations(server_store, &local)
+                        {
+                            Ok(merged) => merged,
+                            Err(error) => {
+                                this.error = error;
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        preserve_machine_preferences(&mut merged, &previous);
+                        if rev > this.server_applied_rev {
+                            this.server_applied_rev = rev;
+                        }
+                        this.store = merged;
+                        this.last_saved = this.store.clone();
+                        if let Some(session) = this.server_attach.as_ref() {
+                            session.set_rev(rev);
+                        }
+                        this.automation_ui.clear_store_caches();
+                        this.render_statuses.borrow_mut().clear();
+                        this.render_executions.borrow_mut().clear();
+                        this.reconcile_nav_after_store_change();
+                        this.server_status_reason = None;
+                        this.toast = "Research workspace resynchronized".into();
+                    }
+                    Err(error) => {
+                        this.error = error.clone();
+                        this.server_status_reason = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl crate::app::TaskApp {
+    /// Compact live connection banner shown above the Research workspace.
+    pub(crate) fn server_connection_banner(
+        &self,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        if !self.server_research_mode() {
+            return gpui_kit::div().into_any_element();
+        }
+        let colors = crate::appearance::palette(cx);
+        let (icon, tone, text) = match &self.server_status {
+            ServerConnectionStatus::Connected => (
+                crate::assets::IconName::Check,
+                colors.success,
+                "Connected to the central research server".to_owned(),
+            ),
+            ServerConnectionStatus::Reconnecting { delay_secs } => (
+                crate::assets::IconName::Loader,
+                colors.warning,
+                format!("Reconnecting to server… retrying in {delay_secs}s"),
+            ),
+            ServerConnectionStatus::Offline => (
+                crate::assets::IconName::CircleAlert,
+                colors.danger,
+                "Central server offline · local Automations remain available".to_owned(),
+            ),
+        };
+        gpui_kit::div()
+            .id("server-connection-banner")
+            .w_full()
+            .min_h(px(28.))
+            .px_3()
+            .py_1()
+            .gap_2()
+            .flex()
+            .items_center()
+            .bg(gpui_kit::rgb(colors.tag_surface))
+            .border_b_1()
+            .border_color(gpui_kit::rgb(colors.subtle_line))
+            .child(
+                gpui_kit::component::Icon::new(icon)
+                    .size_4()
+                    .text_color(gpui_kit::rgb(tone)),
+            )
+            .child(
+                gpui_kit::div()
+                    .text_xs()
+                    .text_color(gpui_kit::rgb(colors.muted))
+                    .child(crate::views::selectable(text)),
+            )
+            .when_some(self.server_status_reason.as_ref(), |row, reason| {
+                row.child(
+                    gpui_kit::div()
+                        .text_xs()
+                        .text_color(gpui_kit::rgb(colors.muted))
+                        .child(crate::views::selectable(format!("· {reason}"))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Settings → Agent & models panel for central server mode.
+    pub(crate) fn server_agent_panel(&self, cx: &mut gpui_kit::Context<Self>) -> gpui_kit::Div {
+        let colors = crate::appearance::palette(cx);
+        let (status_icon, status_tone, status_text) = match &self.server_status {
+            ServerConnectionStatus::Connected => (
+                crate::assets::IconName::Check,
+                colors.success,
+                "Connected · managed by server",
+            ),
+            ServerConnectionStatus::Reconnecting { .. } => (
+                crate::assets::IconName::Loader,
+                colors.warning,
+                "Reconnecting to server…",
+            ),
+            ServerConnectionStatus::Offline => (
+                crate::assets::IconName::CircleAlert,
+                colors.danger,
+                "Offline",
+            ),
+        };
+        let capabilities = self.server_attach.as_ref().map(|session| &session.capabilities);
+        let opencode = capabilities
+            .map(|capabilities| capabilities.opencode_available)
+            .unwrap_or(false);
+        let codex = capabilities
+            .map(|capabilities| capabilities.codex_available)
+            .unwrap_or(false);
+        let mut panel = gpui_kit::div()
+            .w_full()
+            .p_4()
+            .gap_2()
+            .rounded(px(crate::appearance::GROUP_RADIUS))
+            .border_1()
+            .border_color(gpui_kit::rgb(colors.subtle_line))
+            .bg(gpui_kit::rgb(colors.panel))
+            .child(
+                gpui_kit::div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        gpui_kit::div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(crate::views::selectable("Research runtime")),
+                    )
+                    .child(
+                        gpui_kit::div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                gpui_kit::component::Icon::new(status_icon)
+                                    .size_4()
+                                    .text_color(gpui_kit::rgb(status_tone)),
+                            )
+                            .child(
+                                gpui_kit::div()
+                                    .text_xs()
+                                    .text_color(gpui_kit::rgb(status_tone))
+                                    .child(crate::views::selectable(status_text)),
+                            ),
+                    ),
+            )
+            .child(crate::views::label(
+                "Research runs, models, publishing and notifications are executed on the central server. This Mac never starts a Research agent process.",
+                cx,
+            ))
+            .child(
+                gpui_kit::div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(crate::views::label(
+                        format!("OpenCode · {}", if opencode { "Ready" } else { "Unavailable" }),
+                        cx,
+                    ))
+                    .child(crate::views::label(
+                        format!("Codex · {}", if codex { "Ready" } else { "Unavailable" }),
+                        cx,
+                    )),
+            )
+            .child(
+                gpui_kit::div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(crate::views::label(
+                        "Discover installed agents and model catalogs on the server.",
+                        cx,
+                    ))
+                    .child(
+                        crate::controls::button("server-discover-agents", "Refresh server models")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.discover_server_agents(cx)
+                            })),
+                    ),
+            );
+        if let Some(discovery) = self.server_attach.as_ref().and_then(|s| s.discovery()) {
+            panel = panel
+                .child(
+                    gpui_kit::div()
+                        .text_xs()
+                        .text_color(gpui_kit::rgb(colors.muted))
+                        .child(crate::views::selectable(format!(
+                            "OpenCode models: {}{}",
+                            if discovery.opencode.models.is_empty() {
+                                "none reported"
+                            } else {
+                                ""
+                            },
+                            discovery.opencode.models.join(", ")
+                        ))),
+                )
+                .child(
+                    gpui_kit::div()
+                        .text_xs()
+                        .text_color(gpui_kit::rgb(colors.muted))
+                        .child(crate::views::selectable(format!(
+                            "Codex models: {}{}",
+                            if discovery.codex.models.is_empty() {
+                                "none reported"
+                            } else {
+                                ""
+                            },
+                            discovery.codex.models.join(", ")
+                        ))),
+                );
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_is_exponential_and_bounded() {
+        assert_eq!(backoff_secs(0), 1);
+        assert_eq!(backoff_secs(1), 2);
+        assert_eq!(backoff_secs(2), 4);
+        assert_eq!(backoff_secs(3), 8);
+        assert_eq!(backoff_secs(4), 16);
+        assert_eq!(backoff_secs(5), 30);
+        assert_eq!(backoff_secs(60), 30);
+    }
+
+    #[test]
+    fn start_research_topic_name_uses_the_first_meaningful_line() {
+        assert_eq!(topic_name("  \nMarket thesis\nmore"), "Market thesis");
+        assert_eq!(topic_name("   "), "Research");
+        assert_eq!(topic_name(&"x".repeat(120)).chars().count(), 80);
+    }
+}

@@ -32,11 +32,43 @@ impl TaskApp {
             cx.notify();
             return;
         }
+        if self.server_research_mode()
+            && self
+                .store
+                .project(project)
+                .is_some_and(|project| project.kind != crate::domain::ProjectKind::Automation)
+        {
+            for goal in items {
+                let _ = self.submit_server_command(
+                    "Starting research goals on the central server",
+                    crate::server_client::ServerCommand::GoalStart { goal },
+                    cx,
+                );
+            }
+            return;
+        }
         self.begin_goal_batch(project, items, cx);
     }
 
     pub fn start_goal_batch(&mut self, goal: u64, cx: &mut Context<Self>) {
         if self.route_automation_goal(goal, cx) {
+            return;
+        }
+        if self.server_research_mode()
+            && self
+                .store
+                .task(goal)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            if let Err(error) = self.submit_server_command(
+                "Starting the research goal on the central server",
+                crate::server_client::ServerCommand::GoalStart { goal },
+                cx,
+            ) {
+                self.error = error.clone();
+                self.task_start_feedback = Some((goal, error));
+                cx.notify();
+            }
             return;
         }
         if self.store.task_is_archived(goal) {
@@ -194,10 +226,45 @@ impl TaskApp {
             cx.notify();
             return;
         }
+        if self.server_research_mode()
+            && self
+                .store
+                .project(project)
+                .is_some_and(|project| project.kind != crate::domain::ProjectKind::Automation)
+        {
+            let _ = self.submit_server_command(
+                "Approving research goals on the central server",
+                crate::server_client::ServerCommand::ApproveGoals { topic },
+                cx,
+            );
+            for goal in items {
+                let _ = self.submit_server_command(
+                    "Starting research goals on the central server",
+                    crate::server_client::ServerCommand::GoalStart { goal },
+                    cx,
+                );
+            }
+            return;
+        }
         self.begin_goal_batch(project, items, cx);
     }
 
     pub fn pause_todo_batch(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            let goals: Vec<u64> = self
+                .todo_batch
+                .as_ref()
+                .map(|batch| batch.items.clone())
+                .unwrap_or_default();
+            for goal in goals {
+                let _ = self.submit_server_command(
+                    "Pausing the research goal on the central server",
+                    crate::server_client::ServerCommand::GoalPause { goal },
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some(batch) = &mut self.todo_batch {
             if batch.state == BatchState::Running {
                 let pending_goals: Vec<u64> = batch
@@ -228,6 +295,22 @@ impl TaskApp {
         if self.store.task(goal).is_none() || self.store.task_is_archived(goal) {
             return;
         }
+        if self.server_research_mode()
+            && self
+                .store
+                .task(goal)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            if let Err(error) = self.submit_server_command(
+                "Pausing the research goal on the central server",
+                crate::server_client::ServerCommand::GoalPause { goal },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         self.store.set_goal_execution_state(
             goal,
             crate::research::GoalExecutionState::Paused {
@@ -242,6 +325,22 @@ impl TaskApp {
     /// Stop a single research goal by cancelling its active, queued, inflight,
     /// and recovering runs while leaving unrelated concurrent goals untouched.
     pub fn stop_goal(&mut self, goal: u64, cx: &mut Context<Self>) {
+        if self.server_research_mode()
+            && self
+                .store
+                .task(goal)
+                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+        {
+            if let Err(error) = self.submit_server_command(
+                "Stopping the research goal on the central server",
+                crate::server_client::ServerCommand::GoalStop { goal },
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
+            }
+            return;
+        }
         let children = self.store.research_children(goal);
         let run_ids: Vec<u64> = self
             .store
@@ -275,6 +374,21 @@ impl TaskApp {
         cx.notify();
     }
     pub fn resume_todo_batch(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            let goals: Vec<u64> = self
+                .todo_batch
+                .as_ref()
+                .map(|batch| batch.items.clone())
+                .unwrap_or_default();
+            for goal in goals {
+                let _ = self.submit_server_command(
+                    "Resuming the research goal on the central server",
+                    crate::server_client::ServerCommand::GoalStart { goal },
+                    cx,
+                );
+            }
+            return;
+        }
         self.persist_if_changed(true);
         if !self.ready_to_run(cx) {
             return;
@@ -351,6 +465,21 @@ impl TaskApp {
         self.start_pump(cx);
     }
     pub fn cancel_todo_batch(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            let goals: Vec<u64> = self
+                .todo_batch
+                .as_ref()
+                .map(|batch| batch.items.clone())
+                .unwrap_or_default();
+            for goal in goals {
+                let _ = self.submit_server_command(
+                    "Stopping the research goal on the central server",
+                    crate::server_client::ServerCommand::GoalStop { goal },
+                    cx,
+                );
+            }
+            return;
+        }
         // Detach first: cancellation callbacks must not schedule replacement work.
         let pending_runs: Vec<u64> = self
             .batch_pending_runs
@@ -421,6 +550,9 @@ impl TaskApp {
         }
     }
     pub(crate) fn advance_todo_batch(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            return;
+        }
         if self
             .todo_batch
             .as_ref()
@@ -687,6 +819,9 @@ impl TaskApp {
     /// `Attention`), and isolates errors to the owning goal without pausing
     /// unrelated concurrent goals.
     pub(crate) fn advance_active_goals(&mut self, cx: &mut Context<Self>) {
+        if self.server_research_mode() {
+            return;
+        }
         if !self.storage_error.is_empty() {
             return;
         }

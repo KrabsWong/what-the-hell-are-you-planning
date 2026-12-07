@@ -19,6 +19,7 @@ pub(crate) struct PreparedWorkspace {
     backup: Option<std::path::PathBuf>,
     live: Option<crate::persistence_live::LiveStartup>,
     remote: Option<crate::remote_storage::RemoteRuntime>,
+    server: Option<crate::server_client::ServerSession>,
 }
 pub(crate) enum WorkspaceOpenEvent {
     Progress(&'static str),
@@ -87,6 +88,53 @@ impl TaskApp {
                     backup: None,
                     live: None,
                     remote: Some(session.runtime),
+                    server: None,
+                })
+            })();
+            let _ = tx.send(WorkspaceOpenEvent::Complete(result));
+        });
+        self.start_pump(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_server_workspace_open(
+        &mut self,
+        config: crate::remote_config::RemoteConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if self.startup.workspace_pending.is_some() {
+            return;
+        }
+        self.cancel_automation_timer();
+        self.workspace_required = true;
+        self.startup.required = true;
+        self.storage_error.clear();
+        self.server_mode = true;
+        self.startup.workspace_phase = Some("Connecting to the central research server…");
+        self.startup.pending = None;
+        self.startup.checks = None;
+        let (tx, rx) = mpsc::channel();
+        self.startup.workspace_pending = Some(rx);
+        std::thread::spawn(move || {
+            let report = |phase: &'static str| {
+                let _ = tx.send(WorkspaceOpenEvent::Progress(phase));
+            };
+            let result = (|| {
+                let root = std::path::PathBuf::from(config.local_workspace_dir.trim());
+                let destination = crate::workspace::initialize_remote(&root)?;
+                let storage =
+                    crate::persistence::Storage::new(destination.join("workspace.sqlite3"));
+                let lock = storage.acquire_lock()?;
+                report("Loading managed Research and local Automations…");
+                let (session, store) = crate::server_client::ServerSession::open(config)?;
+                Ok(PreparedWorkspace {
+                    storage,
+                    lock,
+                    store: Some(store),
+                    backup: None,
+                    live: None,
+                    remote: None,
+                    server: Some(session),
                 })
             })();
             let _ = tx.send(WorkspaceOpenEvent::Complete(result));
@@ -272,6 +320,7 @@ impl TaskApp {
                     backup,
                     live,
                     remote: None,
+                    server: None,
                 })
             })();
             let _ = tx.send(WorkspaceOpenEvent::Complete(result));
@@ -301,7 +350,16 @@ impl TaskApp {
                     match result {
                         Ok(prepared) => {
                             self.startup.upgrade_backup = prepared.backup;
-                            if let Some(remote) = prepared.remote {
+                            if let Some(server) = prepared.server {
+                                self.attach_loaded_server(
+                                    prepared.storage,
+                                    prepared.lock,
+                                    prepared.store,
+                                    server,
+                                    window,
+                                    cx,
+                                );
+                            } else if let Some(remote) = prepared.remote {
                                 self.attach_loaded_remote(
                                     prepared.storage,
                                     prepared.lock,
@@ -344,6 +402,24 @@ impl TaskApp {
             || self.startup.workspace_pending.is_some()
             || !self.storage_error.is_empty()
         {
+            return;
+        }
+        if self.server_mode {
+            self.startup.paths = [
+                self.executable_input.read(cx).value().trim().to_string(),
+                self.codex_executable_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            ];
+            self.startup.checks = Some([
+                Ok("Managed by the central server".into()),
+                Ok("Managed by the central server".into()),
+            ]);
+            self.startup.pending = None;
+            self.startup.finish_initial_check(true);
+            cx.notify();
             return;
         }
         let paths = [
@@ -401,6 +477,11 @@ impl TaskApp {
         }
     }
     fn startup_ready(&self, cx: &Context<Self>) -> bool {
+        if self.server_mode {
+            return !self.workspace_required
+                && self.startup.workspace_pending.is_none()
+                && self.storage_error.is_empty();
+        }
         self.startup.ready_for(
             !self.workspace_required,
             self.executable_input.read(cx).value().trim(),
@@ -446,6 +527,86 @@ impl TaskApp {
                     cx,
                 ))
                 .into_any_element();
+        }
+        if self.server_mode {
+            let state = if !self.storage_error.is_empty() {
+                ("Needs attention", colors.danger)
+            } else if self.workspace_required {
+                ("Connecting…", colors.warning)
+            } else {
+                ("Ready", colors.success)
+            };
+            let mut view = col()
+                .id("startup-server")
+                .size_full()
+                .p_6()
+                .gap_3()
+                .bg(rgb(colors.canvas))
+                .text_color(rgb(colors.text))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(selectable("Central research server")),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(state.1))
+                                .child(selectable(state.0)),
+                        ),
+                )
+                .child(label(
+                    "Ordinary Research runs, storage and publishing are managed by the central server. Automations stay on this Mac.",
+                    cx,
+                ))
+                .child(label(
+                    "Local OpenCode and Codex installation is not required for Research in this mode.",
+                    cx,
+                ));
+            if !self.storage_error.is_empty() {
+                view = view.child(crate::views::notice(
+                    crate::views::NoticeTone::Danger,
+                    self.storage_error.clone(),
+                    cx,
+                ));
+            }
+            if let Some(root) = &self.workspace_root {
+                view = view.child(single_line_text(
+                    "startup-server-workspace",
+                    root.display().to_string(),
+                ));
+            }
+            view = view.child(
+                button("retry-server-workspace", "Retry connection").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.storage_error.clear();
+                        match crate::remote_config::RemoteConfig::load() {
+                            Ok(Some(config)) if config.is_server() => {
+                                this.server_mode = true;
+                                this.begin_server_workspace_open(config, cx)
+                            }
+                            Ok(Some(config)) if config.is_remote() => {
+                                this.begin_remote_workspace_open(config, cx)
+                            }
+                            Ok(_) => {
+                                this.storage_error =
+                                    "Central server mode is no longer configured. Update remote-config.json and restart."
+                                        .into();
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                this.storage_error = error;
+                                cx.notify();
+                            }
+                        }
+                    }),
+                ),
+            );
+            return view.into_any_element();
         }
         if self.startup.silent {
             return observed(
@@ -603,9 +764,15 @@ impl TaskApp {
                     )))
                     .when(self.workspace_required && self.workspace_root.is_some() && !self.storage_error.is_empty(), |view| view.child(
                         button("retry-workspace-upgrade", "Retry workspace preparation").on_click(cx.listener(|this,_,_,cx| {
-                            match crate::remote_config::RemoteConfig::load_remote() {
-                                Ok(Some(config)) => this.begin_remote_workspace_open(config, cx),
-                                Ok(None) => {
+                            match crate::remote_config::RemoteConfig::load() {
+                                Ok(Some(config)) if config.is_server() => {
+                                    this.server_mode = true;
+                                    this.begin_server_workspace_open(config, cx)
+                                }
+                                Ok(Some(config)) if config.is_remote() => {
+                                    this.begin_remote_workspace_open(config, cx)
+                                }
+                                Ok(_) => {
                                     if let Some(root) = &this.workspace_root {
                                         this.begin_workspace_open(crate::persistence::Storage::new(root.join("workspace/workspace.sqlite3")), cx);
                                     }

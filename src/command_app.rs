@@ -732,6 +732,21 @@ impl TaskApp {
         Ok(())
     }
 
+    pub(crate) fn attach_dispatch_admission_server(
+        &mut self,
+        session: &crate::server_client::ServerSession,
+        intent_path: std::path::PathBuf,
+    ) -> Result<(), String> {
+        self.dispatch_admission = Some(
+            crate::dispatch_admission::DispatchAdmissionAdapter::open_server(
+                &session.local_session,
+                crate::persistence_worker::WorkerOptions::default(),
+                intent_path,
+            )?,
+        );
+        Ok(())
+    }
+
     /// True while any dispatch admission, claim, acknowledgement or recovery
     /// obligation can still progress without user input. Parked work (a retained
     /// or failed worker group) needs an explicit retry, so it must not keep the

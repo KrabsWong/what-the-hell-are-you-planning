@@ -1,0 +1,625 @@
+//! HTTP + WebSocket/SSE routes for the Interface contract.
+
+use crate::{
+    attachments as attachment_store, auth,
+    engine::{ProjectMutation, TopicMutation},
+    error::ApiError,
+    events::EventsHub,
+    idempotency,
+    runtime::AppState,
+};
+use agent_runtime::opencode;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{StatusCode, header},
+    middleware,
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
+    routing::{get, patch, post, put},
+};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use planning_core::server_protocol::{
+    AgentDiscovery, CommandResponse, DiscoveryResult, SettingsUpdate,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tower_http::trace::TraceLayer;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let protected = Router::new()
+        .route("/v1/bootstrap", get(bootstrap))
+        .route("/v1/runs/{id}/body", get(run_body))
+        .route(
+            "/v1/attachments/{sha256}",
+            get(download_attachment)
+                .put(upload_attachment)
+                .head(head_attachment),
+        )
+        .route("/v1/projects", post(create_project))
+        .route(
+            "/v1/projects/{id}",
+            patch(patch_project).delete(delete_project),
+        )
+        .route("/v1/topics", post(create_topic))
+        .route("/v1/topics/{id}", patch(patch_topic).delete(delete_topic))
+        .route("/v1/topics/{id}/copy", post(copy_topic))
+        .route("/v1/topics/{id}/understand", post(understand_topic))
+        .route("/v1/topics/{id}/refine", post(refine_topic))
+        .route("/v1/topics/{id}/confirm-plan", post(confirm_plan))
+        .route("/v1/topics/{id}/approve-goals", post(approve_goals))
+        .route("/v1/tasks/{id}/start", post(start_task))
+        .route("/v1/tasks/{id}/cancel", post(cancel_task))
+        .route("/v1/tasks/{id}/retry", post(retry_task))
+        .route("/v1/tasks/{id}/regenerate-report", post(regenerate_report))
+        .route("/v1/goals/{id}/start", post(start_goal))
+        .route("/v1/goals/{id}/pause", post(pause_goal))
+        .route("/v1/goals/{id}/stop", post(stop_goal))
+        .route("/v1/goals/{id}/archive", post(archive_goal))
+        .route("/v1/publications/{id}/publish", post(publish))
+        .route("/v1/notifications/{id}/retry", post(retry_notification))
+        .route("/v1/settings", put(settings))
+        .route("/v1/agents/discover", post(discover_agents))
+        .route("/v1/events", get(events))
+        // Authentication is the outer layer so an unauthenticated request can
+        // never reach the idempotency cache (and therefore cannot replay a
+        // cached mutating response without a valid bearer token).
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            idempotency::middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_bearer,
+        ));
+
+    Router::new()
+        .route("/v1/health", get(health))
+        .merge(protected)
+        .layer(DefaultBodyLimit::max(
+            attachment_store::MAX_BYTES as usize + 1024 * 1024,
+        ))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let engine = state.engine()?;
+    Ok(Json(
+        serde_json::to_value(engine.health())
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+    ))
+}
+
+async fn bootstrap(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let engine = state.engine()?;
+    let response = engine.bootstrap_result();
+    Ok(Json(
+        serde_json::to_value(response).map_err(|error| ApiError::internal(error.to_string()))?,
+    ))
+}
+
+async fn run_body(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let engine = state.engine()?;
+    let response = engine.run_body(id)?;
+    Ok(Json(
+        serde_json::to_value(response).map_err(|error| ApiError::internal(error.to_string()))?,
+    ))
+}
+
+async fn head_attachment(
+    State(state): State<Arc<AppState>>,
+    Path(sha): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let exists = attachment_store::exists(&state.config.data_dir, &sha)?;
+    Ok(if exists {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+async fn upload_attachment(
+    State(state): State<Arc<AppState>>,
+    Path(sha): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    attachment_store::write(&state.config.data_dir, &sha, &body)?;
+    Ok(Json(json!({
+        "sha256": sha,
+        "size": body.len(),
+    })))
+}
+
+async fn download_attachment(
+    State(state): State<Arc<AppState>>,
+    Path(sha): Path<String>,
+) -> Result<Response, ApiError> {
+    let bytes = attachment_store::read(&state.config.data_dir, &sha)?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct CreateProject {
+    name: String,
+    #[serde(default)]
+    directory: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PatchProject {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    research_brief: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CreateProject>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let (id, directory) = engine.create_project(&state.hub, input.name, input.directory)?;
+    Ok(Json(engine.command_response(json!({
+        "project_id": id,
+        "directory": directory,
+    }))))
+}
+
+async fn patch_project(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<PatchProject>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.patch_project(
+        &state.hub,
+        id,
+        ProjectMutation {
+            name: input.name,
+            directory: input.directory,
+            research_brief: input.research_brief,
+        },
+    )?;
+    Ok(Json(engine.command_response(json!({ "project_id": id }))))
+}
+
+async fn delete_project(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.delete_project(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "project_id": id }))))
+}
+
+#[derive(Deserialize)]
+struct CreateTopic {
+    project_id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct PatchTopic {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CopyTopic {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn create_topic(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CreateTopic>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let id = engine.create_topic(&state.hub, input.project_id, input.name)?;
+    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+}
+
+async fn patch_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<PatchTopic>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.patch_topic(
+        &state.hub,
+        id,
+        TopicMutation {
+            name: input.name,
+            archived: input.archived,
+        },
+    )?;
+    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+}
+
+async fn copy_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<CopyTopic>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let copy = engine.copy_topic(&state.hub, id, input.name)?;
+    Ok(Json(engine.command_response(json!({ "topic_id": copy }))))
+}
+
+async fn delete_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.delete_topic(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+}
+
+#[derive(Deserialize, Default)]
+struct UnderstandRequest {
+    #[serde(default)]
+    input: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RefineRequest {
+    feedback: String,
+}
+
+async fn understand_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<UnderstandRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.understand_topic(&state.hub, id, input.input)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+async fn refine_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<RefineRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.refine_topic(&state.hub, id, input.feedback)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+async fn confirm_plan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.confirm_plan(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+async fn approve_goals(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let goals = engine.approve_goals(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "goal_ids": goals }))))
+}
+
+async fn start_task(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.start_task(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+async fn cancel_task(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.cancel_task(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "task_id": id }))))
+}
+
+async fn retry_task(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.retry_task(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+#[derive(Deserialize, Default)]
+struct RegenerateRequest {
+    #[serde(default)]
+    run_id: Option<u64>,
+    #[serde(default)]
+    style: Option<String>,
+}
+
+async fn regenerate_report(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<RegenerateRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let run_id = engine.regenerate_report(&state.hub, id, input.run_id, input.style)?;
+    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+async fn start_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.start_goal(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+}
+
+async fn pause_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.pause_goal(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+}
+
+async fn stop_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.stop_goal(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+}
+
+async fn archive_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.archive_goal(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+}
+
+async fn publish(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let publication = engine.publication_for_retry(&state.hub, &id)?;
+    drop(engine);
+    let state_for_thread = state.clone();
+    let hub = state.hub.clone();
+    let publication_id = id.clone();
+    std::thread::Builder::new()
+        .name(format!("publish-{id}"))
+        .spawn(move || {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let outcome = agent_runtime::report_publish::publish(
+                state_for_thread.config.report_git_dir(),
+                publication,
+                &tx,
+            );
+            if let Ok(mut engine) = state_for_thread.engine.lock() {
+                let _ = engine.finish_publication(&hub, &publication_id, outcome);
+            }
+        })
+        .map_err(|error| ApiError::internal(format!("Cannot start publisher: {error}")))?;
+    let engine = state.engine()?;
+    Ok(Json(
+        engine.command_response(json!({ "publication_id": id })),
+    ))
+}
+
+async fn retry_notification(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.notification_for_retry(&state.hub, &id)?;
+    Ok(Json(
+        engine.command_response(json!({ "notification_id": id })),
+    ))
+}
+
+async fn settings(
+    State(state): State<Arc<AppState>>,
+    Json(update): Json<SettingsUpdate>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    let result = engine.apply_settings(&state.hub, update)?;
+    Ok(Json(engine.command_response(result)))
+}
+
+async fn discover_agents(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let (opencode_path, codex_path, directory) = {
+        let engine = state.engine()?;
+        engine.discovery_paths()
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let opencode = match opencode::discover(std::path::Path::new(&opencode_path), &directory) {
+            Ok((version, models)) => DiscoveryResult {
+                available: true,
+                version,
+                models,
+                status: "Ready".into(),
+            },
+            Err(error) => DiscoveryResult {
+                available: false,
+                version: String::new(),
+                models: vec![],
+                status: error,
+            },
+        };
+        let codex = match agent_runtime::codex::discover(std::path::Path::new(&codex_path)) {
+            Ok(discovery) => DiscoveryResult {
+                available: true,
+                version: discovery.version,
+                models: discovery.models,
+                status: discovery.status,
+            },
+            Err(error) => DiscoveryResult {
+                available: false,
+                version: String::new(),
+                models: vec![],
+                status: error,
+            },
+        };
+        AgentDiscovery { opencode, codex }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Discovery task failed: {error}")))?;
+    state.hub.agent_discovery(result.clone());
+    let engine = state.engine()?;
+    Ok(Json(engine.command_response(
+        serde_json::to_value(result).map_err(|error| ApiError::internal(error.to_string()))?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    since_rev: u64,
+}
+
+async fn events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EventsQuery>,
+    request: axum::extract::Request,
+) -> Response {
+    let wants_websocket = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if wants_websocket {
+        let (mut parts, _body) = request.into_parts();
+        if let Ok(ws) = <WebSocketUpgrade as axum::extract::FromRequestParts<Arc<AppState>>>::from_request_parts(&mut parts, &state).await
+        {
+            let live = state.hub.subscribe();
+            let replay = state.hub.replay_since(query.since_rev);
+            return ws.on_upgrade(move |socket| websocket_loop(socket, replay, live));
+        }
+    }
+    sse_response(&state.hub, query.since_rev)
+}
+
+async fn websocket_loop(
+    socket: WebSocket,
+    replay: Vec<planning_core::server_protocol::ServerEvent>,
+    mut live: tokio::sync::broadcast::Receiver<planning_core::server_protocol::ServerEvent>,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut last_rev = replay
+        .iter()
+        .filter_map(|event| match event {
+            planning_core::server_protocol::ServerEvent::StorePatched(patch) => {
+                Some(patch.server_rev)
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    for event in replay {
+        let Ok(text) = serde_json::to_string(&event) else {
+            continue;
+        };
+        if sender.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            event = live.recv() => {
+                let Ok(event) = event else { break };
+                if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event
+                    && patch.server_rev <= last_rev
+                {
+                    continue;
+                }
+                if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event {
+                    last_rev = patch.server_rev;
+                }
+                let Ok(text) = serde_json::to_string(&event) else { continue };
+                if sender.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = sender.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+fn sse_response(hub: &Arc<EventsHub>, since_rev: u64) -> Response {
+    let live = hub.subscribe();
+    let replay = hub.replay_since(since_rev);
+    let (tx, rx) = mpsc::channel::<planning_core::server_protocol::ServerEvent>(256);
+    tokio::spawn(async move {
+        for event in replay {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+        let mut live = live;
+        loop {
+            match live.recv().await {
+                Ok(event) => {
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let stream = ReceiverStream::new(rx).map(|event| {
+        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
+        Ok::<_, Infallible>(SseEvent::default().data(data))
+    });
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}

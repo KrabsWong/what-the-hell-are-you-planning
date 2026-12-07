@@ -1,3 +1,4 @@
+use crate::execution_status::ExecutionStatusUi;
 use gpui_kit::{AssetSource, Result, SharedString, assets};
 use std::borrow::Cow;
 // Embed application icons in debug builds too; the default bundle reads from disk.

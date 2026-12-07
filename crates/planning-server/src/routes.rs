@@ -2,11 +2,13 @@
 
 use crate::{
     attachments as attachment_store, auth,
+    config::TelegramMode,
     engine::{ProjectMutation, TopicMutation},
     error::ApiError,
     events::EventsHub,
     idempotency,
     runtime::AppState,
+    telegram::{TelegramUpdate, secrets_match},
 };
 use agent_runtime::opencode;
 use axum::{
@@ -16,7 +18,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware,
     response::{
         IntoResponse, Response,
@@ -83,14 +85,50 @@ pub fn router(state: Arc<AppState>) -> Router {
             auth::require_bearer,
         ));
 
+    let mut public = Router::new().route("/v1/health", get(health));
+    if state.config.telegram.enabled && state.config.telegram.mode == TelegramMode::Webhook {
+        public = public.route("/v1/telegram/webhook", post(telegram_webhook));
+    }
+
     Router::new()
-        .route("/v1/health", get(health))
+        .merge(public)
         .merge(protected)
         .layer(DefaultBodyLimit::max(
             attachment_store::MAX_BYTES as usize + 1024 * 1024,
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Telegram webhook ingress. Exempt from bearer auth because Telegram cannot
+/// send it; authenticated instead by the constant-time secret header.
+async fn telegram_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if !state.config.telegram.enabled || state.config.telegram.mode != TelegramMode::Webhook {
+        return Err(ApiError::not_found("Telegram webhook is not enabled."));
+    }
+    let Some(bot) = state.telegram.get().cloned() else {
+        return Err(ApiError::internal("Telegram worker is not running."));
+    };
+    let expected = state
+        .config
+        .telegram
+        .webhook_secret()
+        .map_err(ApiError::internal)?;
+    let provided = headers
+        .get("X-Telegram-Bot-Api-Secret-Token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !secrets_match(&expected, provided) {
+        return Err(ApiError::unauthorized("Invalid Telegram webhook secret."));
+    }
+    let update: TelegramUpdate = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::invalid(format!("Invalid Telegram update: {error}")))?;
+    bot.handle_update(update).await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {

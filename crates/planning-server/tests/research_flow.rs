@@ -134,6 +134,7 @@ impl Harness {
             default_model: Some("fixture/model".into()),
             default_agent: Some("OpenCode".into()),
             auth_token_value: Some(token.clone()),
+            telegram: Default::default(),
         };
         Self {
             _dir: dir,

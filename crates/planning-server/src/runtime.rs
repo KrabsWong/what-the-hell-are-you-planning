@@ -6,11 +6,12 @@ use crate::{
     error::ApiError,
     events::EventsHub,
     idempotency::IdempotencyCache,
+    telegram::{ReqwestTelegramApi, TelegramApi, TelegramBot, TelegramWorker},
 };
 use agent_runtime::{notification as notification_runtime, report_publish as publish_runtime};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -24,6 +25,9 @@ pub struct AppState {
     pub hub: Arc<EventsHub>,
     pub engine: Arc<Mutex<Engine>>,
     pub idempotency: Arc<Mutex<IdempotencyCache>>,
+    /// Set during boot when `telegram.enabled` is true. The webhook route uses
+    /// it to feed updates; polling mode uses it through [`TelegramWorker`].
+    pub telegram: OnceLock<Arc<TelegramBot>>,
 }
 
 impl AppState {
@@ -59,21 +63,61 @@ impl Drop for WorkerGuard {
 pub struct ServerRuntime {
     pub state: Arc<AppState>,
     _worker: WorkerGuard,
+    _telegram: Option<TelegramWorker>,
 }
 
 impl ServerRuntime {
     pub fn boot(config: ServerConfig) -> Result<Self, String> {
+        Self::boot_with_telegram_api(config, None)
+    }
+
+    /// Boot with an optional transport override. Integration tests inject a
+    /// deterministic [`TelegramApi`] while the binary always builds the real
+    /// Bot API client from [`ServerConfig::telegram`].
+    pub fn boot_with_telegram_api(
+        config: ServerConfig,
+        telegram_api: Option<Arc<dyn TelegramApi>>,
+    ) -> Result<Self, String> {
         let token = config.auth_token()?;
         let hub = Arc::new(EventsHub::new());
         let engine = Engine::boot(config.clone(), &hub).map_err(|error| error.error)?;
+        let engine = Arc::new(Mutex::new(engine));
         let hub_for_worker = hub.clone();
+        let telegram_mode = config.telegram.mode;
+        let telegram_enabled = config.telegram.enabled;
+        let telegram_bot = if telegram_enabled {
+            let api: Arc<dyn TelegramApi> = match telegram_api {
+                Some(api) => api,
+                None => Arc::new(ReqwestTelegramApi::new(&config.telegram)?),
+            };
+            Some(Arc::new(TelegramBot::new(
+                api,
+                config.telegram.clone(),
+                engine.clone(),
+                hub.clone(),
+                config.data_dir.clone(),
+            )?))
+        } else {
+            None
+        };
         let state = Arc::new(AppState {
             config: Arc::new(config),
             token: Arc::new(token),
             hub: hub.clone(),
-            engine: Arc::new(Mutex::new(engine)),
+            engine,
             idempotency: Arc::new(Mutex::new(IdempotencyCache::new())),
+            telegram: OnceLock::new(),
         });
+        if let Some(bot) = telegram_bot.as_ref() {
+            let _ = state.telegram.set(bot.clone());
+        }
+        let telegram_worker = match telegram_bot {
+            Some(bot) => Some(
+                TelegramWorker::start(bot, telegram_mode)
+                    .map_err(|error| format!("Cannot start Telegram worker: {error}"))?,
+            ),
+            None => None,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_state = state.clone();
         let worker_stop = stop.clone();
@@ -87,6 +131,7 @@ impl ServerRuntime {
                 stop,
                 handle: Some(handle),
             },
+            _telegram: telegram_worker,
         })
     }
 

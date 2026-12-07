@@ -13,11 +13,17 @@ pub mod events;
 pub mod idempotency;
 pub mod routes;
 pub mod runtime;
+pub mod telegram;
 
 pub use config::ServerConfig;
 pub use error::ApiError;
 pub use events::EventsHub;
 pub use runtime::{AppState, ServerRuntime};
+pub use telegram::{
+    InlineButton, InlineKeyboardMarkup, ReqwestTelegramApi, TelegramApi, TelegramBot,
+    TelegramCallbackQuery, TelegramChat, TelegramFile, TelegramMessage, TelegramPhotoSize,
+    TelegramState, TelegramUpdate, TelegramUser, TelegramWorker,
+};
 
 use axum::Router;
 use std::sync::Arc;

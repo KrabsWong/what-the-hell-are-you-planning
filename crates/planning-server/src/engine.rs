@@ -194,6 +194,7 @@ impl Engine {
                 .is_ok()
                 && !self.store.report_publishing().repository.trim().is_empty(),
             notifications_configured: notification_runtime::load_credentials().is_ok(),
+            telegram_enabled: self.config.telegram.enabled,
         }
     }
 

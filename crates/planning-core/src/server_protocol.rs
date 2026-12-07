@@ -27,6 +27,8 @@ pub struct ServerCapabilities {
     pub search_gateway_configured: bool,
     pub publishing_configured: bool,
     pub notifications_configured: bool,
+    #[serde(default)]
+    pub telegram_enabled: bool,
 }
 
 /// Response to `GET /v1/bootstrap`.

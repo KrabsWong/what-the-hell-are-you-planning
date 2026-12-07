@@ -9,6 +9,126 @@ use std::{
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
 pub const DEFAULT_AUTH_TOKEN_ENV: &str = "PLANNING_SERVER_TOKEN";
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 3;
+pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+pub const DEFAULT_TELEGRAM_BOT_TOKEN_ENV: &str = "TELEGRAM_BOT_TOKEN";
+pub const DEFAULT_TELEGRAM_WEBHOOK_SECRET_ENV: &str = "TELEGRAM_WEBHOOK_SECRET";
+pub const DEFAULT_TELEGRAM_PROJECT_NAME: &str = "Telegram Research";
+
+/// How the Telegram adapter receives updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TelegramMode {
+    /// Long polling via `getUpdates`; requires no inbound port.
+    #[default]
+    Polling,
+    /// Secret-verified `POST /v1/telegram/webhook`.
+    Webhook,
+}
+
+impl TelegramMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Polling => "polling",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "polling" => Ok(Self::Polling),
+            "webhook" => Ok(Self::Webhook),
+            other => Err(format!(
+                "telegram.mode must be \"polling\" or \"webhook\", not {other:?}"
+            )),
+        }
+    }
+}
+
+/// Telegram Bot integration. Disabled by default so existing deployments keep
+/// running unchanged until an operator opts in.
+#[derive(Clone, Debug)]
+pub struct TelegramConfig {
+    pub enabled: bool,
+    pub mode: TelegramMode,
+    pub bot_token_env: String,
+    pub webhook_secret_env: String,
+    /// Strict operator allowlist. Every incoming chat must match one entry.
+    pub allowed_chat_ids: Vec<i64>,
+    /// Project created on demand for chat-first research.
+    pub default_project_name: String,
+    /// Push milestones for desktop-initiated topics to every allowed chat.
+    pub notify_all_topics: bool,
+    /// Overridable for local mock servers and tests.
+    pub api_base_url: String,
+    /// Programmatic secret overrides used by tests and embedders.
+    pub bot_token_value: Option<String>,
+    pub webhook_secret_value: Option<String>,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: TelegramMode::Polling,
+            bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.into(),
+            webhook_secret_env: DEFAULT_TELEGRAM_WEBHOOK_SECRET_ENV.into(),
+            allowed_chat_ids: vec![],
+            default_project_name: DEFAULT_TELEGRAM_PROJECT_NAME.into(),
+            notify_all_topics: false,
+            api_base_url: DEFAULT_TELEGRAM_API_BASE_URL.into(),
+            bot_token_value: None,
+            webhook_secret_value: None,
+        }
+    }
+}
+
+impl TelegramConfig {
+    pub fn bot_token(&self) -> Result<String, String> {
+        resolve_secret(self.bot_token_value.as_deref(), &self.bot_token_env)
+    }
+
+    pub fn webhook_secret(&self) -> Result<String, String> {
+        resolve_secret(
+            self.webhook_secret_value.as_deref(),
+            &self.webhook_secret_env,
+        )
+    }
+
+    /// Reject configurations that would run an open or unusable bot.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.allowed_chat_ids.is_empty() {
+            return Err(
+                "telegram.allowed_chat_ids must list at least one chat when telegram is enabled."
+                    .into(),
+            );
+        }
+        if self.default_project_name.trim().is_empty() {
+            return Err("telegram.default_project_name must not be empty.".into());
+        }
+        if self.api_base_url.trim().is_empty() {
+            return Err("telegram.api_base_url must not be empty.".into());
+        }
+        self.bot_token()?;
+        if self.mode == TelegramMode::Webhook {
+            self.webhook_secret()?;
+        }
+        Ok(())
+    }
+}
+
+fn resolve_secret(value: Option<&str>, env_name: &str) -> Result<String, String> {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok(value.to_string());
+    }
+    let value = env::var(env_name).map_err(|_| format!("{env_name} is not set"))?;
+    if value.trim().is_empty() {
+        return Err(format!("{env_name} is empty"));
+    }
+    Ok(value)
+}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -28,6 +148,7 @@ pub struct ServerConfig {
     /// bearer token from `auth_token_env`; tests and embedders can inject one
     /// without mutating process-wide environment variables.
     pub auth_token_value: Option<String>,
+    pub telegram: TelegramConfig,
 }
 
 impl Default for ServerConfig {
@@ -43,6 +164,7 @@ impl Default for ServerConfig {
             default_model: None,
             default_agent: None,
             auth_token_value: None,
+            telegram: TelegramConfig::default(),
         }
     }
 }
@@ -59,6 +181,20 @@ struct FileConfig {
     max_concurrent_runs: Option<usize>,
     default_model: Option<String>,
     default_agent: Option<String>,
+    telegram: Option<FileTelegramConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileTelegramConfig {
+    enabled: Option<bool>,
+    mode: Option<TelegramMode>,
+    bot_token_env: Option<String>,
+    webhook_secret_env: Option<String>,
+    allowed_chat_ids: Option<Vec<i64>>,
+    default_project_name: Option<String>,
+    notify_all_topics: Option<bool>,
+    api_base_url: Option<String>,
 }
 
 impl ServerConfig {
@@ -83,7 +219,7 @@ impl ServerConfig {
                 config.data_dir = parent.join(&config.data_dir);
             }
         }
-        config.apply_env();
+        config.apply_env()?;
         config.normalize()?;
         Ok(config)
     }
@@ -116,9 +252,35 @@ impl ServerConfig {
         if file.default_agent.is_some() {
             self.default_agent = file.default_agent;
         }
+        if let Some(telegram) = file.telegram {
+            if let Some(value) = telegram.enabled {
+                self.telegram.enabled = value;
+            }
+            if let Some(value) = telegram.mode {
+                self.telegram.mode = value;
+            }
+            if let Some(value) = telegram.bot_token_env {
+                self.telegram.bot_token_env = value;
+            }
+            if let Some(value) = telegram.webhook_secret_env {
+                self.telegram.webhook_secret_env = value;
+            }
+            if let Some(value) = telegram.allowed_chat_ids {
+                self.telegram.allowed_chat_ids = value;
+            }
+            if let Some(value) = telegram.default_project_name {
+                self.telegram.default_project_name = value;
+            }
+            if let Some(value) = telegram.notify_all_topics {
+                self.telegram.notify_all_topics = value;
+            }
+            if let Some(value) = telegram.api_base_url {
+                self.telegram.api_base_url = value;
+            }
+        }
     }
 
-    fn apply_env(&mut self) {
+    fn apply_env(&mut self) -> Result<(), String> {
         if let Ok(value) = env::var("PLANNING_SERVER_LISTEN") {
             self.listen_addr = value;
         }
@@ -134,6 +296,32 @@ impl ServerConfig {
         if let Ok(value) = env::var("PLANNING_CODEX_PATH") {
             self.codex_path = value;
         }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_ENABLED") {
+            self.telegram.enabled = parse_bool("PLANNING_TELEGRAM_ENABLED", &value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_MODE") {
+            self.telegram.mode = TelegramMode::parse(&value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_BOT_TOKEN_ENV") {
+            self.telegram.bot_token_env = value;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_WEBHOOK_SECRET_ENV") {
+            self.telegram.webhook_secret_env = value;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_ALLOWED_CHAT_IDS") {
+            self.telegram.allowed_chat_ids = parse_chat_ids(&value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_DEFAULT_PROJECT_NAME") {
+            self.telegram.default_project_name = value;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_NOTIFY_ALL_TOPICS") {
+            self.telegram.notify_all_topics =
+                parse_bool("PLANNING_TELEGRAM_NOTIFY_ALL_TOPICS", &value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_TELEGRAM_API_BASE_URL") {
+            self.telegram.api_base_url = value;
+        }
+        Ok(())
     }
 
     fn normalize(&mut self) -> Result<(), String> {
@@ -157,6 +345,10 @@ impl ServerConfig {
                 .map_err(|error| format!("cannot resolve working directory: {error}"))?
                 .join(&self.data_dir);
         }
+        self.telegram.api_base_url = self.telegram.api_base_url.trim_end_matches('/').to_string();
+        self.telegram.allowed_chat_ids.sort_unstable();
+        self.telegram.allowed_chat_ids.dedup();
+        self.telegram.validate()?;
         Ok(())
     }
 
@@ -200,6 +392,10 @@ impl ServerConfig {
         self.data_dir.join("workspace.sqlite3")
     }
 
+    pub fn telegram_state_path(&self) -> PathBuf {
+        self.data_dir.join("telegram-state.json")
+    }
+
     /// Server-managed project directory. Only paths produced by this function
     /// are eligible for cleanup when a project is deleted.
     pub fn project_directory(&self, project_id: u64) -> PathBuf {
@@ -215,6 +411,29 @@ impl ServerConfig {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == format!("project-{project_id}"))
     }
+}
+
+fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("{name} must be true or false, not {other:?}")),
+    }
+}
+
+fn parse_chat_ids(value: &str) -> Result<Vec<i64>, String> {
+    let mut ids = Vec::new();
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        ids.push(
+            item.parse::<i64>()
+                .map_err(|_| format!("invalid Telegram chat id {item:?}"))?,
+        );
+    }
+    Ok(ids)
 }
 
 fn cli_config_path() -> Option<PathBuf> {
@@ -286,5 +505,78 @@ default_model = "fixture/model"
             planning_core::scheduler::MAX_CONCURRENT_RUNS
         );
         assert_eq!(config.default_model.as_deref(), Some("fixture/model"));
+        assert!(!config.telegram.enabled);
+    }
+
+    #[test]
+    fn toml_telegram_section_maps_every_field() {
+        let file: FileConfig = toml::from_str(
+            r#"
+[telegram]
+enabled = true
+mode = "webhook"
+bot_token_env = "CUSTOM_BOT_TOKEN"
+webhook_secret_env = "CUSTOM_WEBHOOK_SECRET"
+allowed_chat_ids = [42, -100123]
+default_project_name = "Chat Research"
+notify_all_topics = true
+api_base_url = "http://127.0.0.1:9/"
+"#,
+        )
+        .unwrap();
+        let mut config = ServerConfig::default();
+        config.telegram.bot_token_value = Some("fixture-token".into());
+        config.telegram.webhook_secret_value = Some("fixture-secret".into());
+        config.apply_file(file);
+        assert!(config.telegram.enabled);
+        assert_eq!(config.telegram.mode, TelegramMode::Webhook);
+        assert_eq!(config.telegram.bot_token_env, "CUSTOM_BOT_TOKEN");
+        assert_eq!(config.telegram.webhook_secret_env, "CUSTOM_WEBHOOK_SECRET");
+        assert_eq!(config.telegram.allowed_chat_ids, vec![42, -100123]);
+        assert_eq!(config.telegram.default_project_name, "Chat Research");
+        assert!(config.telegram.notify_all_topics);
+        assert_eq!(config.telegram.api_base_url, "http://127.0.0.1:9/");
+        config.telegram.validate().unwrap();
+    }
+
+    #[test]
+    fn telegram_validation_rejects_open_or_unusable_bots() {
+        let mut config = TelegramConfig {
+            enabled: true,
+            ..TelegramConfig::default()
+        };
+        assert!(config.validate().unwrap_err().contains("allowed_chat_ids"));
+
+        config.allowed_chat_ids = vec![42];
+        config.bot_token_env = "PLANNING_TEST_MISSING_BOT_TOKEN".into();
+        assert!(config.validate().unwrap_err().contains("BOT_TOKEN"));
+
+        config.bot_token_value = Some("fixture-token".into());
+        config.mode = TelegramMode::Webhook;
+        config.webhook_secret_env = "PLANNING_TEST_MISSING_WEBHOOK_SECRET".into();
+        assert!(config.validate().unwrap_err().contains("WEBHOOK_SECRET"));
+
+        config.webhook_secret_value = Some("fixture-secret".into());
+        config.validate().unwrap();
+
+        let disabled = TelegramConfig::default();
+        disabled.validate().unwrap();
+    }
+
+    #[test]
+    fn telegram_env_parsers_are_strict() {
+        assert!(parse_bool("TEST", "YES").unwrap());
+        assert!(!parse_bool("TEST", "0").unwrap());
+        assert!(parse_bool("TEST", "sometimes").is_err());
+        assert_eq!(
+            parse_chat_ids("42, -100123 ,,7").unwrap(),
+            vec![42, -100123, 7]
+        );
+        assert!(parse_chat_ids("not-a-number").is_err());
+        assert_eq!(
+            TelegramMode::parse("POLLING").unwrap(),
+            TelegramMode::Polling
+        );
+        assert!(TelegramMode::parse("carrier-pigeon").is_err());
     }
 }

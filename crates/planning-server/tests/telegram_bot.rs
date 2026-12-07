@@ -461,14 +461,54 @@ fn table_rows<'a>(snapshot: &'a Value, table: &str) -> &'a [Value] {
 }
 
 fn callback_for(message: &SentMessage, prefix: &str) -> Option<String> {
-    let keyboard = message.keyboard.as_ref()?;
-    keyboard["inline_keyboard"]
-        .as_array()?
-        .iter()
-        .flat_map(|row| row.as_array().into_iter().flatten())
-        .filter_map(|button| button["callback_data"].as_str())
+    callbacks(message)
+        .into_iter()
         .find(|data| data.starts_with(prefix))
-        .map(str::to_string)
+}
+
+fn callbacks(message: &SentMessage) -> Vec<String> {
+    message
+        .keyboard
+        .as_ref()
+        .and_then(|keyboard| keyboard["inline_keyboard"].as_array())
+        .map(|rows| {
+            rows.iter()
+                .flat_map(|row| row.as_array().into_iter().flatten())
+                .filter_map(|button| button["callback_data"].as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn seed_publication(harness: &Harness, topic_id: u64) -> String {
+    let runtime = harness.runtime.as_ref().unwrap();
+    let publication = planning_core::report_publish::Publication {
+        id: "fixture-telegram-report".into(),
+        topic: topic_id,
+        fingerprint: "fixture-fingerprint".into(),
+        config: planning_core::report_publish::PublishingConfig {
+            repository: "fixture/reports".into(),
+            branch: "main".into(),
+            base_url: "https://report.example.test".into(),
+            automatic: false,
+        },
+        title: "Telegram fixture report".into(),
+        markdown: "# Telegram fixture report".into(),
+        status: "Online".into(),
+        commit: Some("fixture-commit".into()),
+        message: String::new(),
+        path_prefix: String::new(),
+    };
+    let url = publication.url();
+    runtime
+        .state
+        .engine
+        .lock()
+        .unwrap()
+        .seed_publication(&runtime.state.hub, publication)
+        .unwrap();
+    url
 }
 
 #[tokio::test]
@@ -584,7 +624,66 @@ async fn telegram_bot_drives_research_and_survives_restart() {
     assert_eq!(document.chat_id, ALLOWED_CHAT);
     assert!(String::from_utf8_lossy(&document.bytes).contains("Fixture telegram evidence"));
 
-    // 7. Chat-to-topic bindings survive a restart.
+    // 7. Drill-down browsing: /projects lists topics with quick-open buttons.
+    let publication_url = seed_publication(&harness, topic_id);
+    mock.push_text(ALLOWED_CHAT, "/projects");
+    let projects = harness
+        .wait_for_message("projects listing", |message| {
+            message.text.contains("Projects")
+                && callbacks(message)
+                    .iter()
+                    .any(|data| data == &format!("topic:{topic_id}"))
+        })
+        .await;
+    assert!(
+        projects.text.contains("Analyze Q4 cloud GPU spot pricing"),
+        "topic name missing from {projects:?}"
+    );
+    assert!(
+        projects.text.contains(&format!("#{topic_id}")),
+        "topic id missing from {projects:?}"
+    );
+    assert!(
+        projects.text.contains("published"),
+        "publication status missing from {projects:?}"
+    );
+
+    // 8. Selecting the topic shows publication + reports and report buttons.
+    mock.push_callback(ALLOWED_CHAT, &format!("topic:{topic_id}"));
+    let overview = harness
+        .wait_for_message("topic overview", |message| {
+            message.text.starts_with("Active topic:") && message.text.contains(&publication_url)
+        })
+        .await;
+    assert!(overview.text.contains("Publication"));
+    assert!(overview.text.contains("Online"));
+    assert!(overview.text.contains("Completed reports"));
+    assert!(
+        overview.text.contains(&format!("#{report_run}")),
+        "completed run missing from {overview:?}"
+    );
+    assert!(
+        callbacks(&overview)
+            .iter()
+            .any(|data| data == &format!("report:{report_run}")),
+        "report button missing from {overview:?}"
+    );
+
+    // 9. Opening the report repeats the delivery URL before the report body.
+    mock.push_callback(ALLOWED_CHAT, &format!("report:{report_run}"));
+    let delivery = harness
+        .wait_for_message("report delivery header", |message| {
+            message.text.contains("Publication:") && message.text.contains(&publication_url)
+        })
+        .await;
+    assert!(
+        delivery
+            .text
+            .contains(&format!("Report for run #{report_run}"))
+    );
+    assert!(delivery.text.contains("Telegram fixture report"));
+
+    // 10. Chat-to-topic bindings survive a restart.
     let before_restart = harness.bootstrap().await;
     assert!(
         table_rows(&before_restart, "topics")

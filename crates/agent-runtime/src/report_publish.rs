@@ -18,7 +18,6 @@ pub fn validate_config(config: &PublishingConfig) -> Result<(), String> {
     Ok(())
 }
 use planning_core::domain::Store;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Read, sync::mpsc};
 

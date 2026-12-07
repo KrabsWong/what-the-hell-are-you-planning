@@ -12,8 +12,9 @@ use crate::{
     error::ApiError,
     events::EventsHub,
 };
+use agent_runtime::report_publish::current_publication_index;
 use planning_core::{
-    domain::{ProjectKind, Stage, Store},
+    domain::{ProjectKind, Stage, Store, Topic},
     research::ResearchKind,
     server_protocol::ServerEvent,
 };
@@ -39,6 +40,17 @@ const STATE_FILE: &str = "telegram-state.json";
 const POLL_TIMEOUT_SECONDS: u64 = 30;
 const MAX_TRACKED_MESSAGES: usize = 512;
 const MAX_TRACKED_MILESTONES: usize = 8_192;
+
+/// Drill-down listings keep the message under [`MAX_MESSAGE_CHARS`] without
+/// dropping whole projects, so each project gets a bounded block of lines.
+const MAX_TOPICS_PER_PROJECT_TEXT: usize = 8;
+const MAX_TOPICS_PER_PROJECT_BUTTONS: usize = 6;
+const MAX_PROJECT_BUTTONS: usize = 12;
+const MAX_TOPIC_BUTTONS: usize = 36;
+const MAX_REPORTS_PER_TOPIC: usize = 8;
+/// Telegram rejects button labels above 64 bytes; stay well below that.
+const MAX_BUTTON_LABEL_CHARS: usize = 40;
+const MAX_LIST_NAME_CHARS: usize = 64;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -553,6 +565,100 @@ impl Milestone {
     }
 }
 
+/// Publication metadata rendered in browse and report replies.
+#[derive(Clone, Debug)]
+struct PublicationView {
+    title: String,
+    status: String,
+    url: String,
+}
+
+/// A succeeded run the operator can request as a report.
+#[derive(Clone, Debug)]
+struct ReportView {
+    run_id: u64,
+    title: String,
+}
+
+/// Everything the bot needs to describe one topic: its latest publication,
+/// completed reports, and the latest run status when no report exists yet.
+#[derive(Clone, Debug)]
+struct TopicView {
+    id: u64,
+    name: String,
+    publication: Option<PublicationView>,
+    reports: Vec<ReportView>,
+    latest_status: Option<String>,
+}
+
+impl TopicView {
+    fn status_label(&self) -> String {
+        if let Some(publication) = &self.publication {
+            format!("published · {}", publication.status)
+        } else if !self.reports.is_empty() {
+            format!("{} report(s) ready", self.reports.len())
+        } else if let Some(status) = &self.latest_status {
+            format!("latest run {status} · no report yet")
+        } else {
+            "no runs yet".into()
+        }
+    }
+}
+
+fn publication_view(store: &Store, topic: u64) -> Option<PublicationView> {
+    let index = current_publication_index(store.publications(), topic)?;
+    let publication = &store.publications()[index];
+    Some(PublicationView {
+        title: publication.title.clone(),
+        status: publication.status.clone(),
+        url: publication.url(),
+    })
+}
+
+fn topic_view(store: &Store, topic: &Topic) -> TopicView {
+    let mut reports: Vec<ReportView> = store
+        .runs()
+        .iter()
+        .rev()
+        .filter(|run| run.status == "Succeeded" && run.project_plan.is_none())
+        .filter(|run| {
+            store
+                .task_topic(run.task_id)
+                .is_some_and(|task_topic| task_topic.id == topic.id)
+        })
+        .map(|run| ReportView {
+            run_id: run.id,
+            title: if run.task_title.trim().is_empty() {
+                store
+                    .task(run.task_id)
+                    .map(|task| task.title.clone())
+                    .unwrap_or_else(|| format!("Run #{}", run.id))
+            } else {
+                run.task_title.clone()
+            },
+        })
+        .collect();
+    reports.truncate(MAX_REPORTS_PER_TOPIC);
+    let latest_status = store
+        .runs()
+        .iter()
+        .rev()
+        .filter(|run| run.project_plan.is_none())
+        .find(|run| {
+            store
+                .task_topic(run.task_id)
+                .is_some_and(|task_topic| task_topic.id == topic.id)
+        })
+        .map(|run| run.status.clone());
+    TopicView {
+        id: topic.id,
+        name: topic.display_name(),
+        publication: publication_view(store, topic.id),
+        reports,
+        latest_status,
+    }
+}
+
 pub struct TelegramBot {
     api: Arc<dyn TelegramApi>,
     config: Arc<TelegramConfig>,
@@ -796,16 +902,7 @@ impl TelegramBot {
             "/projects" => self.send_projects(chat_id).await,
             "/project" => match parse_id(argument) {
                 Some(id) => match self.select_project(chat_id, id) {
-                    Ok(name) => {
-                        let _ = self
-                            .send_text(
-                                chat_id,
-                                &format!("Active project: #{id} {name}."),
-                                None,
-                                None,
-                            )
-                            .await;
-                    }
+                    Ok(_) => self.send_project_topics(chat_id, id).await,
                     Err(error) => {
                         let _ = self
                             .send_text(
@@ -826,11 +923,7 @@ impl TelegramBot {
             "/topics" => self.send_topics(chat_id).await,
             "/topic" => match parse_id(argument) {
                 Some(id) => match self.select_topic(chat_id, id) {
-                    Ok((id, name)) => {
-                        let _ = self
-                            .send_text(chat_id, &format!("Active topic: #{id} {name}."), None, None)
-                            .await;
-                    }
+                    Ok(_) => self.send_topic_overview(chat_id, id).await,
                     Err(error) => {
                         let _ = self
                             .send_text(
@@ -1024,15 +1117,23 @@ impl TelegramBot {
         let (action, value) = data.split_once(':').unwrap_or((data.as_str(), ""));
         let result: Result<String, String> = match action {
             "project" => match parse_id(value) {
-                Some(id) => self
-                    .select_project(chat_id, id)
-                    .map(|name| format!("Active project: {name}.")),
+                Some(id) => match self.select_project(chat_id, id) {
+                    Ok(_) => {
+                        self.send_project_topics(chat_id, id).await;
+                        Ok(format!("Project #{id}."))
+                    }
+                    Err(error) => Err(error),
+                },
                 None => Err("Invalid project.".into()),
             },
             "topic" => match parse_id(value) {
-                Some(id) => self
-                    .select_topic(chat_id, id)
-                    .map(|(id, name)| format!("Active topic: #{id} {name}.")),
+                Some(id) => match self.select_topic(chat_id, id) {
+                    Ok(_) => {
+                        self.send_topic_overview(chat_id, id).await;
+                        Ok(format!("Topic #{id}."))
+                    }
+                    Err(error) => Err(error),
+                },
                 None => Err("Invalid topic.".into()),
             },
             "confirm" => match parse_id(value) {
@@ -1310,9 +1411,14 @@ impl TelegramBot {
     // -- Reporting and status ----------------------------------------------
 
     async fn send_report(&self, chat_id: i64, requested: Option<u64>) {
-        let topic = self.active_topic(chat_id);
-        match self.resolve_report(requested, topic) {
-            Ok((run_id, body)) => self.deliver_report(chat_id, run_id, &body).await,
+        let active_topic = self.active_topic(chat_id);
+        match self.resolve_report(requested, active_topic) {
+            Ok((run_id, body)) => {
+                let topic = self.run_topic(run_id).ok().flatten().or(active_topic);
+                let publication = topic.and_then(|topic| self.publication_for_topic(topic));
+                self.deliver_report(chat_id, run_id, &body, topic, publication.as_ref())
+                    .await;
+            }
             Err(error) => {
                 let _ = self
                     .send_text(
@@ -1328,8 +1434,40 @@ impl TelegramBot {
 
     async fn report_run(&self, chat_id: i64, run_id: u64) -> Result<String, String> {
         let (run_id, body) = self.resolve_report(Some(run_id), None)?;
-        self.deliver_report(chat_id, run_id, &body).await;
+        let topic = self.run_topic(run_id).ok().flatten();
+        let publication = topic.and_then(|topic| self.publication_for_topic(topic));
+        self.deliver_report(chat_id, run_id, &body, topic, publication.as_ref())
+            .await;
         Ok("Report sent.".into())
+    }
+
+    /// Resolve the topic that owns a run through its planning request first and
+    /// then through its task, so reports opened by id still carry the right
+    /// publication URL.
+    fn run_topic(&self, run_id: u64) -> Result<Option<u64>, String> {
+        self.engine_action(|engine| {
+            let store = engine.store();
+            let run = store
+                .runs()
+                .iter()
+                .find(|run| run.id == run_id)
+                .ok_or_else(|| ApiError::not_found(format!("Run #{run_id} not found.")))?;
+            if let Some(owner) = &run.planning_owner
+                && let Some(request) = store
+                    .research_requests()
+                    .iter()
+                    .find(|request| request.id == owner.request_id)
+            {
+                return Ok(request.topic_id);
+            }
+            Ok(store.task_topic(run.task_id).map(|topic| topic.id))
+        })
+    }
+
+    fn publication_for_topic(&self, topic: u64) -> Option<PublicationView> {
+        self.engine_action(|engine| Ok(publication_view(engine.store(), topic)))
+            .ok()
+            .flatten()
     }
 
     fn resolve_report(
@@ -1365,9 +1503,7 @@ impl TelegramBot {
                 .runs()
                 .iter()
                 .rev()
-                .find(|run| {
-                    succeeded(run) && run.research_kind == Some(ResearchKind::Advise)
-                })
+                .find(|run| succeeded(run) && run.research_kind == Some(ResearchKind::Advise))
                 .or_else(|| store.runs().iter().rev().find(succeeded));
             match (candidate, topic) {
                 (Some(run), _) => Ok(run.id),
@@ -1396,17 +1532,33 @@ impl TelegramBot {
         }
     }
 
-    async fn deliver_report(&self, chat_id: i64, run_id: u64, body: &str) {
+    async fn deliver_report(
+        &self,
+        chat_id: i64,
+        run_id: u64,
+        body: &str,
+        topic: Option<u64>,
+        publication: Option<&PublicationView>,
+    ) {
+        let mut header = match topic {
+            Some(topic) => format!("Report for run #{run_id} · topic #{topic}"),
+            None => format!("Report for run #{run_id}"),
+        };
+        match publication {
+            Some(publication) => header.push_str(&format!(
+                "\nPublication: {} — {}\n{}",
+                publication.title, publication.status, publication.url
+            )),
+            None if topic.is_some() => header.push_str("\nThis report is not published yet."),
+            None => {}
+        }
         if body.trim().is_empty() {
-            let _ = self
-                .send_text(
-                    chat_id,
-                    &format!("Run #{run_id} has no report body yet."),
-                    None,
-                    None,
-                )
-                .await;
+            header.push_str(&format!("\nRun #{run_id} has no report body yet."));
+            let _ = self.send_text(chat_id, &header, None, None).await;
             return;
+        }
+        if let Err(error) = self.send_text(chat_id, &header, None, None).await {
+            tracing::warn!(%error, "cannot send Telegram report header");
         }
         if body.chars().count() > MAX_MESSAGE_CHARS {
             if let Err(error) = self
@@ -1523,12 +1675,20 @@ impl TelegramBot {
 
     async fn send_projects(&self, chat_id: i64) {
         let projects = self.engine_action(|engine| {
-            Ok(engine
-                .store()
+            let store = engine.store();
+            Ok(store
                 .projects()
                 .iter()
                 .filter(|project| project.kind == ProjectKind::User)
-                .map(|project| (project.id, project.name.clone()))
+                .map(|project| {
+                    let topics = store
+                        .topics()
+                        .iter()
+                        .filter(|topic| topic.project_id == project.id && !topic.archived)
+                        .map(|topic| topic_view(store, topic))
+                        .collect::<Vec<_>>();
+                    (project.id, project.name.clone(), topics)
+                })
                 .collect::<Vec<_>>())
         });
         let projects = match projects {
@@ -1557,14 +1717,209 @@ impl TelegramBot {
             return;
         }
         let mut text = String::from("Projects");
+        'projects: for (id, name, topics) in &projects {
+            let header = format!("\n\n#{id} {}", truncate_chars(name, MAX_LIST_NAME_CHARS));
+            if !push_bounded(&mut text, &header, MAX_MESSAGE_CHARS) {
+                push_bounded(
+                    &mut text,
+                    "\n\n… remaining projects are hidden for length. Archive finished projects to see them.",
+                    MAX_MESSAGE_CHARS,
+                );
+                break;
+            }
+            if topics.is_empty() {
+                push_bounded(&mut text, "\n  (no topics yet)", MAX_MESSAGE_CHARS);
+                continue;
+            }
+            for (index, topic) in topics.iter().enumerate() {
+                if index == MAX_TOPICS_PER_PROJECT_TEXT {
+                    let more = topics.len() - index;
+                    let line = format!("\n  … {more} more topic(s).");
+                    push_bounded(&mut text, &line, MAX_MESSAGE_CHARS);
+                    break;
+                }
+                let line = format!(
+                    "\n  • #{} {} — {}",
+                    topic.id,
+                    truncate_chars(&topic.name, MAX_LIST_NAME_CHARS),
+                    topic.status_label()
+                );
+                if !push_bounded(&mut text, &line, MAX_MESSAGE_CHARS) {
+                    push_bounded(
+                        &mut text,
+                        "\n  … list clipped for length.",
+                        MAX_MESSAGE_CHARS,
+                    );
+                    break 'projects;
+                }
+            }
+        }
+
         let mut rows = Vec::new();
-        for (id, name) in projects.iter().take(12) {
-            text.push_str(&format!("\n- #{id} {name}"));
+        let mut topic_buttons = 0usize;
+        'buttons: for (index, (id, name, topics)) in projects.iter().enumerate() {
+            if index >= MAX_PROJECT_BUTTONS {
+                break;
+            }
             rows.push(vec![button(
-                format!("#{id} {name}"),
+                button_label(&format!("#{id} {name}")),
                 format!("project:{id}"),
             )]);
+            for topic in topics {
+                if topic_buttons >= MAX_TOPIC_BUTTONS {
+                    break 'buttons;
+                }
+                rows.push(vec![button(
+                    button_label(&format!("#{} {}", topic.id, topic.name)),
+                    format!("topic:{}", topic.id),
+                )]);
+                topic_buttons += 1;
+            }
         }
+        let keyboard = if rows.is_empty() {
+            None
+        } else {
+            Some(InlineKeyboardMarkup::rows(rows))
+        };
+        let _ = self.send_text_with_keyboard(chat_id, &text, keyboard).await;
+    }
+
+    /// List one project's topics with status and quick-open buttons. Both
+    /// `/project <id>` and the `project:<id>` callback land here so switching
+    /// context always reveals the next drill-down step.
+    async fn send_project_topics(&self, chat_id: i64, project_id: u64) {
+        let data = self.engine_action(|engine| {
+            let store = engine.store();
+            let project = store
+                .project(project_id)
+                .filter(|project| project.kind == ProjectKind::User)
+                .ok_or_else(|| ApiError::not_found("Project not found."))?;
+            let topics = store
+                .topics()
+                .iter()
+                .filter(|topic| topic.project_id == project_id && !topic.archived)
+                .map(|topic| topic_view(store, topic))
+                .collect::<Vec<_>>();
+            Ok((project.name.clone(), topics))
+        });
+        let (name, topics) = match data {
+            Ok(data) => data,
+            Err(error) => {
+                let _ = self
+                    .send_text(chat_id, &format!("Cannot list topics: {error}"), None, None)
+                    .await;
+                return;
+            }
+        };
+        let mut text = format!(
+            "Active project: #{project_id} {}",
+            truncate_chars(&name, MAX_LIST_NAME_CHARS)
+        );
+        if topics.is_empty() {
+            text.push_str("\n\nNo topics yet. Send /research <question> to start one.");
+        } else {
+            text.push_str("\n\nTopics");
+            for (index, topic) in topics.iter().enumerate() {
+                if index == MAX_TOPICS_PER_PROJECT_TEXT {
+                    let more = topics.len() - index;
+                    text.push_str(&format!("\n… {more} more topic(s)."));
+                    break;
+                }
+                text.push_str(&format!(
+                    "\n  • #{} {} — {}",
+                    topic.id,
+                    truncate_chars(&topic.name, MAX_LIST_NAME_CHARS),
+                    topic.status_label()
+                ));
+            }
+        }
+        let mut rows = Vec::new();
+        for topic in topics.iter().take(MAX_TOPICS_PER_PROJECT_BUTTONS) {
+            rows.push(vec![button(
+                button_label(&format!("#{} {}", topic.id, topic.name)),
+                format!("topic:{}", topic.id),
+            )]);
+        }
+        let keyboard = if rows.is_empty() {
+            None
+        } else {
+            Some(InlineKeyboardMarkup::rows(rows))
+        };
+        let _ = self.send_text_with_keyboard(chat_id, &text, keyboard).await;
+    }
+
+    /// Bind the chat to a topic and immediately show its publication, completed
+    /// reports, and `report:<run_id>` buttons.
+    async fn send_topic_overview(&self, chat_id: i64, topic_id: u64) {
+        let data = self.engine_action(|engine| {
+            let store = engine.store();
+            let topic = store
+                .topic(topic_id)
+                .ok_or_else(|| ApiError::not_found("Topic not found."))?;
+            let project_name = store
+                .project(topic.project_id)
+                .map(|project| project.name.clone())
+                .unwrap_or_default();
+            Ok((topic.project_id, project_name, topic_view(store, topic)))
+        });
+        let (project_id, project_name, view) = match data {
+            Ok(data) => data,
+            Err(error) => {
+                let _ = self
+                    .send_text(
+                        chat_id,
+                        &format!("Cannot open the topic: {error}"),
+                        None,
+                        None,
+                    )
+                    .await;
+                return;
+            }
+        };
+        let mut text = format!(
+            "Active topic: #{} {}\nProject: #{project_id} {}",
+            view.id,
+            truncate_chars(&view.name, MAX_LIST_NAME_CHARS),
+            truncate_chars(&project_name, MAX_LIST_NAME_CHARS)
+        );
+        text.push_str("\n\nPublication");
+        match &view.publication {
+            Some(publication) => {
+                text.push_str(&format!(
+                    "\n- {} — {}",
+                    truncate_chars(&publication.title, MAX_LIST_NAME_CHARS),
+                    publication.status
+                ));
+                text.push_str(&format!("\n  {}", publication.url));
+            }
+            None => text.push_str("\n- Not published yet."),
+        }
+        text.push_str("\n\nCompleted reports");
+        if view.reports.is_empty() {
+            text.push_str("\n- None yet.");
+            if let Some(status) = &view.latest_status {
+                text.push_str(&format!("\nLatest run status: {status}."));
+            }
+        } else {
+            for report in &view.reports {
+                text.push_str(&format!(
+                    "\n- #{} {}",
+                    report.run_id,
+                    truncate_chars(&report.title, MAX_LIST_NAME_CHARS)
+                ));
+            }
+            text.push_str("\n\nTap a report button to receive the full report.");
+        }
+        let rows: Vec<Vec<InlineButton>> = view
+            .reports
+            .iter()
+            .map(|report| {
+                vec![button(
+                    format!("Report #{}", report.run_id),
+                    format!("report:{}", report.run_id),
+                )]
+            })
+            .collect();
         let keyboard = if rows.is_empty() {
             None
         } else {
@@ -1585,44 +1940,7 @@ impl TelegramBot {
                 .await;
             return;
         };
-        let topics = self.engine_action(|engine| {
-            Ok(engine
-                .store()
-                .topics()
-                .iter()
-                .filter(|topic| topic.project_id == project && !topic.archived)
-                .map(|topic| (topic.id, topic.display_name()))
-                .collect::<Vec<_>>())
-        });
-        let topics = match topics {
-            Ok(topics) => topics,
-            Err(error) => {
-                let _ = self
-                    .send_text(chat_id, &format!("Cannot list topics: {error}"), None, None)
-                    .await;
-                return;
-            }
-        };
-        if topics.is_empty() {
-            let _ = self
-                .send_text(
-                    chat_id,
-                    &format!("Project #{project} has no topics yet. Send /research <question>."),
-                    None,
-                    None,
-                )
-                .await;
-            return;
-        }
-        let mut text = format!("Topics in project #{project}");
-        let mut rows = Vec::new();
-        for (id, name) in topics.iter().take(12) {
-            text.push_str(&format!("\n- #{id} {name}"));
-            rows.push(vec![button(format!("#{id} {name}"), format!("topic:{id}"))]);
-        }
-        let _ = self
-            .send_text_with_keyboard(chat_id, &text, Some(InlineKeyboardMarkup::rows(rows)))
-            .await;
+        self.send_project_topics(chat_id, project).await;
     }
 
     fn select_project(&self, chat_id: i64, id: u64) -> Result<String, String> {
@@ -1897,6 +2215,29 @@ fn join_ids(ids: &[u64]) -> String {
         .map(|id| format!("#{id}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_string();
+    }
+    let mut truncated: String = value.chars().take(limit).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn button_label(value: &str) -> String {
+    truncate_chars(value.trim(), MAX_BUTTON_LABEL_CHARS)
+}
+
+/// Append a line only when the final message still fits Telegram's limit. The
+/// caller decides how to summarize whatever was clipped.
+fn push_bounded(text: &mut String, line: &str, limit: usize) -> bool {
+    if text.chars().count() + line.chars().count() > limit {
+        return false;
+    }
+    text.push_str(line);
+    true
 }
 
 fn attachment_file(message: &TelegramMessage) -> Option<(String, String)> {

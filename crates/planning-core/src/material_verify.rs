@@ -74,6 +74,8 @@ pub struct MaterialVerifier {
     rx: Receiver<VerifyResponse>,
     next_id: u64,
     spawn_error: Option<String>,
+    /// Retained so `set_test_delay_ms` can reach the worker's shared delay.
+    #[allow(dead_code)]
     test_delay_ms: Arc<AtomicU64>,
 }
 

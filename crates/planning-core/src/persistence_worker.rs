@@ -518,6 +518,8 @@ pub struct PersistenceWorker {
     events: Receiver<WorkerEvent>,
     join: Option<JoinHandle<()>>,
     budget: Arc<Mutex<Budget>>,
+    /// Retained so `set_hold` can reach the worker's shared hold barrier.
+    #[allow(dead_code)]
     hold: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     durable_generation: u64,

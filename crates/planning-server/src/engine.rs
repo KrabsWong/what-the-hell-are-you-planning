@@ -1772,6 +1772,20 @@ impl Engine {
         })
     }
 
+    /// Insert a publication record without a publisher round-trip. This is a
+    /// deterministic seam for integration tests that verify report delivery URLs.
+    #[doc(hidden)]
+    pub fn seed_publication(
+        &mut self,
+        hub: &EventsHub,
+        publication: Publication,
+    ) -> Result<(), ApiError> {
+        self.transactional(hub, |store| {
+            store.push_publication(publication);
+            Ok(())
+        })
+    }
+
     fn pending_notifications(&mut self, hub: &EventsHub) -> Result<Vec<SideEffect>, ApiError> {
         if notification_runtime::load_credentials().is_err() {
             return Ok(vec![]);

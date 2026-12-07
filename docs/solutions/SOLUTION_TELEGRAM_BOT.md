@@ -99,10 +99,10 @@ sequenceDiagram
 | Input / Callback | Engine Action | Behavior |
 | :--- | :--- | :--- |
 | `/start`, `/help` | None | Displays available commands, active project, and active topic. |
-| `/projects` | Read `store.projects()` | Lists non-archived `ProjectKind::User` projects with inline switch buttons. |
-| `/project <id>` | Update `TelegramState` | Sets the active project for this chat. |
+| `/projects` | Read `store.projects()` & `store.topics()` | Lists non-archived `ProjectKind::User` projects, automatically showing each project's topics and inline buttons for switching projects or opening topics directly. |
+| `/project <id>` | Update `TelegramState` | Sets the active project for this chat and lists its topics with inline buttons. |
 | `/topics` | Read `store.topics()` | Lists recent topics in the active project with inline switch buttons. |
-| `/topic <id>` | Update `TelegramState` | Switches active topic for this chat. |
+| `/topic <id>` or `cb:topic:<topic_id>` | Update `TelegramState` | Switches active topic for this chat and automatically displays available reports (completed result runs + publication URLs) with inline `report:<run_id>` buttons below. |
 | `/research <prompt>` | `create_topic` + `understand_topic` | Creates a topic in the active project (auto-creating `"Telegram Research"` if none exists) and starts understanding. |
 | Plain text (no `/`) | Context-dependent | If replying to a clarification message or `awaiting_clarification` is active for a topic, calls `refine_topic`; otherwise behaves like `/research <text>`. |
 | `/refine <feedback>` | `refine_topic` | Refines the active topic's understanding with the supplied feedback. |
@@ -113,7 +113,7 @@ sequenceDiagram
 | `/status` | Read `store` | Summarizes active/queued runs and goal/task counts for the active topic (or server-wide). |
 | `/cancel <task_id>` | `cancel_task` | Cancels an active or queued task. |
 | `/retry <task_id>` | `retry_task` | Retries a failed/stopped task. |
-| `/report [run_id]` or `cb:report:<run_id>` | `engine.run_body(run_id)` | Sends the report summary; if output exceeds 3,800 chars, uploads `report-<run_id>.md` via `sendDocument`. |
+| `/report [run_id]` or `cb:report:<run_id>` | `engine.run_body(run_id)` & `store.publications()` | Sends the topic's published URL (`Publication::url()`, if published) along with the report summary; if output exceeds 3,800 chars, uploads `report-<run_id>.md` via `sendDocument`. |
 | Document / Photo upload | `attachments::write` | Downloads Telegram file, computes SHA-256, stores under `<data_dir>/attachments/`, and attaches it when starting `/research` or `/refine` with caption. |
 
 ### 3. Notification & rate-limit discipline
@@ -194,3 +194,4 @@ Implemented in this order:
 
 - **2026-12-07**: Initial proposed solution (`docs/solutions/SOLUTION_TELEGRAM_BOT.md`) for interactive Telegram Bot support in `planning-server`.
 - **2026-12-07**: Implemented the runtime. `ServerCapabilities.telegram_enabled` and `ServerConfig.telegram` (`[telegram]` plus `PLANNING_TELEGRAM_*` overrides) are wired; `telegram.rs` provides the `TelegramApi` trait, `ReqwestTelegramApi`, persisted `TelegramState`, command/callback routing, milestone pushes, attachments, polling, and the secret-verified webhook. `ServerRuntime::boot_with_telegram_api` injects a deterministic transport for tests. `tests/telegram_bot.rs` covers the allowlist rejection, the full research lifecycle through report delivery, restart persistence, attachment storage, and webhook authentication.
+- **2026-12-07 (drill-down UX)**: Enhanced `/projects` to display each project's topics inline (with direct topic buttons), enhanced `/topic <id>` and `cb:topic:<topic_id>` to automatically display available reports and publication metadata below, and enhanced `/report [run_id]` / `cb:report:<run_id>` to include the corresponding publication delivery URL (`Publication::url()`).

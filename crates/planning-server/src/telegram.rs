@@ -46,7 +46,6 @@ const MAX_TRACKED_MILESTONES: usize = 8_192;
 const MAX_TOPICS_PER_PROJECT_TEXT: usize = 8;
 const MAX_TOPICS_PER_PROJECT_BUTTONS: usize = 6;
 const MAX_PROJECT_BUTTONS: usize = 12;
-const MAX_TOPIC_BUTTONS: usize = 36;
 const MAX_REPORTS_PER_TOPIC: usize = 8;
 /// Telegram rejects button labels above 64 bytes; stay well below that.
 const MAX_BUTTON_LABEL_CHARS: usize = 40;
@@ -899,10 +898,10 @@ impl TelegramBot {
                 let message = self.help_text(chat_id);
                 let _ = self.send_text(chat_id, &message, None, None).await;
             }
-            "/projects" => self.send_projects(chat_id).await,
+            "/projects" => self.send_projects(chat_id, None).await,
             "/project" => match parse_id(argument) {
                 Some(id) => match self.select_project(chat_id, id) {
-                    Ok(_) => self.send_project_topics(chat_id, id).await,
+                    Ok(_) => self.send_project_topics(chat_id, id, None).await,
                     Err(error) => {
                         let _ = self
                             .send_text(
@@ -920,10 +919,10 @@ impl TelegramBot {
                         .await;
                 }
             },
-            "/topics" => self.send_topics(chat_id).await,
+            "/topics" => self.send_topics(chat_id, None).await,
             "/topic" => match parse_id(argument) {
                 Some(id) => match self.select_topic(chat_id, id) {
-                    Ok(_) => self.send_topic_overview(chat_id, id).await,
+                    Ok(_) => self.send_topic_overview(chat_id, id, None).await,
                     Err(error) => {
                         let _ = self
                             .send_text(
@@ -1116,10 +1115,36 @@ impl TelegramBot {
         let data = callback.data.clone().unwrap_or_default();
         let (action, value) = data.split_once(':').unwrap_or((data.as_str(), ""));
         let result: Result<String, String> = match action {
+            "nav" => {
+                let (target, argument) = value.split_once(':').unwrap_or((value, ""));
+                match target {
+                    "projects" => {
+                        self.send_projects(chat_id, Some(message.message_id)).await;
+                        Ok("Projects.".into())
+                    }
+                    "topics" => match parse_id(argument) {
+                        Some(project_id) => match self.select_project(chat_id, project_id) {
+                            Ok(_) => {
+                                self.send_project_topics(
+                                    chat_id,
+                                    project_id,
+                                    Some(message.message_id),
+                                )
+                                .await;
+                                Ok(format!("Project #{project_id}."))
+                            }
+                            Err(error) => Err(error),
+                        },
+                        None => Err("Invalid project.".into()),
+                    },
+                    _ => Err("Unknown action.".into()),
+                }
+            }
             "project" => match parse_id(value) {
                 Some(id) => match self.select_project(chat_id, id) {
                     Ok(_) => {
-                        self.send_project_topics(chat_id, id).await;
+                        self.send_project_topics(chat_id, id, Some(message.message_id))
+                            .await;
                         Ok(format!("Project #{id}."))
                     }
                     Err(error) => Err(error),
@@ -1129,7 +1154,8 @@ impl TelegramBot {
             "topic" => match parse_id(value) {
                 Some(id) => match self.select_topic(chat_id, id) {
                     Ok(_) => {
-                        self.send_topic_overview(chat_id, id).await;
+                        self.send_topic_overview(chat_id, id, Some(message.message_id))
+                            .await;
                         Ok(format!("Topic #{id}."))
                     }
                     Err(error) => Err(error),
@@ -1552,12 +1578,18 @@ impl TelegramBot {
             None if topic.is_some() => header.push_str("\nThis report is not published yet."),
             None => {}
         }
+        let back_keyboard = topic.map(|topic_id| {
+            InlineKeyboardMarkup::rows(vec![vec![button(
+                "« Back to Topic",
+                format!("topic:{topic_id}"),
+            )]])
+        });
         if body.trim().is_empty() {
             header.push_str(&format!("\nRun #{run_id} has no report body yet."));
-            let _ = self.send_text(chat_id, &header, None, None).await;
+            let _ = self.send_text(chat_id, &header, back_keyboard, None).await;
             return;
         }
-        if let Err(error) = self.send_text(chat_id, &header, None, None).await {
+        if let Err(error) = self.send_text(chat_id, &header, back_keyboard, None).await {
             tracing::warn!(%error, "cannot send Telegram report header");
         }
         if body.chars().count() > MAX_MESSAGE_CHARS {
@@ -1673,121 +1705,76 @@ impl TelegramBot {
         )
     }
 
-    async fn send_projects(&self, chat_id: i64) {
+    /// Top-level menu: only `ProjectKind::User` projects, no topics. Each row
+    /// opens `project:<id>`, and callback navigation edits this message in place.
+    async fn send_projects(&self, chat_id: i64, message_id: Option<i64>) {
         let projects = self.engine_action(|engine| {
-            let store = engine.store();
-            Ok(store
+            Ok(engine
+                .store()
                 .projects()
                 .iter()
                 .filter(|project| project.kind == ProjectKind::User)
-                .map(|project| {
-                    let topics = store
-                        .topics()
-                        .iter()
-                        .filter(|topic| topic.project_id == project.id && !topic.archived)
-                        .map(|topic| topic_view(store, topic))
-                        .collect::<Vec<_>>();
-                    (project.id, project.name.clone(), topics)
-                })
+                .map(|project| (project.id, project.name.clone()))
                 .collect::<Vec<_>>())
         });
         let projects = match projects {
             Ok(projects) => projects,
             Err(error) => {
-                let _ = self
-                    .send_text(
-                        chat_id,
-                        &format!("Cannot list projects: {error}"),
-                        None,
-                        None,
-                    )
-                    .await;
+                self.replace_menu(
+                    chat_id,
+                    message_id,
+                    &format!("Cannot list projects: {error}"),
+                    None,
+                )
+                .await;
                 return;
             }
         };
         if projects.is_empty() {
-            let _ = self
-                .send_text(
-                    chat_id,
-                    "No projects yet. Send /research <question> to create one.",
-                    None,
-                    None,
-                )
-                .await;
+            self.replace_menu(
+                chat_id,
+                message_id,
+                "No projects yet. Send /research <question> to create one.",
+                None,
+            )
+            .await;
             return;
         }
-        let mut text = String::from("Projects");
-        'projects: for (id, name, topics) in &projects {
-            let header = format!("\n\n#{id} {}", truncate_chars(name, MAX_LIST_NAME_CHARS));
-            if !push_bounded(&mut text, &header, MAX_MESSAGE_CHARS) {
+        let mut text = String::from("Projects\nTap a project to open its topics.");
+        for (id, name) in projects.iter().take(MAX_PROJECT_BUTTONS) {
+            let line = format!("\n• #{id} {}", truncate_chars(name, MAX_LIST_NAME_CHARS));
+            if !push_bounded(&mut text, &line, MAX_MESSAGE_CHARS) {
                 push_bounded(
                     &mut text,
-                    "\n\n… remaining projects are hidden for length. Archive finished projects to see them.",
+                    "\n… remaining projects are hidden for length.",
                     MAX_MESSAGE_CHARS,
                 );
                 break;
             }
-            if topics.is_empty() {
-                push_bounded(&mut text, "\n  (no topics yet)", MAX_MESSAGE_CHARS);
-                continue;
-            }
-            for (index, topic) in topics.iter().enumerate() {
-                if index == MAX_TOPICS_PER_PROJECT_TEXT {
-                    let more = topics.len() - index;
-                    let line = format!("\n  … {more} more topic(s).");
-                    push_bounded(&mut text, &line, MAX_MESSAGE_CHARS);
-                    break;
-                }
-                let line = format!(
-                    "\n  • #{} {} — {}",
-                    topic.id,
-                    truncate_chars(&topic.name, MAX_LIST_NAME_CHARS),
-                    topic.status_label()
-                );
-                if !push_bounded(&mut text, &line, MAX_MESSAGE_CHARS) {
-                    push_bounded(
-                        &mut text,
-                        "\n  … list clipped for length.",
-                        MAX_MESSAGE_CHARS,
-                    );
-                    break 'projects;
-                }
-            }
         }
-
-        let mut rows = Vec::new();
-        let mut topic_buttons = 0usize;
-        'buttons: for (index, (id, name, topics)) in projects.iter().enumerate() {
-            if index >= MAX_PROJECT_BUTTONS {
-                break;
-            }
-            rows.push(vec![button(
-                button_label(&format!("#{id} {name}")),
-                format!("project:{id}"),
-            )]);
-            for topic in topics {
-                if topic_buttons >= MAX_TOPIC_BUTTONS {
-                    break 'buttons;
-                }
-                rows.push(vec![button(
-                    button_label(&format!("#{} {}", topic.id, topic.name)),
-                    format!("topic:{}", topic.id),
-                )]);
-                topic_buttons += 1;
-            }
-        }
-        let keyboard = if rows.is_empty() {
-            None
-        } else {
-            Some(InlineKeyboardMarkup::rows(rows))
-        };
-        let _ = self.send_text_with_keyboard(chat_id, &text, keyboard).await;
+        let rows: Vec<Vec<InlineButton>> = projects
+            .iter()
+            .take(MAX_PROJECT_BUTTONS)
+            .map(|(id, name)| {
+                vec![button(
+                    button_label(&format!("#{id} {name}")),
+                    format!("project:{id}"),
+                )]
+            })
+            .collect();
+        self.replace_menu(
+            chat_id,
+            message_id,
+            &text,
+            Some(InlineKeyboardMarkup::rows(rows)),
+        )
+        .await;
     }
 
     /// List one project's topics with status and quick-open buttons. Both
     /// `/project <id>` and the `project:<id>` callback land here so switching
     /// context always reveals the next drill-down step.
-    async fn send_project_topics(&self, chat_id: i64, project_id: u64) {
+    async fn send_project_topics(&self, chat_id: i64, project_id: u64, message_id: Option<i64>) {
         let data = self.engine_action(|engine| {
             let store = engine.store();
             let project = store
@@ -1805,9 +1792,13 @@ impl TelegramBot {
         let (name, topics) = match data {
             Ok(data) => data,
             Err(error) => {
-                let _ = self
-                    .send_text(chat_id, &format!("Cannot list topics: {error}"), None, None)
-                    .await;
+                self.replace_menu(
+                    chat_id,
+                    message_id,
+                    &format!("Cannot list topics: {error}"),
+                    None,
+                )
+                .await;
                 return;
             }
         };
@@ -1840,17 +1831,19 @@ impl TelegramBot {
                 format!("topic:{}", topic.id),
             )]);
         }
-        let keyboard = if rows.is_empty() {
-            None
-        } else {
-            Some(InlineKeyboardMarkup::rows(rows))
-        };
-        let _ = self.send_text_with_keyboard(chat_id, &text, keyboard).await;
+        rows.push(vec![button("« Back to Projects", "nav:projects")]);
+        self.replace_menu(
+            chat_id,
+            message_id,
+            &text,
+            Some(InlineKeyboardMarkup::rows(rows)),
+        )
+        .await;
     }
 
-    /// Bind the chat to a topic and immediately show its publication, completed
-    /// reports, and `report:<run_id>` buttons.
-    async fn send_topic_overview(&self, chat_id: i64, topic_id: u64) {
+    /// Bind the chat to a topic and immediately show its status, publication,
+    /// completed reports, and navigation buttons.
+    async fn send_topic_overview(&self, chat_id: i64, topic_id: u64, message_id: Option<i64>) {
         let data = self.engine_action(|engine| {
             let store = engine.store();
             let topic = store
@@ -1865,22 +1858,22 @@ impl TelegramBot {
         let (project_id, project_name, view) = match data {
             Ok(data) => data,
             Err(error) => {
-                let _ = self
-                    .send_text(
-                        chat_id,
-                        &format!("Cannot open the topic: {error}"),
-                        None,
-                        None,
-                    )
-                    .await;
+                self.replace_menu(
+                    chat_id,
+                    message_id,
+                    &format!("Cannot open the topic: {error}"),
+                    None,
+                )
+                .await;
                 return;
             }
         };
         let mut text = format!(
-            "Active topic: #{} {}\nProject: #{project_id} {}",
+            "Active topic: #{} {}\nProject: #{project_id} {}\nStatus: {}",
             view.id,
             truncate_chars(&view.name, MAX_LIST_NAME_CHARS),
-            truncate_chars(&project_name, MAX_LIST_NAME_CHARS)
+            truncate_chars(&project_name, MAX_LIST_NAME_CHARS),
+            view.status_label()
         );
         text.push_str("\n\nPublication");
         match &view.publication {
@@ -1910,7 +1903,7 @@ impl TelegramBot {
             }
             text.push_str("\n\nTap a report button to receive the full report.");
         }
-        let rows: Vec<Vec<InlineButton>> = view
+        let mut rows: Vec<Vec<InlineButton>> = view
             .reports
             .iter()
             .map(|report| {
@@ -1920,27 +1913,32 @@ impl TelegramBot {
                 )]
             })
             .collect();
-        let keyboard = if rows.is_empty() {
-            None
-        } else {
-            Some(InlineKeyboardMarkup::rows(rows))
-        };
-        let _ = self.send_text_with_keyboard(chat_id, &text, keyboard).await;
+        rows.push(vec![button(
+            "« Back to Topics",
+            format!("nav:topics:{project_id}"),
+        )]);
+        rows.push(vec![button("« Back to Projects", "nav:projects")]);
+        self.replace_menu(
+            chat_id,
+            message_id,
+            &text,
+            Some(InlineKeyboardMarkup::rows(rows)),
+        )
+        .await;
     }
 
-    async fn send_topics(&self, chat_id: i64) {
+    async fn send_topics(&self, chat_id: i64, message_id: Option<i64>) {
         let Some(project) = self.active_project(chat_id) else {
-            let _ = self
-                .send_text(
-                    chat_id,
-                    "Choose a project with /projects or /project <id> first.",
-                    None,
-                    None,
-                )
-                .await;
+            self.replace_menu(
+                chat_id,
+                message_id,
+                "Choose a project with /projects or /project <id> first.",
+                None,
+            )
+            .await;
             return;
         };
-        self.send_project_topics(chat_id, project).await;
+        self.send_project_topics(chat_id, project, message_id).await;
     }
 
     fn select_project(&self, chat_id: i64, id: u64) -> Result<String, String> {
@@ -2150,6 +2148,38 @@ impl TelegramBot {
     }
 
     // -- Text delivery ------------------------------------------------------
+
+    /// Replace the menu message that triggered a callback in place, falling back
+    /// to a fresh message when there is no source message or Telegram rejects
+    /// the edit (for example when the content is unchanged or too old).
+    async fn replace_menu(
+        &self,
+        chat_id: i64,
+        message_id: Option<i64>,
+        text: &str,
+        keyboard: Option<InlineKeyboardMarkup>,
+    ) {
+        if let Some(message_id) = message_id {
+            match self
+                .api
+                .edit_message_text(chat_id, message_id, text, keyboard.clone())
+                .await
+            {
+                Ok(()) => return,
+                // Telegram reports this when the menu already shows the target
+                // content; there is nothing left to replace.
+                Err(error) if error.contains("message is not modified") => return,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        message_id,
+                        "cannot edit Telegram menu message; sending a new one"
+                    );
+                }
+            }
+        }
+        let _ = self.send_text_with_keyboard(chat_id, text, keyboard).await;
+    }
 
     async fn send_text(
         &self,

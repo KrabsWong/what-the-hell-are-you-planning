@@ -105,6 +105,14 @@ struct SentMessage {
 }
 
 #[derive(Clone, Debug)]
+struct EditedMessage {
+    chat_id: i64,
+    message_id: i64,
+    text: String,
+    keyboard: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
 struct SentDocument {
     chat_id: i64,
     file_name: String,
@@ -116,7 +124,7 @@ struct MockTelegramApi {
     updates: Mutex<VecDeque<TelegramUpdate>>,
     sent: Mutex<Vec<SentMessage>>,
     documents: Mutex<Vec<SentDocument>>,
-    edits: Mutex<Vec<(i64, i64, String)>>,
+    edits: Mutex<Vec<EditedMessage>>,
     answered: Mutex<Vec<String>>,
     next_message_id: AtomicI64,
     next_update_id: AtomicI64,
@@ -141,7 +149,7 @@ impl MockTelegramApi {
         });
     }
 
-    fn push_callback(&self, chat_id: i64, data: &str) {
+    fn push_callback(&self, chat_id: i64, data: &str) -> i64 {
         let update_id = self.next_update_id.fetch_add(1, Ordering::SeqCst) + 1;
         let message_id = update_id;
         self.updates.lock().unwrap().push_back(TelegramUpdate {
@@ -163,10 +171,15 @@ impl MockTelegramApi {
                 data: Some(data.to_string()),
             }),
         });
+        message_id
     }
 
     fn sent(&self) -> Vec<SentMessage> {
         self.sent.lock().unwrap().clone()
+    }
+
+    fn edits(&self) -> Vec<EditedMessage> {
+        self.edits.lock().unwrap().clone()
     }
 
     fn documents(&self) -> Vec<SentDocument> {
@@ -225,13 +238,17 @@ impl TelegramApi for MockTelegramApi {
         chat_id: i64,
         message_id: i64,
         text: &'a str,
-        _keyboard: Option<InlineKeyboardMarkup>,
+        keyboard: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'a, Result<(), String>> {
         boxed(async move {
-            self.edits
-                .lock()
-                .unwrap()
-                .push((chat_id, message_id, text.to_string()));
+            self.edits.lock().unwrap().push(EditedMessage {
+                chat_id,
+                message_id,
+                text: text.to_string(),
+                keyboard: keyboard
+                    .as_ref()
+                    .map(|keyboard| serde_json::to_value(keyboard).unwrap()),
+            });
             Ok(())
         })
     }
@@ -438,6 +455,39 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
+
+    async fn wait_for_edit<F>(&self, label: &str, mut ready: F) -> EditedMessage
+    where
+        F: FnMut(&EditedMessage) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(edit) = self.mock.edits().into_iter().find(|edit| ready(edit)) {
+                return edit;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {label}; edits: {:?}",
+                    self.mock.edits()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    async fn wait_for_document_count(&self, label: &str, minimum: usize) -> Vec<SentDocument> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            let documents = self.mock.documents();
+            if documents.len() >= minimum {
+                return documents;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for {label}; documents: {documents:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
 }
 
 fn unique_sequence() -> u64 {
@@ -467,8 +517,15 @@ fn callback_for(message: &SentMessage, prefix: &str) -> Option<String> {
 }
 
 fn callbacks(message: &SentMessage) -> Vec<String> {
-    message
-        .keyboard
+    keyboard_callbacks(&message.keyboard)
+}
+
+fn edit_callbacks(edit: &EditedMessage) -> Vec<String> {
+    keyboard_callbacks(&edit.keyboard)
+}
+
+fn keyboard_callbacks(keyboard: &Option<Value>) -> Vec<String> {
+    keyboard
         .as_ref()
         .and_then(|keyboard| keyboard["inline_keyboard"].as_array())
         .map(|rows| {
@@ -624,7 +681,7 @@ async fn telegram_bot_drives_research_and_survives_restart() {
     assert_eq!(document.chat_id, ALLOWED_CHAT);
     assert!(String::from_utf8_lossy(&document.bytes).contains("Fixture telegram evidence"));
 
-    // 7. Drill-down browsing: /projects lists topics with quick-open buttons.
+    // 7. `/projects` lists only projects: no topics inline, project buttons only.
     let publication_url = seed_publication(&harness, topic_id);
     mock.push_text(ALLOWED_CHAT, "/projects");
     let projects = harness
@@ -632,44 +689,140 @@ async fn telegram_bot_drives_research_and_survives_restart() {
             message.text.contains("Projects")
                 && callbacks(message)
                     .iter()
-                    .any(|data| data == &format!("topic:{topic_id}"))
+                    .any(|data| data.starts_with("project:"))
         })
         .await;
+    let snapshot = harness.bootstrap().await;
+    let project_id = table_rows(&snapshot, "topics")
+        .iter()
+        .find(|row| row["id"].as_u64() == Some(topic_id))
+        .and_then(|row| row["project_id"].as_u64())
+        .expect("the topic belongs to a project");
+    let project_callback = format!("project:{project_id}");
     assert!(
-        projects.text.contains("Analyze Q4 cloud GPU spot pricing"),
-        "topic name missing from {projects:?}"
+        callbacks(&projects).contains(&project_callback),
+        "projects message is missing the topic's project button: {projects:?}"
     );
     assert!(
-        projects.text.contains(&format!("#{topic_id}")),
-        "topic id missing from {projects:?}"
+        !projects.text.contains("Analyze Q4 cloud GPU spot pricing"),
+        "topics must not be listed in /projects: {projects:?}"
     );
     assert!(
-        projects.text.contains("published"),
-        "publication status missing from {projects:?}"
+        !callbacks(&projects)
+            .iter()
+            .any(|data| data.starts_with("topic:")),
+        "/projects must only expose project buttons: {projects:?}"
     );
 
-    // 8. Selecting the topic shows publication + reports and report buttons.
-    mock.push_callback(ALLOWED_CHAT, &format!("topic:{topic_id}"));
-    let overview = harness
-        .wait_for_message("topic overview", |message| {
-            message.text.starts_with("Active topic:") && message.text.contains(&publication_url)
+    // 8. Tapping a project edits the menu in place to show its topics.
+    let project_message_id = mock.push_callback(ALLOWED_CHAT, &project_callback);
+    let project_edit = harness
+        .wait_for_edit("project topics edit", |edit| {
+            edit.message_id == project_message_id
         })
         .await;
+    assert_eq!(project_edit.chat_id, ALLOWED_CHAT);
+    assert!(
+        project_edit
+            .text
+            .contains("Analyze Q4 cloud GPU spot pricing"),
+        "topic name missing from {project_edit:?}"
+    );
+    let project_buttons = edit_callbacks(&project_edit);
+    assert!(
+        project_buttons
+            .iter()
+            .any(|data| data == &format!("topic:{topic_id}")),
+        "topic button missing from {project_edit:?}"
+    );
+    assert!(
+        project_buttons.iter().any(|data| data == "nav:projects"),
+        "back-to-projects button missing from {project_edit:?}"
+    );
+
+    // 9. Tapping a topic edits the menu in place to show reports and both back buttons.
+    let topic_message_id = mock.push_callback(ALLOWED_CHAT, &format!("topic:{topic_id}"));
+    let overview = harness
+        .wait_for_edit("topic overview edit", |edit| {
+            edit.message_id == topic_message_id
+        })
+        .await;
+    assert!(overview.text.starts_with("Active topic:"));
     assert!(overview.text.contains("Publication"));
     assert!(overview.text.contains("Online"));
+    assert!(overview.text.contains(&publication_url));
+    assert!(overview.text.contains("Status:"));
     assert!(overview.text.contains("Completed reports"));
     assert!(
         overview.text.contains(&format!("#{report_run}")),
         "completed run missing from {overview:?}"
     );
+    let overview_buttons = edit_callbacks(&overview);
     assert!(
-        callbacks(&overview)
+        overview_buttons
             .iter()
             .any(|data| data == &format!("report:{report_run}")),
         "report button missing from {overview:?}"
     );
+    assert!(
+        overview_buttons
+            .iter()
+            .any(|data| data == &format!("nav:topics:{project_id}")),
+        "back-to-topics button missing from {overview:?}"
+    );
+    assert!(
+        overview_buttons.iter().any(|data| data == "nav:projects"),
+        "back-to-projects button missing from {overview:?}"
+    );
 
-    // 9. Opening the report repeats the delivery URL before the report body.
+    // 10. `nav:topics` edits back to the topics list, then `nav:projects` back to projects.
+    let back_topics_id = mock.push_callback(ALLOWED_CHAT, &format!("nav:topics:{project_id}"));
+    let back_topics = harness
+        .wait_for_edit("back to topics edit", |edit| {
+            edit.message_id == back_topics_id
+        })
+        .await;
+    assert!(back_topics.text.contains("Topics"));
+    assert!(
+        edit_callbacks(&back_topics)
+            .iter()
+            .any(|data| data == &format!("topic:{topic_id}")),
+        "topic button missing after back-to-topics: {back_topics:?}"
+    );
+    assert!(
+        edit_callbacks(&back_topics)
+            .iter()
+            .any(|data| data == "nav:projects"),
+        "back-to-projects button missing after back-to-topics: {back_topics:?}"
+    );
+
+    let back_projects_id = mock.push_callback(ALLOWED_CHAT, "nav:projects");
+    let back_projects = harness
+        .wait_for_edit("back to projects edit", |edit| {
+            edit.message_id == back_projects_id
+        })
+        .await;
+    assert!(back_projects.text.contains("Projects"));
+    assert!(
+        !back_projects
+            .text
+            .contains("Analyze Q4 cloud GPU spot pricing")
+    );
+    assert!(
+        edit_callbacks(&back_projects)
+            .iter()
+            .any(|data| data == &format!("project:{project_id}")),
+        "project button missing after back-to-projects: {back_projects:?}"
+    );
+    assert!(
+        !edit_callbacks(&back_projects)
+            .iter()
+            .any(|data| data.starts_with("topic:")),
+        "projects menu must not expose topic buttons: {back_projects:?}"
+    );
+
+    // 11. Opening the report sends the delivery URL and a back-to-topic button.
+    let documents_before = mock.documents().len();
     mock.push_callback(ALLOWED_CHAT, &format!("report:{report_run}"));
     let delivery = harness
         .wait_for_message("report delivery header", |message| {
@@ -682,8 +835,20 @@ async fn telegram_bot_drives_research_and_survives_restart() {
             .contains(&format!("Report for run #{report_run}"))
     );
     assert!(delivery.text.contains("Telegram fixture report"));
+    assert!(
+        callbacks(&delivery)
+            .iter()
+            .any(|data| data == &format!("topic:{topic_id}")),
+        "report delivery is missing a back-to-topic button: {delivery:?}"
+    );
+    let documents = harness
+        .wait_for_document_count("report document after callback", documents_before + 1)
+        .await;
+    let last_document = documents.last().expect("report document");
+    assert_eq!(last_document.file_name, format!("report-{report_run}.md"));
+    assert!(String::from_utf8_lossy(&last_document.bytes).contains("Fixture telegram evidence"));
 
-    // 10. Chat-to-topic bindings survive a restart.
+    // 12. Chat-to-topic bindings survive a restart.
     let before_restart = harness.bootstrap().await;
     assert!(
         table_rows(&before_restart, "topics")

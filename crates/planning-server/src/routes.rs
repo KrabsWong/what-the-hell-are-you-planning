@@ -1,7 +1,8 @@
 //! HTTP + WebSocket/SSE routes for the Interface contract.
 
 use crate::{
-    attachments as attachment_store, auth,
+    attachments::{self as attachment_store, sniff_media_type},
+    auth,
     config::TelegramMode,
     engine::{ProjectMutation, TopicMutation},
     error::ApiError,
@@ -29,7 +30,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use planning_core::server_protocol::{
-    AgentDiscovery, CommandResponse, DiscoveryResult, SettingsUpdate,
+    AgentDiscovery, CommandResponse, DiscoveryResult, RunBodyResponse, SettingsUpdate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -151,8 +152,20 @@ async fn run_body(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<Value>, ApiError> {
-    let engine = state.engine()?;
-    let response = engine.run_body(id)?;
+    // Release the engine lock before a Cloudflare body fetch. SQLite mode has
+    // already resolved the body locally inside `local_run_body`.
+    let local = {
+        let engine = state.engine()?;
+        engine.local_run_body(id)?
+    };
+    let output = match local.output {
+        Some(output) => Some(output),
+        None => match state.attachments.remote_run_body(id) {
+            Some(result) => result.map_err(ApiError::internal)?,
+            None => None,
+        },
+    };
+    let response = RunBodyResponse { run_id: id, output };
     Ok(Json(
         serde_json::to_value(response).map_err(|error| ApiError::internal(error.to_string()))?,
     ))
@@ -162,7 +175,7 @@ async fn head_attachment(
     State(state): State<Arc<AppState>>,
     Path(sha): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let exists = attachment_store::exists(&state.config.data_dir, &sha)?;
+    let exists = state.attachments.exists(&sha)?;
     Ok(if exists {
         StatusCode::OK
     } else {
@@ -175,7 +188,10 @@ async fn upload_attachment(
     Path(sha): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    attachment_store::write(&state.config.data_dir, &sha, &body)?;
+    let (media_type, extension) = sniff_media_type(&body);
+    state
+        .attachments
+        .write(&sha, &body, media_type, extension)?;
     Ok(Json(json!({
         "sha256": sha,
         "size": body.len(),
@@ -186,7 +202,7 @@ async fn download_attachment(
     State(state): State<Arc<AppState>>,
     Path(sha): Path<String>,
 ) -> Result<Response, ApiError> {
-    let bytes = attachment_store::read(&state.config.data_dir, &sha)?;
+    let bytes = state.attachments.read(&sha)?;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,

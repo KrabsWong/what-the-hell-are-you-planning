@@ -13,6 +13,90 @@ pub const DEFAULT_TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
 pub const DEFAULT_TELEGRAM_BOT_TOKEN_ENV: &str = "TELEGRAM_BOT_TOKEN";
 pub const DEFAULT_TELEGRAM_WEBHOOK_SECRET_ENV: &str = "TELEGRAM_WEBHOOK_SECRET";
 pub const DEFAULT_TELEGRAM_PROJECT_NAME: &str = "Telegram Research";
+pub const DEFAULT_CLOUDFLARE_AUTH_TOKEN_ENV: &str = "CLOUDFLARE_SYNC_TOKEN";
+pub const DEFAULT_CLOUDFLARE_DEVICE_ID: u32 = 1;
+pub const DEFAULT_CLOUDFLARE_DEVICE_NAME: &str = "planning-server";
+
+/// Durable storage target for Ordinary Research.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    /// Authoritative SQLite v4 database under `<data_dir>/workspace.sqlite3`.
+    #[default]
+    Sqlite,
+    /// Cloudflare D1 + R2 through the remote-sync Worker. The server becomes a
+    /// stateless/bounded-cache compute node.
+    Cloudflare,
+}
+
+impl StorageBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sqlite" => Ok(Self::Sqlite),
+            "cloudflare" => Ok(Self::Cloudflare),
+            other => Err(format!(
+                "storage_backend must be \"sqlite\" or \"cloudflare\", not {other:?}"
+            )),
+        }
+    }
+}
+
+/// Cloudflare D1 + R2 connection settings used when
+/// `storage_backend = "cloudflare"`.
+#[derive(Clone, Debug)]
+pub struct CloudflareConfig {
+    /// Base URL of the remote-sync Worker, for example `https://sync.example.com`.
+    pub api_base_url: String,
+    /// Environment variable holding the Worker bearer token.
+    pub auth_token_env: String,
+    /// Device bucket used for remote ID allocation.
+    pub device_id: u32,
+    pub device_name: String,
+    /// Programmatic token override for tests and embedders.
+    pub auth_token_value: Option<String>,
+}
+
+impl Default for CloudflareConfig {
+    fn default() -> Self {
+        Self {
+            api_base_url: String::new(),
+            auth_token_env: DEFAULT_CLOUDFLARE_AUTH_TOKEN_ENV.into(),
+            device_id: DEFAULT_CLOUDFLARE_DEVICE_ID,
+            device_name: DEFAULT_CLOUDFLARE_DEVICE_NAME.into(),
+            auth_token_value: None,
+        }
+    }
+}
+
+impl CloudflareConfig {
+    pub fn auth_token(&self) -> Result<String, String> {
+        resolve_secret(self.auth_token_value.as_deref(), &self.auth_token_env)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let base = self.api_base_url.trim();
+        if base.is_empty() {
+            return Err("cloudflare.api_base_url must not be empty.".into());
+        }
+        reqwest::Url::parse(base)
+            .map_err(|error| format!("Invalid cloudflare.api_base_url {base:?}: {error}"))?;
+        if self.device_id == 0 {
+            return Err("cloudflare.device_id must be greater than zero.".into());
+        }
+        if self.device_name.trim().is_empty() {
+            return Err("cloudflare.device_name must not be empty.".into());
+        }
+        self.auth_token()?;
+        Ok(())
+    }
+}
 
 /// How the Telegram adapter receives updates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -149,6 +233,12 @@ pub struct ServerConfig {
     /// without mutating process-wide environment variables.
     pub auth_token_value: Option<String>,
     pub telegram: TelegramConfig,
+    /// Durable Ordinary Research storage target.
+    pub storage_backend: StorageBackend,
+    /// Optional byte cap for the local attachment cache in `cloudflare` mode.
+    /// `None` keeps every cached blob (matching authoritative SQLite semantics).
+    pub attachment_cache_max_bytes: Option<u64>,
+    pub cloudflare: CloudflareConfig,
 }
 
 impl Default for ServerConfig {
@@ -165,6 +255,9 @@ impl Default for ServerConfig {
             default_agent: None,
             auth_token_value: None,
             telegram: TelegramConfig::default(),
+            storage_backend: StorageBackend::default(),
+            attachment_cache_max_bytes: None,
+            cloudflare: CloudflareConfig::default(),
         }
     }
 }
@@ -182,6 +275,18 @@ struct FileConfig {
     default_model: Option<String>,
     default_agent: Option<String>,
     telegram: Option<FileTelegramConfig>,
+    storage_backend: Option<StorageBackend>,
+    attachment_cache_max_bytes: Option<u64>,
+    cloudflare: Option<FileCloudflareConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileCloudflareConfig {
+    api_base_url: Option<String>,
+    auth_token_env: Option<String>,
+    device_id: Option<u32>,
+    device_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -252,6 +357,26 @@ impl ServerConfig {
         if file.default_agent.is_some() {
             self.default_agent = file.default_agent;
         }
+        if let Some(value) = file.storage_backend {
+            self.storage_backend = value;
+        }
+        if let Some(value) = file.attachment_cache_max_bytes {
+            self.attachment_cache_max_bytes = Some(value);
+        }
+        if let Some(cloudflare) = file.cloudflare {
+            if let Some(value) = cloudflare.api_base_url {
+                self.cloudflare.api_base_url = value;
+            }
+            if let Some(value) = cloudflare.auth_token_env {
+                self.cloudflare.auth_token_env = value;
+            }
+            if let Some(value) = cloudflare.device_id {
+                self.cloudflare.device_id = value;
+            }
+            if let Some(value) = cloudflare.device_name {
+                self.cloudflare.device_name = value;
+            }
+        }
         if let Some(telegram) = file.telegram {
             if let Some(value) = telegram.enabled {
                 self.telegram.enabled = value;
@@ -321,6 +446,25 @@ impl ServerConfig {
         if let Ok(value) = env::var("PLANNING_TELEGRAM_API_BASE_URL") {
             self.telegram.api_base_url = value;
         }
+        if let Ok(value) = env::var("PLANNING_STORAGE_BACKEND") {
+            self.storage_backend = StorageBackend::parse(&value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_ATTACHMENT_CACHE_MAX_BYTES") {
+            self.attachment_cache_max_bytes =
+                Some(parse_u64("PLANNING_ATTACHMENT_CACHE_MAX_BYTES", &value)?);
+        }
+        if let Ok(value) = env::var("PLANNING_CLOUDFLARE_API_BASE_URL") {
+            self.cloudflare.api_base_url = value;
+        }
+        if let Ok(value) = env::var("PLANNING_CLOUDFLARE_AUTH_TOKEN_ENV") {
+            self.cloudflare.auth_token_env = value;
+        }
+        if let Ok(value) = env::var("PLANNING_CLOUDFLARE_DEVICE_ID") {
+            self.cloudflare.device_id = parse_u32("PLANNING_CLOUDFLARE_DEVICE_ID", &value)?;
+        }
+        if let Ok(value) = env::var("PLANNING_CLOUDFLARE_DEVICE_NAME") {
+            self.cloudflare.device_name = value;
+        }
         Ok(())
     }
 
@@ -349,6 +493,11 @@ impl ServerConfig {
         self.telegram.allowed_chat_ids.sort_unstable();
         self.telegram.allowed_chat_ids.dedup();
         self.telegram.validate()?;
+        self.cloudflare.api_base_url =
+            self.cloudflare.api_base_url.trim_end_matches('/').to_string();
+        if self.storage_backend == StorageBackend::Cloudflare {
+            self.cloudflare.validate()?;
+        }
         Ok(())
     }
 
@@ -419,6 +568,20 @@ fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
         "0" | "false" | "no" | "off" => Ok(false),
         other => Err(format!("{name} must be true or false, not {other:?}")),
     }
+}
+
+fn parse_u64(name: &str, value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{name} must be a non-negative integer, not {value:?}"))
+}
+
+fn parse_u32(name: &str, value: &str) -> Result<u32, String> {
+    value
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{name} must be a positive integer, not {value:?}"))
 }
 
 fn parse_chat_ids(value: &str) -> Result<Vec<i64>, String> {
@@ -561,6 +724,78 @@ api_base_url = "http://127.0.0.1:9/"
 
         let disabled = TelegramConfig::default();
         disabled.validate().unwrap();
+    }
+
+    #[test]
+    fn toml_cloudflare_section_maps_backend_and_cache_cap() {
+        let file: FileConfig = toml::from_str(
+            r#"
+storage_backend = "cloudflare"
+attachment_cache_max_bytes = 2147483648
+[cloudflare]
+api_base_url = "https://sync.example.com/"
+auth_token_env = "CUSTOM_SYNC_TOKEN"
+device_id = 7
+device_name = "lighthouse-server"
+"#,
+        )
+        .unwrap();
+        let mut config = ServerConfig::default();
+        config.cloudflare.auth_token_value = Some("fixture-token".into());
+        config.apply_file(file);
+        assert_eq!(config.storage_backend, StorageBackend::Cloudflare);
+        assert_eq!(
+            config.attachment_cache_max_bytes,
+            Some(2_147_483_648)
+        );
+        assert_eq!(config.cloudflare.api_base_url, "https://sync.example.com/");
+        assert_eq!(config.cloudflare.auth_token_env, "CUSTOM_SYNC_TOKEN");
+        assert_eq!(config.cloudflare.device_id, 7);
+        assert_eq!(config.cloudflare.device_name, "lighthouse-server");
+        config.cloudflare.api_base_url = "https://sync.example.com".into();
+        config.cloudflare.validate().unwrap();
+    }
+
+    #[test]
+    fn cloudflare_validation_requires_url_token_and_device() {
+        let mut config = CloudflareConfig {
+            auth_token_value: Some("fixture-token".into()),
+            ..CloudflareConfig::default()
+        };
+        assert!(config.validate().unwrap_err().contains("api_base_url"));
+
+        config.api_base_url = "not a url".into();
+        assert!(config.validate().unwrap_err().contains("api_base_url"));
+
+        config.api_base_url = "https://sync.example.com".into();
+        config.auth_token_value = None;
+        config.auth_token_env = "PLANNING_TEST_MISSING_SYNC_TOKEN".into();
+        assert!(config.validate().unwrap_err().contains("SYNC_TOKEN"));
+
+        config.auth_token_value = Some("fixture-token".into());
+        config.device_id = 0;
+        assert!(config.validate().unwrap_err().contains("device_id"));
+
+        config.device_id = 1;
+        config.device_name.clear();
+        assert!(config.validate().unwrap_err().contains("device_name"));
+    }
+
+    #[test]
+    fn storage_backend_and_numeric_parsers_are_strict() {
+        assert_eq!(
+            StorageBackend::parse("Cloudflare").unwrap(),
+            StorageBackend::Cloudflare
+        );
+        assert_eq!(StorageBackend::parse("sqlite").unwrap(), StorageBackend::Sqlite);
+        assert!(StorageBackend::parse("d1").is_err());
+        assert_eq!(
+            parse_u64("CACHE", "2048").unwrap(),
+            2048
+        );
+        assert!(parse_u64("CACHE", "2GiB").is_err());
+        assert_eq!(parse_u32("DEVICE", "12").unwrap(), 12);
+        assert!(parse_u32("DEVICE", "0x1").is_err());
     }
 
     #[test]

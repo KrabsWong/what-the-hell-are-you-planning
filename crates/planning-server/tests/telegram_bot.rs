@@ -337,6 +337,9 @@ impl Harness {
                 bot_token_value: Some("fixture-bot-token".into()),
                 webhook_secret_value: Some("fixture-webhook-secret".into()),
             },
+            storage_backend: Default::default(),
+            attachment_cache_max_bytes: None,
+            cloudflare: Default::default(),
         };
         Self {
             _dir: dir,

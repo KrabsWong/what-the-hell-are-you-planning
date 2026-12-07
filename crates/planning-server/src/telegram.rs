@@ -6,7 +6,7 @@
 //! stay in sync. Network calls always happen outside the engine lock.
 
 use crate::{
-    attachments,
+    attachments::{self, AttachmentBackend},
     config::{TelegramConfig, TelegramMode},
     engine::Engine,
     error::ApiError,
@@ -560,7 +560,7 @@ pub struct TelegramBot {
     hub: Arc<EventsHub>,
     state: Mutex<TelegramState>,
     state_path: PathBuf,
-    data_dir: PathBuf,
+    attachments: Arc<AttachmentBackend>,
     allowed_chat_ids: HashSet<i64>,
 }
 
@@ -571,6 +571,7 @@ impl TelegramBot {
         engine: Arc<Mutex<Engine>>,
         hub: Arc<EventsHub>,
         data_dir: PathBuf,
+        attachments: Arc<AttachmentBackend>,
     ) -> Result<Self, String> {
         config.validate()?;
         let state_path = data_dir.join(STATE_FILE);
@@ -583,7 +584,7 @@ impl TelegramBot {
             hub,
             state: Mutex::new(state),
             state_path,
-            data_dir,
+            attachments,
             allowed_chat_ids,
         })
     }
@@ -1336,48 +1337,63 @@ impl TelegramBot {
         requested: Option<u64>,
         topic: Option<u64>,
     ) -> Result<(u64, String), String> {
+        let run_id = self.resolve_report_run(requested, topic)?;
+        let body = self.resolve_report_body(run_id)?;
+        Ok((run_id, body))
+    }
+
+    fn resolve_report_run(
+        &self,
+        requested: Option<u64>,
+        topic: Option<u64>,
+    ) -> Result<u64, String> {
         self.engine_action(|engine| {
-            let run_id = match requested {
-                Some(id) => id,
-                None => {
-                    let store = engine.store();
-                    let succeeded = |run: &&planning_core::domain::AgentRun| {
-                        run.status == "Succeeded"
-                            && run.project_plan.is_none()
-                            && topic.is_none_or(|topic| {
-                                store
-                                    .task_topic(run.task_id)
-                                    .is_some_and(|task_topic| task_topic.id == topic)
-                            })
-                    };
-                    let candidate = store
-                        .runs()
-                        .iter()
-                        .rev()
-                        .find(|run| {
-                            succeeded(run) && run.research_kind == Some(ResearchKind::Advise)
-                        })
-                        .or_else(|| store.runs().iter().rev().find(succeeded));
-                    match (candidate, topic) {
-                        (Some(run), _) => run.id,
-                        (None, Some(topic)) => {
-                            return Err(ApiError::not_found(format!(
-                                "Topic #{topic} has no completed report yet."
-                            )));
-                        }
-                        (None, None) => store
-                            .latest_ordinary_result_run()
-                            .filter(|run| run.status == "Succeeded")
-                            .map(|run| run.id)
-                            .ok_or_else(|| {
-                                ApiError::not_found("There is no completed report yet.")
-                            })?,
-                    }
-                }
+            if let Some(id) = requested {
+                return Ok(id);
+            }
+            let store = engine.store();
+            let succeeded = |run: &&planning_core::domain::AgentRun| {
+                run.status == "Succeeded"
+                    && run.project_plan.is_none()
+                    && topic.is_none_or(|topic| {
+                        store
+                            .task_topic(run.task_id)
+                            .is_some_and(|task_topic| task_topic.id == topic)
+                    })
             };
-            let body = engine.run_body(run_id)?;
-            Ok((run_id, body.output.unwrap_or_default()))
+            let candidate = store
+                .runs()
+                .iter()
+                .rev()
+                .find(|run| {
+                    succeeded(run) && run.research_kind == Some(ResearchKind::Advise)
+                })
+                .or_else(|| store.runs().iter().rev().find(succeeded));
+            match (candidate, topic) {
+                (Some(run), _) => Ok(run.id),
+                (None, Some(topic)) => Err(ApiError::not_found(format!(
+                    "Topic #{topic} has no completed report yet."
+                ))),
+                (None, None) => store
+                    .latest_ordinary_result_run()
+                    .filter(|run| run.status == "Succeeded")
+                    .map(|run| run.id)
+                    .ok_or_else(|| ApiError::not_found("There is no completed report yet.")),
+            }
         })
+    }
+
+    fn resolve_report_body(&self, run_id: u64) -> Result<String, String> {
+        let local = self.engine_action(|engine| engine.local_run_body(run_id))?;
+        if let Some(output) = local.output {
+            return Ok(output);
+        }
+        // Fetch outside the engine lock: Cloudflare reads are network requests.
+        match self.attachments.remote_run_body(run_id) {
+            Some(Ok(Some(body))) => Ok(body),
+            Some(Ok(None)) | None => Ok(String::new()),
+            Some(Err(error)) => Err(error),
+        }
     }
 
     async fn deliver_report(&self, chat_id: i64, run_id: u64, body: &str) {
@@ -1807,7 +1823,10 @@ impl TelegramBot {
             return Err("Attachment exceeds the 25 MiB limit.".into());
         }
         let sha = attachments::digest(&bytes);
-        attachments::write(&self.data_dir, &sha, &bytes).map_err(|error| error.error)?;
+        let (media_type, extension) = attachments::sniff_media_type(&bytes);
+        self.attachments
+            .write(&sha, &bytes, media_type, extension)
+            .map_err(|error| error.error)?;
         tracing::info!(chat_id, name, sha, "stored Telegram attachment");
         Ok(sha)
     }

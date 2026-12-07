@@ -1,6 +1,7 @@
 //! Boot sequence, shared state, and the background scheduler thread.
 
 use crate::{
+    attachments::AttachmentBackend,
     config::ServerConfig,
     engine::{Engine, SideEffect},
     error::ApiError,
@@ -24,6 +25,7 @@ pub struct AppState {
     token: Arc<String>,
     pub hub: Arc<EventsHub>,
     pub engine: Arc<Mutex<Engine>>,
+    pub attachments: Arc<AttachmentBackend>,
     pub idempotency: Arc<Mutex<IdempotencyCache>>,
     /// Set during boot when `telegram.enabled` is true. The webhook route uses
     /// it to feed updates; polling mode uses it through [`TelegramWorker`].
@@ -80,7 +82,12 @@ impl ServerRuntime {
     ) -> Result<Self, String> {
         let token = config.auth_token()?;
         let hub = Arc::new(EventsHub::new());
-        let engine = Engine::boot(config.clone(), &hub).map_err(|error| error.error)?;
+        let attachments = Arc::new(
+            AttachmentBackend::from_config(&config)
+                .map_err(|error| format!("Cannot initialize attachment storage: {error}"))?,
+        );
+        let engine = Engine::boot(config.clone(), &hub, attachments.clone())
+            .map_err(|error| error.error)?;
         let engine = Arc::new(Mutex::new(engine));
         let hub_for_worker = hub.clone();
         let telegram_mode = config.telegram.mode;
@@ -96,6 +103,7 @@ impl ServerRuntime {
                 engine.clone(),
                 hub.clone(),
                 config.data_dir.clone(),
+                attachments.clone(),
             )?))
         } else {
             None
@@ -105,6 +113,7 @@ impl ServerRuntime {
             token: Arc::new(token),
             hub: hub.clone(),
             engine,
+            attachments,
             idempotency: Arc::new(Mutex::new(IdempotencyCache::new())),
             telegram: OnceLock::new(),
         });

@@ -135,6 +135,9 @@ impl Harness {
             default_agent: Some("OpenCode".into()),
             auth_token_value: Some(token.clone()),
             telegram: Default::default(),
+            storage_backend: Default::default(),
+            attachment_cache_max_bytes: None,
+            cloudflare: Default::default(),
         };
         Self {
             _dir: dir,

@@ -1,14 +1,20 @@
 //! Authoritative in-memory Research store, SQLite v4 writer, and live scheduler.
 
-use crate::{bootstrap, config::ServerConfig, error::ApiError, events::EventsHub};
+use crate::{
+    attachments::AttachmentBackend,
+    bootstrap,
+    config::{ServerConfig, StorageBackend},
+    error::ApiError,
+    events::EventsHub,
+    storage::{self, Persistence},
+};
 use agent_runtime::{
     notification as notification_runtime, opencode, report_publish as publish_runtime,
     research_runtime::{ActiveRun, ResearchRuntime, ResearchSink},
     search,
 };
 use planning_core::{
-    attachments,
-    domain::{AgentRun, Project, ProjectKind, Stage, Store},
+    domain::{AgentRun, Project, ProjectKind, REMOTE_ID_EPOCH_MS, Stage, Store},
     persistence_journal::{ChangeJournal, EntityChange, EntityPayload, JournalError},
     report_publish::Publication,
     request_planning::is_understanding_run,
@@ -19,13 +25,13 @@ use planning_core::{
         CommandResponse, HealthResponse, RunBodyResponse, ServerCapabilities, SettingsUpdate,
         StorePatched,
     },
-    sqlite_v4::SqliteV4,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -62,11 +68,12 @@ pub struct TopicMutation {
 
 pub struct Engine {
     store: Store,
-    database: SqliteV4,
+    persistence: Persistence,
     journal: ChangeJournal,
     workspace: u64,
     server_rev: u64,
     config: ServerConfig,
+    attachments: Arc<AttachmentBackend>,
     active_runs: Vec<ActiveRun>,
     queued_runs: Vec<(u64, Vec<PathBuf>)>,
     run_tasks: HashMap<u64, u64>,
@@ -93,7 +100,11 @@ impl ResearchSink for ServerSink<'_> {
 }
 
 impl Engine {
-    pub fn boot(config: ServerConfig, hub: &EventsHub) -> Result<Self, ApiError> {
+    pub fn boot(
+        config: ServerConfig,
+        hub: &EventsHub,
+        attachments: Arc<AttachmentBackend>,
+    ) -> Result<Self, ApiError> {
         fs::create_dir_all(&config.data_dir).map_err(|error| {
             ApiError::internal(format!("Cannot create data directory: {error}"))
         })?;
@@ -114,29 +125,30 @@ impl Engine {
             })?;
         }
 
-        let path = config.database_path();
-        let (database, workspace) = if path.is_file() {
-            let incarnation = SqliteV4::read_incarnation(&path).map_err(ApiError::internal)?;
-            (
-                SqliteV4::open(&path, &data_dir, incarnation).map_err(ApiError::internal)?,
-                incarnation,
-            )
-        } else {
-            let incarnation = random_incarnation();
-            (
-                SqliteV4::create_seeded(&path, &data_dir, incarnation, &Store::empty())
-                    .map_err(ApiError::internal)?,
-                incarnation,
-            )
-        };
-        let durable = database.durable_generation().map_err(ApiError::internal)?;
-        let mut store = database.load_store().map_err(ApiError::internal)?;
+        let booted = storage::boot(&config, &data_dir).map_err(ApiError::internal)?;
+        let mut store = booted.store;
         store.strip_automation_data();
         planning_core::persistence_live::normalize_loaded(&mut store)
             .map_err(ApiError::internal)?;
-        store.use_server_id_allocator(epoch_ms());
+        match config.storage_backend {
+            // Local SQLite remains the sole writer with the reserved server
+            // bucket (device_id = 0), exactly as before.
+            StorageBackend::Sqlite => store.use_server_id_allocator(epoch_ms()),
+            // D1 keeps per-device buckets. Hydration already installed this
+            // allocator; setting it again after startup recovery keeps newly
+            // allocated ids inside the configured server bucket.
+            StorageBackend::Cloudflare => {
+                store.set_remote_device_id(config.cloudflare.device_id, REMOTE_ID_EPOCH_MS)
+            }
+        }
         apply_server_settings(&mut store, &config);
         ensure_project_directories(&mut store, &config);
+        if config.storage_backend == StorageBackend::Cloudflare {
+            // A replacement server starts with an empty local disk. Recreate
+            // only directories the server itself manages; user-supplied
+            // external paths are never created here.
+            restore_managed_project_directories(&store, &config);
+        }
 
         let now = chrono::Utc::now().timestamp();
         store.recover_interrupted_runs();
@@ -145,13 +157,16 @@ impl Engine {
         recover_publications(&mut store);
         store.recover_notification_jobs(now);
 
+        let workspace = booted.workspace;
+        let durable = booted.rev;
         let mut engine = Self {
             store,
-            database,
+            persistence: booted.persistence,
             journal: ChangeJournal::resume(workspace, durable),
             workspace,
             server_rev: durable,
             config,
+            attachments,
             active_runs: vec![],
             queued_runs: vec![],
             run_tasks: HashMap::new(),
@@ -209,16 +224,36 @@ impl Engine {
     }
 
     pub fn run_body(&self, run_id: u64) -> Result<RunBodyResponse, ApiError> {
+        let local = self.local_run_body(run_id)?;
+        if local.output.is_some() {
+            return Ok(local);
+        }
+        if matches!(self.persistence, Persistence::Cloudflare(_)) {
+            let output = self.persistence.body(run_id).map_err(ApiError::internal)?;
+            return Ok(RunBodyResponse { run_id, output });
+        }
+        Ok(local)
+    }
+
+    /// Read whatever is already local (the in-memory output or, in SQLite
+    /// mode, the local body table) without touching Cloudflare. The HTTP route
+    /// uses this to release the engine lock before a remote body fetch.
+    pub fn local_run_body(&self, run_id: u64) -> Result<RunBodyResponse, ApiError> {
         let run = self
             .store
             .runs()
             .iter()
             .find(|run| run.id == run_id)
             .ok_or_else(|| ApiError::not_found("Run not found."))?;
-        let output = if run.output.trim().is_empty() {
-            self.database.body(run_id).map_err(ApiError::internal)?
-        } else {
+        let output = if !run.output.trim().is_empty() {
             Some(run.output.clone())
+        } else {
+            match &self.persistence {
+                Persistence::Sqlite(database) => {
+                    database.body(run_id).map_err(ApiError::internal)?
+                }
+                Persistence::Cloudflare(_) => None,
+            }
         };
         Ok(RunBodyResponse { run_id, output })
     }
@@ -246,12 +281,12 @@ impl Engine {
             }
         };
         let revision = group.generation();
-        if let Err(error) = self.database.commit_group(&group) {
-            let durable = self.database.durable_generation().unwrap_or(0);
+        if let Err(error) = self.persistence.commit(&group) {
+            let durable = self.persistence.durable_rev();
             self.journal = ChangeJournal::resume(self.workspace, durable);
             self.server_rev = durable;
             return Err(ApiError::internal(format!(
-                "Cannot commit workspace revision {revision}: {error:?}"
+                "Cannot commit workspace revision {revision}: {error}"
             )));
         }
         self.store.retire_store_delta(&delta);
@@ -985,7 +1020,7 @@ impl Engine {
         .map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
         prepare_execution_dispatch(&self.store, &mut run)?;
-        let files = prepare_materials(&self.store, &mut run, &self.config.data_dir)?;
+        let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
         self.queued_runs.push((id, files));
@@ -1104,7 +1139,7 @@ impl Engine {
         let mut run = self.store.prepare_run(task_id).map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
         prepare_execution_dispatch(&self.store, &mut run)?;
-        let files = prepare_materials(&self.store, &mut run, &self.config.data_dir)?;
+        let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
         self.queued_runs.push((id, files));
@@ -1413,9 +1448,7 @@ impl Engine {
                 let files = retry
                     .attachments
                     .iter()
-                    .filter_map(|attachment| {
-                        attachments::resolve(&self.config.data_dir, attachment).ok()
-                    })
+                    .filter_map(|attachment| self.attachments.resolve(attachment).ok())
                     .collect::<Vec<_>>();
                 let retry_id = retry.id;
                 let retry_task = retry.task_id;
@@ -1470,7 +1503,7 @@ impl Engine {
         let files = run
             .attachments
             .iter()
-            .filter_map(|attachment| attachments::resolve(&self.config.data_dir, attachment).ok())
+            .filter_map(|attachment| self.attachments.resolve(attachment).ok())
             .collect::<Vec<_>>();
         let report = research::parse_report_in_dir(
             &run.output,
@@ -1980,7 +2013,7 @@ fn prepare_execution_dispatch(store: &Store, run: &mut AgentRun) -> Result<(), A
 fn prepare_materials(
     store: &Store,
     run: &mut AgentRun,
-    data_dir: &Path,
+    attachment_backend: &AttachmentBackend,
 ) -> Result<Vec<PathBuf>, ApiError> {
     if run.research_kind == Some(ResearchKind::Collect) && run.planning_owner.is_none() {
         let allow_external_actions = store.research_config().allow_external_actions;
@@ -2033,7 +2066,8 @@ fn prepare_materials(
     let mut files = Vec::with_capacity(materials.len());
     for material in &materials {
         files.push(
-            attachments::resolve(data_dir, material)
+            attachment_backend
+                .resolve(material)
                 .map_err(|error| ApiError::invalid(format!("Attachment unavailable: {error}")))?,
         );
     }
@@ -2096,6 +2130,25 @@ fn ensure_project_directories(store: &mut Store, config: &ServerConfig) {
     }
 }
 
+fn restore_managed_project_directories(store: &Store, config: &ServerConfig) {
+    for project in store.projects() {
+        if project.kind != ProjectKind::User || project.directory.trim().is_empty() {
+            continue;
+        }
+        let path = Path::new(&project.directory);
+        if config.is_server_managed_project_dir(path, project.id) && !path.exists() {
+            if let Err(error) = fs::create_dir_all(path) {
+                tracing::warn!(
+                    project = project.id,
+                    directory = %path.display(),
+                    %error,
+                    "cannot recreate managed project directory"
+                );
+            }
+        }
+    }
+}
+
 fn recover_publications(store: &mut Store) {
     let ids: Vec<String> = store
         .publications()
@@ -2144,13 +2197,4 @@ fn epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn random_incarnation() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(1);
-    ((nanos ^ (u64::from(std::process::id()) << 32) ^ 0x53_45_52_56_45_52) & (i64::MAX as u64))
-        .max(1)
 }

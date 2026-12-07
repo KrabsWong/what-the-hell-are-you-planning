@@ -13,6 +13,7 @@ pub mod events;
 pub mod idempotency;
 pub mod routes;
 pub mod runtime;
+pub mod storage;
 pub mod telegram;
 
 pub use config::ServerConfig;

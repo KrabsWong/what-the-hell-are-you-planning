@@ -38,6 +38,27 @@ pub struct RemoteRuntime {
 }
 
 impl RemoteRuntime {
+    /// Build a headless server runtime. The central `planning-server` owns no
+    /// local automations database and installs attachment transport explicitly,
+    /// so this constructor keeps those process-global concerns out of the way.
+    pub fn for_server(
+        config: RemoteConfig,
+        api: RemoteApi,
+        data_dir: PathBuf,
+        workspace: u64,
+    ) -> Self {
+        Self {
+            config,
+            api,
+            rev: Arc::new(AtomicU64::new(0)),
+            meta_cache: BTreeMap::new(),
+            data_dir,
+            workspace,
+            local_automations_db: PathBuf::new(),
+            local_automations_incarnation: 0,
+        }
+    }
+
     pub fn rev(&self) -> u64 {
         self.rev.load(Ordering::Relaxed)
     }

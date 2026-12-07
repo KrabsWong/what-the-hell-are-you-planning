@@ -723,10 +723,13 @@ async fn telegram_bot_drives_research_and_survives_restart() {
         .await;
     assert_eq!(project_edit.chat_id, ALLOWED_CHAT);
     assert!(
-        project_edit
-            .text
-            .contains("Analyze Q4 cloud GPU spot pricing"),
-        "topic name missing from {project_edit:?}"
+        project_edit.text.contains("Telegram Research"),
+        "project name missing from {project_edit:?}"
+    );
+    let project_keyboard = serde_json::to_string(&project_edit.keyboard).unwrap();
+    assert!(
+        project_keyboard.contains("Analyze Q4 cloud GPU spot prici"),
+        "topic title missing from project buttons: {project_edit:?}"
     );
     let project_buttons = edit_callbacks(&project_edit);
     assert!(
@@ -747,15 +750,13 @@ async fn telegram_bot_drives_research_and_survives_restart() {
             edit.message_id == topic_message_id
         })
         .await;
-    assert!(overview.text.starts_with("Active topic:"));
-    assert!(overview.text.contains("Publication"));
+    assert!(overview.text.contains("Analyze Q4 cloud GPU spot pricing"));
     assert!(overview.text.contains("Online"));
     assert!(overview.text.contains(&publication_url));
-    assert!(overview.text.contains("Status:"));
-    assert!(overview.text.contains("Completed reports"));
+    let overview_keyboard = serde_json::to_string(&overview.keyboard).unwrap();
     assert!(
-        overview.text.contains(&format!("#{report_run}")),
-        "completed run missing from {overview:?}"
+        overview_keyboard.contains(&format!("#{report_run} ")),
+        "titled report button missing from {overview:?}"
     );
     let overview_buttons = edit_callbacks(&overview);
     assert!(
@@ -782,7 +783,7 @@ async fn telegram_bot_drives_research_and_survives_restart() {
             edit.message_id == back_topics_id
         })
         .await;
-    assert!(back_topics.text.contains("Topics"));
+    assert!(back_topics.text.contains("Tap a topic below:"));
     assert!(
         edit_callbacks(&back_topics)
             .iter()

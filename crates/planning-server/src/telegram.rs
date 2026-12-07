@@ -41,9 +41,6 @@ const POLL_TIMEOUT_SECONDS: u64 = 30;
 const MAX_TRACKED_MESSAGES: usize = 512;
 const MAX_TRACKED_MILESTONES: usize = 8_192;
 
-/// Drill-down listings keep the message under [`MAX_MESSAGE_CHARS`] without
-/// dropping whole projects, so each project gets a bounded block of lines.
-const MAX_TOPICS_PER_PROJECT_TEXT: usize = 8;
 const MAX_TOPICS_PER_PROJECT_BUTTONS: usize = 6;
 const MAX_PROJECT_BUTTONS: usize = 12;
 const MAX_REPORTS_PER_TOPIC: usize = 8;
@@ -1741,16 +1738,11 @@ impl TelegramBot {
             return;
         }
         let mut text = String::from("Projects\nTap a project to open its topics.");
-        for (id, name) in projects.iter().take(MAX_PROJECT_BUTTONS) {
-            let line = format!("\n• #{id} {}", truncate_chars(name, MAX_LIST_NAME_CHARS));
-            if !push_bounded(&mut text, &line, MAX_MESSAGE_CHARS) {
-                push_bounded(
-                    &mut text,
-                    "\n… remaining projects are hidden for length.",
-                    MAX_MESSAGE_CHARS,
-                );
-                break;
-            }
+        if projects.len() > MAX_PROJECT_BUTTONS {
+            text.push_str(&format!(
+                " (showing {MAX_PROJECT_BUTTONS} of {})",
+                projects.len()
+            ));
         }
         let rows: Vec<Vec<InlineButton>> = projects
             .iter()
@@ -1803,24 +1795,17 @@ impl TelegramBot {
             }
         };
         let mut text = format!(
-            "Active project: #{project_id} {}",
+            "#{project_id} {}",
             truncate_chars(&name, MAX_LIST_NAME_CHARS)
         );
         if topics.is_empty() {
-            text.push_str("\n\nNo topics yet. Send /research <question> to start one.");
+            text.push_str("\nNo topics yet. Send /research <question> to start one.");
         } else {
-            text.push_str("\n\nTopics");
-            for (index, topic) in topics.iter().enumerate() {
-                if index == MAX_TOPICS_PER_PROJECT_TEXT {
-                    let more = topics.len() - index;
-                    text.push_str(&format!("\n… {more} more topic(s)."));
-                    break;
-                }
+            text.push_str("\nTap a topic below:");
+            if topics.len() > MAX_TOPICS_PER_PROJECT_BUTTONS {
                 text.push_str(&format!(
-                    "\n  • #{} {} — {}",
-                    topic.id,
-                    truncate_chars(&topic.name, MAX_LIST_NAME_CHARS),
-                    topic.status_label()
+                    " (showing {MAX_TOPICS_PER_PROJECT_BUTTONS} of {})",
+                    topics.len()
                 ));
             }
         }
@@ -1869,46 +1854,33 @@ impl TelegramBot {
             }
         };
         let mut text = format!(
-            "Active topic: #{} {}\nProject: #{project_id} {}\nStatus: {}",
+            "#{project_id} {} › #{} {}",
+            truncate_chars(&project_name, MAX_LIST_NAME_CHARS),
             view.id,
             truncate_chars(&view.name, MAX_LIST_NAME_CHARS),
-            truncate_chars(&project_name, MAX_LIST_NAME_CHARS),
-            view.status_label()
         );
-        text.push_str("\n\nPublication");
         match &view.publication {
             Some(publication) => {
-                text.push_str(&format!(
-                    "\n- {} — {}",
-                    truncate_chars(&publication.title, MAX_LIST_NAME_CHARS),
-                    publication.status
-                ));
-                text.push_str(&format!("\n  {}", publication.url));
+                text.push_str(&format!("\n{}\n{}", publication.status, publication.url));
             }
-            None => text.push_str("\n- Not published yet."),
+            None => {
+                text.push_str(&format!("\nStatus: {}", view.status_label()));
+            }
         }
-        text.push_str("\n\nCompleted reports");
         if view.reports.is_empty() {
-            text.push_str("\n- None yet.");
+            text.push_str("\n\nNo completed reports yet.");
             if let Some(status) = &view.latest_status {
-                text.push_str(&format!("\nLatest run status: {status}."));
+                text.push_str(&format!(" Latest run: {status}."));
             }
         } else {
-            for report in &view.reports {
-                text.push_str(&format!(
-                    "\n- #{} {}",
-                    report.run_id,
-                    truncate_chars(&report.title, MAX_LIST_NAME_CHARS)
-                ));
-            }
-            text.push_str("\n\nTap a report button to receive the full report.");
+            text.push_str("\n\nTap a report below to view it:");
         }
         let mut rows: Vec<Vec<InlineButton>> = view
             .reports
             .iter()
             .map(|report| {
                 vec![button(
-                    format!("Report #{}", report.run_id),
+                    button_label(&format!("#{} {}", report.run_id, report.title)),
                     format!("report:{}", report.run_id),
                 )]
             })
@@ -2258,16 +2230,6 @@ fn truncate_chars(value: &str, limit: usize) -> String {
 
 fn button_label(value: &str) -> String {
     truncate_chars(value.trim(), MAX_BUTTON_LABEL_CHARS)
-}
-
-/// Append a line only when the final message still fits Telegram's limit. The
-/// caller decides how to summarize whatever was clipped.
-fn push_bounded(text: &mut String, line: &str, limit: usize) -> bool {
-    if text.chars().count() + line.chars().count() > limit {
-        return false;
-    }
-    text.push_str(line);
-    true
 }
 
 fn attachment_file(message: &TelegramMessage) -> Option<(String, String)> {

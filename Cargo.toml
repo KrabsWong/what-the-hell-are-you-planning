@@ -13,7 +13,7 @@ resolver = "2"
 
 [dependencies]
 markdown = "=1.0.0"
-gpui-kit = { version = "=0.9.1", features = ["gpui-fast"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
@@ -33,7 +33,7 @@ chrono-tz = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "rustls-tls"] }
 
 [dev-dependencies]
-gpui-kit = { version = "=0.9.1", features = ["gpui-fast", "test-support"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.4" }

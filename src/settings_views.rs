@@ -485,7 +485,7 @@ impl TaskApp {
             None => tr("Check for Updates…"),
         };
         let direct_dependencies: &[(&str, &str)] = &[
-            ("gpui-kit", "0.9.1"),
+            ("gpui-kit", "0.12.0"),
             ("markdown", "1.0.0"),
             ("rusqlite (bundled)", "0.39"),
             ("serde / serde_json", "1"),

@@ -325,7 +325,7 @@ if guard.returncode != 2 or 'No workspace was opened.' not in guard.stderr:
 source_root = pathlib.Path(args.source_root).resolve()
 main_source = (source_root/'src/main.rs').read_text()
 flags = set(re.findall(r'arg == "(--qa[^" ]*)"', main_source))
-historical = json.loads((root/'doc/review-2026-11-08/evidence/qa-entrypoint-index.json').read_text())
+historical = json.loads((root/'docs/qa/qa-entrypoint-index.json').read_text())
 assert {entry['entry'] for entry in historical} <= flags, 'Historical coverage disappeared; review explicitly'
 crash_children = {'--qa-dispatch-crash': 'dispatch_admission_crash', '--qa-v4-crash': 'v4_crash'}
 assert set(crash_children) <= flags

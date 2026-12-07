@@ -57,7 +57,7 @@ Saving a draft or generating a plan never runs research. Enabling approves that 
 
 Runs happen only while the app is open and the computer is awake. With the default **Only the latest missed period**, the newest missed period runs if it is within the configured allowed delay; a newest period older than that is skipped, and older periods are summarized instead of replayed. **Skip all missed periods** skips every missed trigger and waits for the next future one. Pausing never backfills the paused interval. **Run manually** uses the same approval and automation queue but does not move the schedule. Each automation can have one running period and one waiting request, uses its own concurrency pool (default 2) instead of the research limit or Topic FIFO, and allows one immediate stop plus the existing bounded retries. Automation and research queues are independent; only genuine shared folders, browser Spaces or sessions still serialize work.
 
-Automations reuse the normal research execution path: the same `prepare_run`, the agent and model selected in Settings (OpenCode or Codex), the same working-directory rules and the same JSON result contract. There is no separate automation agent profile and no build-level gate. Because no one is watching a scheduled period, the prompt records an evidence gap and continues when a site needs sign-in, a CAPTCHA or browser handoff instead of waiting for input. Automations are intended for information collection, analysis and local reports. Obvious external-action requests are rejected when you continue, including planner-generated goal and step text, as input validation and prompt guidance, not as a runtime sandbox; approved steps use the selected agent's normal permissions, and report contents still need human review. See the [route and action matrix](doc/ROUTE_ACTION_MATRIX.md) and [research workflow strategy](doc/RESEARCH_WORKFLOW_STRATEGY.md).
+Automations reuse the normal research execution path: the same `prepare_run`, the agent and model selected in Settings (OpenCode or Codex), the same working-directory rules and the same JSON result contract. There is no separate automation agent profile and no build-level gate. Because no one is watching a scheduled period, the prompt records an evidence gap and continues when a site needs sign-in, a CAPTCHA or browser handoff instead of waiting for input. Automations are intended for information collection, analysis and local reports. Obvious external-action requests are rejected when you continue, including planner-generated goal and step text, as input validation and prompt guidance, not as a runtime sandbox; approved steps use the selected agent's normal permissions, and report contents still need human review. See the [route and action matrix](docs/specs/ROUTE_ACTION_MATRIX.md) and [research workflow strategy](docs/specs/RESEARCH_WORKFLOW_STRATEGY.md).
 
 ## Bring your own materials
 
@@ -92,7 +92,7 @@ This is an early desktop application, currently validated on Apple Silicon macOS
 
 The application provides research workflows, not trading or order execution. Generated conclusions and source records still require human review. A project working directory organizes agent output; it is not a filesystem sandbox.
 
-Developer QA and live-verification commands are listed in [doc/QA_COMMANDS.md](doc/QA_COMMANDS.md).
+Developer QA and live-verification commands are listed in [docs/guides/QA_COMMANDS.md](docs/guides/QA_COMMANDS.md).
 
 ## License
 
@@ -106,7 +106,7 @@ Distribute only the selected `.dmg`; the matching `.dmg.sha256` is optional for 
 
 These beta packages use ad-hoc signing and are **not notarized**. Testers may need to allow the app in macOS Privacy & Security after attempting to open it. For ordinary trusted distribution without this exception, use a Developer ID Application certificate and Apple notarization. The current package is arm64 only; compatibility with older macOS versions has not been fully tested.
 
-Release builds include Sparkle and check the signed GitHub appcast silently once at each launch, then every 12 hours by default. Settings → About shows the version, GPL-3.0 license and direct open-source dependencies; Settings → General → App updates can turn automatic checks off or check manually. Release notes and installation use Sparkle's standard window, and installation still requires confirmation. The release workflow, signing keys, and appcast format are documented in [doc/RELEASING.md](doc/RELEASING.md).
+Release builds include Sparkle and check the signed GitHub appcast silently once at each launch, then every 12 hours by default. Settings → About shows the version, GPL-3.0 license and direct open-source dependencies; Settings → General → App updates can turn automatic checks off or check manually. Release notes and installation use Sparkle's standard window, and installation still requires confirmation. The release workflow, signing keys, and appcast format are documented in [docs/guides/RELEASING.md](docs/guides/RELEASING.md).
 
 On macOS, Codex collection runs use an app-owned `planning_ego` stdio MCP bridge for ego(lite). Browser scripts run with desktop access while Codex shell commands retain the `workspace-write` sandbox. The bridge is configured per run, not in global Codex settings, and requires the configured local ego-browser executable. Process exit logs are separate from validated research completion or blocking.
 
@@ -126,12 +126,8 @@ Each publication also maintains a repository-only report index in a managed sect
 
 ## Research workflow strategy
 
-See [Research Workflow Strategy](doc/RESEARCH_WORKFLOW_STRATEGY.md) for the maintained English reference covering planning, evidence collection, analysis, report writing and publication. Changes to these policies, prompts or output contracts must update that document in the same change set, including its review date and change history. Distinguish implemented checks from model guidance and future proposals.
+See [Research Workflow Strategy](docs/specs/RESEARCH_WORKFLOW_STRATEGY.md) for the maintained English reference covering planning, evidence collection, analysis, report writing and publication. Changes to these policies, prompts or output contracts must update that document in the same change set, including its review date and change history. Distinguish implemented checks from model guidance and future proposals.
 
-## Optimization review and implementation backlog
+## Verification boundaries
 
-The [2026-11-08 review](doc/review-2026-11-08/ISSUES.md) records architecture, behavior and interaction findings with evidence and verification limits. Use its [optimization tasks](doc/review-2026-11-08/TASKS.md) as the implementation authority for that review: each task defines scope, approach, acceptance criteria and dependencies. These are planned improvements, not claims of completed fixes.
-
-- [Full feature coverage and native review evidence](doc/review-2026-11-08/COVERAGE.md)
-
-The maintained QA and native coverage use fake agents and disposable fixtures. They do not establish real-provider research quality, a real GitHub/EdgeOne publication, actual OS sleep or daylight-saving behavior, native scrolling smoothness under long readers/history and concurrent updates, or the complete keyboard and narrow-window matrix. Publication, provider, browser-handoff and scroll frame-timing checks remain explicit external or release boundaries. An r35 native Settings → Agent/models scroll baseline was captured, but trace extraction and acceptance are pending. The 2026-11-08 review records which suites were failing at that baseline; later independent r34/r27/r35 checks pass the full global-search, keyboard/visual and task-edit/material suites, and r35 passed 619 unit tests with 2 ignored plus 3 real subprocess crash tests. Full T08/T13/T19/T20 integration, native and scrolling gates remain pending. Static screenshots and average latency are not smoothness evidence.
+The maintained QA and native coverage use fake agents and disposable fixtures. They do not establish real-provider research quality, a real GitHub/EdgeOne publication, actual OS sleep or daylight-saving behavior, native scrolling smoothness under long readers/history and concurrent updates, or the complete keyboard and narrow-window matrix. Publication, provider, browser-handoff and scroll frame-timing checks remain explicit external or release boundaries. Static screenshots and average latency are not smoothness evidence.

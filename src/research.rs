@@ -37,7 +37,7 @@ pub(crate) const REPORT_DELIVERY_GUIDANCE: &str = r#"
 - Keep concise citations beside material claims in the body (do not attach a citation to every sentence). Include an Appendix only when selective verification detail (contested claims, unresolved conflicts, exact attachment page references, non-obvious calculations, or material gaps) would interrupt the main flow; keep it <= 1/3 of the report and omit it when inline citations and `sources[]` suffice.
 "#;
 
-// Keep the answer-first contract and its limits documented in doc/RESEARCH_WORKFLOW_STRATEGY.md.
+// Keep the answer-first contract and its limits documented in docs/specs/RESEARCH_WORKFLOW_STRATEGY.md.
 const REPORT_ANSWER_GUIDANCE: &str = r#"
 ## Plain Answers & Explicit Verdicts
 Assume an intelligent general reader unless a specialist audience is named.
@@ -50,7 +50,7 @@ Assume an intelligent general reader unless a specialist audience is named.
 - Keep run mechanics out of reader-facing prose (no step IDs, run IDs, workspace filenames, or tool state unless they materially limit conclusions).
 "#;
 
-// Keep the editorial contract and its limitations documented in doc/RESEARCH_WORKFLOW_STRATEGY.md.
+// Keep the editorial contract and its limitations documented in docs/specs/RESEARCH_WORKFLOW_STRATEGY.md.
 const REPORT_EDITORIAL_GUIDANCE: &str = r#"
 ## Pre-Return Editorial Check
 Before returning, review reader-facing wording within this same task (return only the report, not an editing log):

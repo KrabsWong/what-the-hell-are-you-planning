@@ -1,1 +1,0 @@
-24 consecutive 60 Hz motion samples: /Users/fuxingxing/workspaces/what-the-hell-are-you-planning/.local/brand-motion-qa

@@ -170,7 +170,8 @@ impl TaskApp {
                 Some(crate::recovery::SessionCheck::Stopped)
             )
         });
-        let busy = active || self.live_has_pending_receipts();
+        let busy =
+            active || self.live_has_pending_receipts() || self.planning_attachment_import.is_some();
         let confirmed = self.store.request_understanding_confirmed(id);
         let ready = self.store.request_understanding_ready(id);
         let colors = palette(cx);
@@ -242,6 +243,104 @@ impl TaskApp {
                 .when(interrupted && !checked_stopped, |d| d.child(
                     button(format!("understanding-check-{id}"), "Check session status")
                         .on_click(cx.listener(|a, _, _, cx| a.check_interrupted_sessions(cx)))));
+        }
+        if !confirmed {
+            let attachments = request.attachments.clone();
+            let mut materials = col().gap_2().pt_2().child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(muted(format!("Materials · {}", attachments.len()), cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                quiet_button(
+                                    format!("understanding-attachments-add-{id}"),
+                                    "Add Files",
+                                )
+                                .icon(assets::IconName::Plus)
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |a, _, _, cx| {
+                                        a.choose_planning_attachments(
+                                            crate::app::PlanningAttachmentTarget::Request(id),
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                            .child(
+                                quiet_button(
+                                    format!("understanding-attachments-paste-{id}"),
+                                    "Paste Image",
+                                )
+                                .icon(assets::IconName::ClipboardCheck)
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |a, _, _, cx| {
+                                        let _ = a.paste_planning_attachments(
+                                            crate::app::PlanningAttachmentTarget::Request(id),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+            if attachments.is_empty() {
+                materials = materials.child(muted(
+                    "Add PDFs or images (up to 12, 25 MB each). The planning agent inspects them when drafting the plan.",
+                    cx,
+                ));
+            } else {
+                let colors = palette(cx);
+                let mut list = div().flex().flex_wrap().gap_2().min_w_0();
+                for (index, attachment) in attachments.iter().enumerate() {
+                    list = list.child(
+                        row()
+                            .gap_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(crate::appearance::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(rgb(colors.line))
+                            .child(
+                                gpui_kit::component::Icon::new(assets::IconName::FileText)
+                                    .size(px(14.))
+                                    .text_color(rgb(colors.muted)),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(280.))
+                                    .truncate()
+                                    .text_sm()
+                                    .child(selectable(attachment.name.clone())),
+                            )
+                            .child(
+                                tool_icon(
+                                    format!("understanding-attachment-remove-{id}-{index}"),
+                                    assets::IconName::Close,
+                                    "Remove material",
+                                )
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |a, _, _, cx| {
+                                        a.remove_planning_attachment(
+                                            crate::app::PlanningAttachmentTarget::Request(id),
+                                            index,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            ),
+                    );
+                }
+                materials = materials.child(list);
+            }
+            body = body.child(materials);
         }
         if !confirmed {
             if let Some((editor_id, input)) = &self.understanding_editor

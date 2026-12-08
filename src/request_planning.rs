@@ -6,6 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+const MAX_REQUEST_ATTACHMENTS: usize = 12;
+
 pub(crate) fn default_planning_revision() -> u32 {
     1
 }
@@ -49,6 +51,10 @@ pub struct ResearchRequest {
     pub understanding_turns: Vec<UnderstandingTurn>,
     #[serde(default)]
     pub understanding_draft: String,
+    /// Materials supplied with the request. Persisted with the request so the
+    /// planning agent can inspect them and the resulting Goal inherits them.
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::Attachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,7 +193,7 @@ pub fn is_understanding_run(run: &AgentRun) -> bool {
 }
 
 fn understanding_source_signature(request: &ResearchRequest) -> String {
-    serde_json::to_string(&(
+    let base = serde_json::to_string(&(
         request.id,
         request.project_id,
         request.revision,
@@ -196,7 +202,17 @@ fn understanding_source_signature(request: &ResearchRequest) -> String {
         &request.submitted_at,
         &request.understanding_feedback,
     ))
-    .expect("research understanding source is serializable")
+    .expect("research understanding source is serializable");
+    if request.attachments.is_empty() {
+        base
+    } else {
+        serde_json::to_string(&(
+            base,
+            "attachments-v1",
+            crate::attachments::signature_payload(&request.attachments),
+        ))
+        .expect("research attachments are serializable")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -414,6 +430,15 @@ impl Store {
         source: u64,
         input: String,
     ) -> Result<u64, String> {
+        self.create_topic_replan_request_with_attachments(source, input, Vec::new())
+    }
+
+    pub fn create_topic_replan_request_with_attachments(
+        &mut self,
+        source: u64,
+        input: String,
+        attachments: Vec<crate::attachments::Attachment>,
+    ) -> Result<u64, String> {
         if !self.can_replan_topic(source) {
             return Err("Complete all goals in this topic before replanning.".into());
         }
@@ -427,7 +452,12 @@ impl Store {
         let mut staged = self.clone();
         let topic = staged.create_topic(original.project_id, original.name)?;
         staged.topic_mut(topic).unwrap().replanned_from = Some(source);
-        let request = staged.create_research_request(original.project_id, Some(topic), input)?;
+        let request = staged.create_research_request_with_attachments(
+            original.project_id,
+            Some(topic),
+            input,
+            attachments,
+        )?;
         *self = staged;
         Ok(request)
     }
@@ -438,12 +468,27 @@ impl Store {
         topic: Option<u64>,
         input: impl Into<String>,
     ) -> Result<u64, String> {
+        self.create_research_request_with_attachments(project, topic, input, Vec::new())
+    }
+
+    pub fn create_research_request_with_attachments(
+        &mut self,
+        project: u64,
+        topic: Option<u64>,
+        input: impl Into<String>,
+        attachments: Vec<crate::attachments::Attachment>,
+    ) -> Result<u64, String> {
         let input = input.into().trim().to_string();
         if input.is_empty() || input.len() > 12_000 {
             return Err(
                 "Describe what you want to research in 1–12,000 bytes. One sentence is enough."
                     .into(),
             );
+        }
+        if attachments.len() > MAX_REQUEST_ATTACHMENTS {
+            return Err(format!(
+                "A research request can hold up to {MAX_REQUEST_ATTACHMENTS} attachments."
+            ));
         }
         if !self.projects().iter().any(|p| p.id == project) {
             return Err("Choose an existing project.".into());
@@ -491,6 +536,7 @@ impl Store {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments,
         });
         Ok(id)
     }
@@ -569,6 +615,7 @@ impl Store {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         });
         Ok(id)
     }
@@ -686,6 +733,61 @@ impl Store {
         request.understanding = None;
         request.understanding_confirmed = false;
         request.understanding_source_signature.clear();
+        Ok(())
+    }
+
+    /// Replace a pending request's materials during the understanding stage.
+    /// Copies are managed files; removing a reference keeps the immutable copy.
+    pub fn add_request_attachments(
+        &mut self,
+        id: u64,
+        attachments: Vec<crate::attachments::Attachment>,
+    ) -> Result<(), String> {
+        let request = self
+            .research_requests()
+            .iter()
+            .find(|request| request.id == id)
+            .ok_or("Research request not found.")?;
+        if self.request_is_archived(request) || !request.goal_ids.is_empty() {
+            return Err(
+                "Materials can only be changed before this request's goals are generated.".into(),
+            );
+        }
+        let total = request.attachments.len() + attachments.len();
+        if total > MAX_REQUEST_ATTACHMENTS {
+            return Err(format!(
+                "A research request can hold up to {MAX_REQUEST_ATTACHMENTS} attachments ({} slots remain).",
+                MAX_REQUEST_ATTACHMENTS.saturating_sub(request.attachments.len())
+            ));
+        }
+        let request = self.request_mut(id).unwrap();
+        for attachment in attachments {
+            if !request
+                .attachments
+                .iter()
+                .any(|existing| existing.relative_path == attachment.relative_path)
+            {
+                request.attachments.push(attachment);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove_request_attachment(&mut self, id: u64, index: usize) -> Result<(), String> {
+        let request = self
+            .research_requests()
+            .iter()
+            .find(|request| request.id == id)
+            .ok_or("Research request not found.")?;
+        if self.request_is_archived(request) || !request.goal_ids.is_empty() {
+            return Err(
+                "Materials can only be changed before this request's goals are generated.".into(),
+            );
+        }
+        if index >= request.attachments.len() {
+            return Err("That material is no longer attached.".into());
+        }
+        self.request_mut(id).unwrap().attachments.remove(index);
         Ok(())
     }
 
@@ -1266,6 +1368,16 @@ impl Store {
         } else {
             signature
         };
+        let signature = if request.attachments.is_empty() {
+            signature
+        } else {
+            serde_json::to_string(&(
+                signature,
+                "attachments-v1",
+                crate::attachments::signature_payload(&request.attachments),
+            ))
+            .map_err(|e| e.to_string())?
+        };
         match existing_plan {
             Some(plan) => serde_json::to_string(&(signature, plan)).map_err(|e| e.to_string()),
             None => Ok(signature),
@@ -1428,6 +1540,12 @@ impl Store {
             "submitted_at": request.submitted_at,
             "raw_request": request.input,
             "expected_result": request.expected_result,
+            "attachments": request.attachments.iter().map(|attachment| serde_json::json!({
+                "name": attachment.name,
+                "media_type": attachment.media_type,
+                "size": attachment.size,
+                "relative_path": attachment.relative_path,
+            })).collect::<Vec<_>>(),
             "confirmed_understanding": if self.request_understanding_confirmed(id) { request.understanding.as_ref() } else { None },
             "clarification_feedback": request.understanding_feedback,
             "project": project.name,
@@ -1463,6 +1581,9 @@ impl Store {
         );
         if request.understanding_required {
             prompt.push_str("\nTreat confirmed_understanding as the user's confirmed research direction. Every goal and task must contribute to it; do not add unrelated deliverables. Carry its scope, assumptions and acceptance criteria into every goal and final report.");
+        }
+        if !request.attachments.is_empty() {
+            prompt.push_str("\nThe request includes user-supplied attachment files listed in the context. Inspect only those supplied attachments (read-only) to ground the plan in their contents. The earlier planning-only restriction still forbids browsing, writing local files, executing commands or starting research.");
         }
         prompt.push_str(research::RESEARCH_TYPE_GUIDANCE);
         prompt.push_str(research::RESEARCH_PLAN_GUIDANCE);
@@ -1532,6 +1653,9 @@ impl Store {
                 "[research understanding] Awaiting explicit confirmation before goal planning"
                     .into(),
             );
+            if !request.attachments.is_empty() {
+                prompt.push_str("\nThe request includes user-supplied attachment files listed in the context. Inspect only those supplied attachments (read-only) while clarifying the request. Do not browse, write local files, execute commands or start research.");
+            }
         }
         Ok(AgentRun {
             automation_occurrence_id: None,
@@ -1571,7 +1695,7 @@ impl Store {
             status: "Running".into(),
             logs,
             output: String::new(),
-            attachments: vec![],
+            attachments: request.attachments.clone(),
             research_kind: None,
             sources: vec![],
             input_signature: signature,
@@ -1634,6 +1758,15 @@ impl Store {
             )?;
             staged.apply_proposed_research_plan(goal, &item.plan_json()?)?;
             let task = staged.task_mut(goal).unwrap();
+            for attachment in &request.attachments {
+                if !task
+                    .attachments
+                    .iter()
+                    .any(|existing| existing.relative_path == attachment.relative_path)
+                {
+                    task.attachments.push(attachment.clone());
+                }
+            }
             task.stage = Stage::Backlog;
             task.research.as_mut().unwrap().requires_approval = true;
             task.activity.push(format!(
@@ -3154,5 +3287,64 @@ mod tests {
         two_goals["goals"][1]["title"] = serde_json::json!("Second independent goal");
         let err = s.apply_request_plan(req, &two_goals.to_string()).unwrap_err();
         assert!(err.contains("exactly 1 coherent goal"), "{err}");
+    }
+
+    #[test]
+    fn request_attachments_change_signature_and_carry_to_goal() {
+        let mut s = store();
+        let first = crate::attachments::Attachment {
+            name: "brief.pdf".into(),
+            relative_path: "attachments/one.pdf".into(),
+            media_type: "application/pdf".into(),
+            size: 12,
+            content_sha256: "a".repeat(64),
+        };
+        let second = crate::attachments::Attachment {
+            name: "chart.png".into(),
+            relative_path: "attachments/two.png".into(),
+            media_type: "image/png".into(),
+            size: 34,
+            content_sha256: "b".repeat(64),
+        };
+        let request = s
+            .create_research_request_with_attachments(
+                1,
+                None,
+                "Use the supplied materials",
+                vec![first.clone()],
+            )
+            .unwrap();
+        let base_signature = s.request_plan_signature(request).unwrap();
+        s.add_request_attachments(request, vec![second.clone()])
+            .unwrap();
+        let changed_signature = s.request_plan_signature(request).unwrap();
+        assert_ne!(base_signature, changed_signature);
+        s.remove_request_attachment(request, 1).unwrap();
+        assert_eq!(s.request_plan_signature(request).unwrap(), base_signature);
+
+        let mut run = s.prepare_request_plan(request).unwrap();
+        assert!(run.prompt.contains("supplied attachment files"));
+        assert_eq!(run.attachments, vec![first.clone()]);
+        confirm_test_request(&mut s, request);
+        run = s.prepare_request_plan(request).unwrap();
+        assert!(run.prompt.contains("\"name\": \"brief.pdf\"") || run.prompt.contains("brief.pdf"));
+        let goals = s.apply_request_plan(request, PLAN).unwrap();
+        assert_eq!(s.task(goals[0]).unwrap().attachments, vec![first.clone()]);
+        // Applying the same plan again must not duplicate the inherited material.
+        let brief = s.task(goals[0]).unwrap().attachments.len();
+        assert_eq!(brief, 1);
+    }
+
+    #[test]
+    fn research_request_deserializes_legacy_rows_without_attachments() {
+        let mut s = store();
+        let request = s
+            .create_research_request(1, None, "Legacy row without attachments")
+            .unwrap();
+        let mut value = serde_json::to_value(&s.research_requests()[0]).unwrap();
+        value.as_object_mut().unwrap().remove("attachments");
+        let loaded: ResearchRequest = serde_json::from_value(value).unwrap();
+        assert!(loaded.attachments.is_empty());
+        assert_eq!(loaded.id, request);
     }
 }

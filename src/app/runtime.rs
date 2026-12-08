@@ -92,6 +92,11 @@ impl TaskApp {
             cx.notify();
             return false;
         }
+        if self.planning_attachment_import.is_some() {
+            self.error = "Wait for plan materials to finish importing before running.".into();
+            cx.notify();
+            return false;
+        }
 
         if self.storage.is_none() || !self.storage_error.is_empty() {
             self.error = "Local storage must be available before starting a real run.".into();
@@ -1165,6 +1170,7 @@ impl TaskApp {
         self.finish_live_quit_drain(cx);
         self.enforce_active_run_deadlines(Self::automation_now(), cx);
         self.poll_research_io(cx);
+        self.poll_planning_attachments(cx);
         self.poll_material_jobs(cx);
         self.reconcile_orphaned_running(cx);
         self.poll_recovery(cx);

@@ -1,9 +1,10 @@
 use crate::{
-    app::TaskApp,
+    app::{PlanningAttachmentImport, PlanningAttachmentTarget, TaskApp},
     domain::Stage,
     navigation_context::{CreationIntent, CreationMode},
 };
 use gpui_kit::*;
+use std::sync::mpsc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RequestCaptureOutcome {
@@ -33,6 +34,10 @@ impl TaskApp {
     /// are untouched, so Cancel is an exact-origin operation.
     fn begin_planning(&mut self, mode: CreationMode, w: &mut Window, cx: &mut Context<Self>) {
         self.bump_planning_form_epoch();
+        self.planning_attachments.clear();
+        self.planning_attachment_import = None;
+        self.planning_attachment_started = None;
+        self.planning_attachment_status.clear();
         self.planning_destination = Some(mode);
         self.planning_destination_error = None;
         self.navigation.planning_baseline.clear();
@@ -43,6 +48,331 @@ impl TaskApp {
             s.focus(w, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn planning_attachment_counts(
+        &self,
+        target: PlanningAttachmentTarget,
+    ) -> Vec<crate::attachments::Attachment> {
+        match target {
+            PlanningAttachmentTarget::Draft => self.planning_attachments.clone(),
+            PlanningAttachmentTarget::Request(id) => self
+                .store
+                .research_requests()
+                .iter()
+                .find(|request| request.id == id)
+                .map(|request| request.attachments.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn choose_planning_attachments(
+        &mut self,
+        target: PlanningAttachmentTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add PDF or images".into()),
+        });
+        cx.spawn(async move |this, cx| match paths.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.import_planning_attachments(target, paths, cx)
+                });
+            }
+            Ok(Ok(None)) => {}
+            other => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = format!("Could not select files: {other:?}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn paste_planning_attachments(
+        &mut self,
+        target: PlanningAttachmentTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let images: Vec<_> = item
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        if images.is_empty() {
+            return false;
+        }
+        self.start_planning_attachment_import(target, vec![], images, cx);
+        true
+    }
+
+    pub(crate) fn import_planning_attachments(
+        &mut self,
+        target: PlanningAttachmentTarget,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_planning_attachment_import(target, paths, vec![], cx);
+    }
+
+    fn start_planning_attachment_import(
+        &mut self,
+        target: PlanningAttachmentTarget,
+        paths: Vec<std::path::PathBuf>,
+        images: Vec<Image>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.planning_attachment_import.is_some() {
+            self.error = "Wait for the current files to finish importing.".into();
+            cx.notify();
+            return;
+        }
+        let existing = self.planning_attachment_counts(target);
+        let remaining = 12usize.saturating_sub(existing.len());
+        if paths.len() + images.len() > remaining {
+            self.error = format!(
+                "A research request can hold up to 12 attachments ({remaining} slots remain)."
+            );
+            cx.notify();
+            return;
+        }
+        if let PlanningAttachmentTarget::Request(id) = target {
+            let editable = self
+                .store
+                .research_requests()
+                .iter()
+                .find(|request| request.id == id)
+                .is_some_and(|request| {
+                    !self.store.request_is_archived(request) && request.goal_ids.is_empty()
+                });
+            if !editable {
+                self.error =
+                    "Materials can only be changed before this request's goals are generated."
+                        .into();
+                cx.notify();
+                return;
+            }
+        }
+        let root = match self.data_dir() {
+            Ok(root) => root,
+            Err(error) => {
+                self.error = error;
+                cx.notify();
+                return;
+            }
+        };
+        if !self.storage_error.is_empty() {
+            self.error = "Fix local storage before adding files.".into();
+            cx.notify();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.planning_attachment_import = Some(rx);
+        self.planning_attachment_started = Some(std::time::Instant::now());
+        self.planning_attachment_status = "Copying materials locally…".into();
+        let import_root = root.clone();
+        std::thread::spawn(move || {
+            let root = import_root.clone();
+            let total = paths.len() + images.len();
+            let mut results = Vec::new();
+            for (index, source) in paths
+                .into_iter()
+                .map(Ok)
+                .chain(images.into_iter().map(Err))
+                .enumerate()
+            {
+                let name = match &source {
+                    Ok(path) => path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    Err(image) => {
+                        format!("Pasted image {}.{}", index + 1, image.format().extension())
+                    }
+                };
+                let _ = tx.send(PlanningAttachmentImport::Progress(format!(
+                    "{}/{} · {name} · Copying locally",
+                    index + 1,
+                    total
+                )));
+                let result = match source {
+                    Ok(path) => crate::attachments::import_file(&root, &path),
+                    Err(image) => crate::attachments::import_bytes(&root, &name, image.bytes()),
+                };
+                results.push(result);
+            }
+            let _ = tx.send(PlanningAttachmentImport::Complete(
+                target,
+                import_root,
+                results,
+            ));
+        });
+        self.toast = "Adding plan materials locally…".into();
+        self.start_pump(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_planning_attachment(
+        &mut self,
+        target: PlanningAttachmentTarget,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            PlanningAttachmentTarget::Draft => {
+                if index >= self.planning_attachments.len() {
+                    return;
+                }
+                self.planning_attachments.remove(index);
+            }
+            PlanningAttachmentTarget::Request(id) => {
+                let mut staged = self.store.clone();
+                if let Err(error) = staged.remove_request_attachment(id, index) {
+                    self.error = error;
+                    cx.notify();
+                    return;
+                }
+                match self.save_staged_store(
+                    &staged,
+                    crate::live_save_app::LiveCompletion::None,
+                    cx,
+                ) {
+                    Ok(acceptance) if acceptance.is_durable() => {
+                        self.adopt_saved_store(staged);
+                    }
+                    Ok(_) => {
+                        self.toast = "Saving research materials…".into();
+                    }
+                    Err(error) => {
+                        self.error = error;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        self.error.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn poll_planning_attachments(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let event = match self
+                .planning_attachment_import
+                .as_ref()
+                .map(mpsc::Receiver::try_recv)
+            {
+                Some(Ok(event)) => event,
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.planning_attachment_import = None;
+                    self.planning_attachment_started = None;
+                    self.planning_attachment_status.clear();
+                    self.error =
+                        "File import stopped unexpectedly. Please try adding the files again."
+                            .into();
+                    cx.notify();
+                    return;
+                }
+                _ => return,
+            };
+            let (target, bound_root, results) = match event {
+                PlanningAttachmentImport::Progress(status) => {
+                    self.planning_attachment_status = status;
+                    cx.notify();
+                    continue;
+                }
+                PlanningAttachmentImport::Complete(target, root, results) => {
+                    (target, root, results)
+                }
+            };
+            self.planning_attachment_import = None;
+            self.planning_attachment_started = None;
+            self.planning_attachment_status.clear();
+            let same_root = self.data_dir().ok().as_ref() == Some(&bound_root);
+            let mut imported = Vec::new();
+            let mut errors = Vec::new();
+            for result in results {
+                match result {
+                    Ok(attachment) => {
+                        if same_root {
+                            imported.push(attachment);
+                        } else {
+                            let _ =
+                                crate::attachments::remove_managed_copy(&bound_root, &attachment);
+                            errors.push(
+                                "The workspace changed before the material import finished; the material was not attached."
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
+            if !imported.is_empty() {
+                match target {
+                    PlanningAttachmentTarget::Draft => {
+                        let remaining = 12usize.saturating_sub(self.planning_attachments.len());
+                        if imported.len() > remaining {
+                            errors.push(format!(
+                                "A research request can hold up to 12 attachments ({remaining} slots remain)."
+                            ));
+                            for attachment in imported.drain(..) {
+                                let _ = crate::attachments::remove_managed_copy(
+                                    &bound_root,
+                                    &attachment,
+                                );
+                            }
+                        } else {
+                            self.planning_attachments.extend(imported);
+                        }
+                    }
+                    PlanningAttachmentTarget::Request(id) => {
+                        let mut staged = self.store.clone();
+                        if let Err(error) = staged.add_request_attachments(id, imported.clone()) {
+                            for attachment in &imported {
+                                let _ = crate::attachments::remove_managed_copy(
+                                    &bound_root,
+                                    attachment,
+                                );
+                            }
+                            errors.push(error);
+                        } else {
+                            match self.save_staged_store(
+                                &staged,
+                                crate::live_save_app::LiveCompletion::None,
+                                cx,
+                            ) {
+                                Ok(acceptance) if acceptance.is_durable() => {
+                                    self.adopt_saved_store(staged);
+                                }
+                                Ok(_) => {
+                                    self.toast = "Saving research materials…".into();
+                                }
+                                Err(error) => errors.push(error),
+                            }
+                        }
+                    }
+                }
+            }
+            self.error = errors.join("\n");
+            if self.error.is_empty() {
+                self.toast = "Research materials added".into();
+            }
+            cx.notify();
+            return;
+        }
     }
 
     fn apply_planning_destination(&mut self, mode: CreationMode) {
@@ -180,10 +510,16 @@ impl TaskApp {
         let replan_source = self.planning_replan_source;
         let form_epoch = self.planning_form_epoch;
         let mut staged = self.store.clone();
+        let attachments = self.planning_attachments.clone();
         let request = if let Some(source) = self.planning_replan_source {
-            staged.create_topic_replan_request(source, input.clone())
+            staged.create_topic_replan_request_with_attachments(source, input.clone(), attachments)
         } else {
-            staged.create_research_request(project, topic, input.clone())
+            staged.create_research_request_with_attachments(
+                project,
+                topic,
+                input.clone(),
+                attachments,
+            )
         };
         let id = match request {
             Ok(id) => id,
@@ -231,6 +567,7 @@ impl TaskApp {
             self.planning_destination_error = None;
             self.planning_opener_focus = None;
             self.navigation.planning_baseline.clear();
+            self.planning_attachments.clear();
             self.error.clear();
             self.toast = "Request saved · review the research understanding when ready".into();
             if start {
@@ -393,13 +730,47 @@ impl TaskApp {
             }
         }
         match self.store.prepare_request_plan(id) {
-            Ok(run) => {
+            Ok(mut run) => {
                 let run_id = run.id;
+                let attachments = self
+                    .store
+                    .research_requests()
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.attachments.clone())
+                    .unwrap_or_default();
+                let files = if attachments.is_empty() {
+                    Vec::new()
+                } else {
+                    match self.data_dir().and_then(|dir| {
+                        attachments
+                            .iter()
+                            .map(|attachment| crate::attachments::resolve(&dir, attachment))
+                            .collect::<Result<Vec<_>, _>>()
+                    }) {
+                        Ok(paths) => paths,
+                        Err(error) => {
+                            self.error = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                };
+                if !files.is_empty() {
+                    let list = files
+                        .iter()
+                        .map(|path| format!("- {}", path.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    run.prompt.push_str(&format!(
+                        "\nSupplied attachment files (inspect their contents read-only to ground the plan; do not invent web URLs for them):\n{list}"
+                    ));
+                }
                 // The typed request-plan dispatch commits the request mapping and
                 // queued run in one staged store.
                 let dispatch = self.launch_run_with_intent(
                     run,
-                    vec![],
+                    files,
                     crate::app::LaunchIntent::RequestPlan { request_id: id },
                     cx,
                 );

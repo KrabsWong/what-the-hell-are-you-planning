@@ -377,8 +377,10 @@ impl DispatchAdmissionAdapter {
 
     /// Bounded, non-blocking poll. It never joins and never sleeps.
     pub(crate) fn poll(&mut self) -> Vec<AdmissionUpdate> {
-        self.retry_live_group();
-        self.retry_status_groups();
+        // Retry every retained group in generation order. A live group must not
+        // be resubmitted ahead of an earlier dispatch/status group, otherwise
+        // the worker rejects it as a generation gap forever.
+        self.retry_ordered_groups();
         let mut updates = std::mem::take(&mut self.pending_updates);
         for event in self.worker.poll() {
             match event {
@@ -625,6 +627,9 @@ impl DispatchAdmissionAdapter {
                 WorkerEvent::Holdings { .. } | WorkerEvent::Shutdown { .. } => {}
             }
         }
+        // Retrying a retained group may have freed the journal head. Stage any
+        // intents that were waiting behind it without another worker event.
+        self.stage_unstaged(&mut updates);
         updates
     }
 
@@ -706,6 +711,13 @@ impl DispatchAdmissionAdapter {
         operation_key: &str,
         run: AgentRun,
     ) -> Result<(), String> {
+        self.retry_ordered_groups();
+        if self.has_unsubmitted_groups() {
+            return Err(
+                "A retained save group must become durable before resolution status can be recorded; retry when saving completes."
+                    .into(),
+            );
+        }
         let Some(journal) = self.journal.as_mut() else {
             return Err("persistence worker is not ready for resolution status".into());
         };
@@ -940,6 +952,13 @@ impl DispatchAdmissionAdapter {
     }
 
     fn stage_unstaged(&mut self, updates: &mut Vec<AdmissionUpdate>) {
+        // A retained group owns the journal head. Staging a newer dispatch
+        // before it is submitted would create a generation gap the worker can
+        // never close.
+        self.retry_ordered_groups();
+        if self.has_unsubmitted_groups() {
+            return;
+        }
         let keys: Vec<String> = self
             .unstaged
             .iter()
@@ -969,6 +988,9 @@ impl DispatchAdmissionAdapter {
                     let generation = pending.id.generation;
                     self.active.insert(generation, pending);
                     self.submit_generation(generation);
+                    if self.has_unsubmitted_groups() {
+                        return;
+                    }
                 }
                 Err(reason) => {
                     pending.state = AdmissionState::Retained {
@@ -1012,6 +1034,95 @@ impl DispatchAdmissionAdapter {
                     reason: "persistence worker is closed; the dispatch is retained".into(),
                 };
                 self.retained += 1;
+            }
+        }
+    }
+
+    /// The lowest generation that has been staged in the journal but not yet
+    /// accepted by the worker. New journal groups must wait for this one.
+    pub(crate) fn retained_generation(&self) -> Option<u64> {
+        let live = self
+            .live_retained
+            .as_ref()
+            .map(|(group, _)| group.generation());
+        let active = self
+            .active
+            .iter()
+            .filter(|(_, pending)| {
+                pending.group.is_some() && pending.state != AdmissionState::Submitted
+            })
+            .map(|(generation, _)| *generation)
+            .min();
+        let status = self
+            .status_pending
+            .iter()
+            .filter(|(_, pending)| !pending.submitted)
+            .map(|(generation, _)| *generation)
+            .min();
+        [live, active, status].into_iter().flatten().min()
+    }
+
+    fn has_unsubmitted_groups(&self) -> bool {
+        self.retained_generation().is_some()
+    }
+
+    /// Resubmit every retained group in generation order, including ordinary
+    /// dispatch and resolution-status groups. Without this, a live group that
+    /// was staged behind a retained dispatch group can never close its gap.
+    fn retry_ordered_groups(&mut self) {
+        #[derive(Clone, Copy)]
+        enum Retained {
+            Live,
+            Dispatch(u64),
+            Status(u64),
+        }
+        let mut groups: Vec<(u64, Retained)> = Vec::new();
+        if let Some((group, _)) = &self.live_retained {
+            groups.push((group.generation(), Retained::Live));
+        }
+        groups.extend(
+            self.active
+                .iter()
+                .filter(|(_, pending)| {
+                    pending.group.is_some() && pending.state != AdmissionState::Submitted
+                })
+                .map(|(generation, _)| (*generation, Retained::Dispatch(*generation))),
+        );
+        groups.extend(
+            self.status_pending
+                .iter()
+                .filter(|(_, pending)| !pending.submitted)
+                .map(|(generation, _)| (*generation, Retained::Status(*generation))),
+        );
+        groups.sort_by_key(|(generation, _)| *generation);
+        for (_, retained) in groups {
+            match retained {
+                Retained::Live => {
+                    self.retry_live_group();
+                    if self.live_retained.is_some() {
+                        break;
+                    }
+                }
+                Retained::Dispatch(generation) => {
+                    self.submit_generation(generation);
+                    if self
+                        .active
+                        .get(&generation)
+                        .is_some_and(|pending| pending.state != AdmissionState::Submitted)
+                    {
+                        break;
+                    }
+                }
+                Retained::Status(generation) => {
+                    self.submit_status_generation(generation);
+                    if self
+                        .status_pending
+                        .get(&generation)
+                        .is_some_and(|pending| !pending.submitted)
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1128,11 +1239,16 @@ impl DispatchAdmissionAdapter {
         if changes.is_empty() && metadata.is_empty() {
             return Err("live save group is empty".into());
         }
-        self.retry_live_group();
-        if let Some((_, pending_epoch)) = &self.live_retained {
-            return Err(format!(
-                "a previous live save group is retained (epoch {pending_epoch})"
-            ));
+        self.retry_ordered_groups();
+        if let Some(generation) = self.retained_generation() {
+            return Err(match &self.live_retained {
+                Some((_, pending_epoch)) => {
+                    format!("a previous live save group is retained (epoch {pending_epoch})")
+                }
+                None => format!(
+                    "a previous persistence group is still retained (generation {generation})"
+                ),
+            });
         }
         let Some(journal) = self.journal.as_mut() else {
             return Err("live persistence is not ready".into());
@@ -1194,13 +1310,23 @@ impl DispatchAdmissionAdapter {
     /// to retry a parked generation. Effects remain gated on the next exact
     /// durable receipt.
     pub(crate) fn retry_live(&mut self) -> Result<(), String> {
-        self.retry_live_group();
-        if self.live_retained.is_some() {
-            return Err(
-                "The previous live save is still retained by the persistence worker.".into(),
-            );
+        // Ask the worker to release any blocked coordinator step first. Then
+        // resubmit every retained group in generation order so a live group
+        // staged behind an earlier dispatch/status group can make progress.
+        let worker_retry = self.worker.retry();
+        self.retry_ordered_groups();
+        self.stage_unstaged(&mut Vec::new());
+        if let Some(generation) = self.retained_generation() {
+            let reason = if let Some((_, pending_epoch)) = &self.live_retained {
+                format!("The previous live save is still retained (epoch {pending_epoch}).")
+            } else {
+                format!(
+                    "The previous save group ({generation}) is still retained by the persistence worker."
+                )
+            };
+            return Err(reason);
         }
-        self.worker.retry()
+        worker_retry
     }
 
     fn retry_live_group(&mut self) {
@@ -2353,6 +2479,164 @@ mod tests {
             ),
             LiveReceiptMatch::None
         );
+    }
+
+    #[test]
+    fn retained_live_group_recovers_after_earlier_dispatch_group_is_submitted() {
+        let (root, path) = seeded("live-order");
+        let (_, prepared) = prepared_dispatch();
+        let parts = extract_parts(&prepared).unwrap();
+        let mut adapter = DispatchAdmissionAdapter::open(
+            &path,
+            &root,
+            WORKSPACE,
+            WorkerOptions::default(),
+            root.join("intent.json"),
+        )
+        .unwrap();
+        wait_ready(&mut adapter);
+
+        // Simulate a dispatch group that was staged first but could not be
+        // submitted (worker backpressure or startup).
+        let dispatch_group = stage(adapter.journal.as_mut().unwrap(), &parts).unwrap();
+        adapter.active.insert(
+            dispatch_group.generation(),
+            PendingAdmission {
+                id: admission_id(&parts, dispatch_group.generation()),
+                parts: std::sync::Arc::new(parts),
+                group: Some(dispatch_group.clone()),
+                intent_persisted: true,
+                state: AdmissionState::Retained {
+                    reason: "test backpressure".into(),
+                },
+            },
+        );
+        // A live group staged next must wait for that earlier generation.
+        let live_group = adapter
+            .journal
+            .as_mut()
+            .unwrap()
+            .stage_with_metadata(
+                Vec::new(),
+                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                    "retained".into(),
+                )],
+                Vec::new(),
+            )
+            .unwrap();
+        let live_generation = live_group.generation();
+        adapter.live_saves.insert(live_generation, 77);
+        adapter.live_retained = Some((live_group, 77));
+
+        adapter
+            .retry_live()
+            .expect("ordered retry submits both groups");
+        assert!(
+            adapter.live_retained.is_none(),
+            "the retained live group must be submitted after the earlier dispatch group"
+        );
+
+        let mut saw_live = false;
+        let mut saw_dispatch = false;
+        for _ in 0..400 {
+            for update in adapter.poll() {
+                match update {
+                    AdmissionUpdate::LiveSaveDurable { generation, .. }
+                        if generation == live_generation =>
+                    {
+                        saw_live = true;
+                    }
+                    AdmissionUpdate::Durable(durable)
+                        if durable.id.generation == dispatch_group.generation() =>
+                    {
+                        saw_dispatch = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_live && saw_dispatch {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            saw_dispatch,
+            "the earlier dispatch group must become durable"
+        );
+        assert!(saw_live, "the retained live group must become durable");
+        assert!(adapter.live_saves.is_empty());
+        assert!(adapter.live_retained.is_none());
+        adapter.request_shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_live_group_does_not_stage_ahead_of_a_retained_group() {
+        let (root, path) = seeded("live-block");
+        let mut adapter = DispatchAdmissionAdapter::open(
+            &path,
+            &root,
+            WORKSPACE,
+            WorkerOptions {
+                max_retained_bytes: 1,
+                ..WorkerOptions::default()
+            },
+            root.join("intent.json"),
+        )
+        .unwrap();
+        wait_ready(&mut adapter);
+        let retained = adapter
+            .journal
+            .as_mut()
+            .unwrap()
+            .stage_with_metadata(
+                Vec::new(),
+                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                    "retained".into(),
+                )],
+                Vec::new(),
+            )
+            .unwrap();
+        let generation = retained.generation();
+        adapter.live_saves.insert(generation, 12);
+        adapter.live_retained = Some((retained, 12));
+        let next_generation = adapter.journal.as_ref().unwrap().next_generation();
+
+        let error = adapter
+            .submit_live_group(
+                Vec::new(),
+                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                    "newer".into(),
+                )],
+                13,
+            )
+            .unwrap_err();
+        assert!(error.contains("retained"), "unexpected error: {error}");
+        assert_eq!(
+            adapter.journal.as_ref().unwrap().next_generation(),
+            next_generation,
+            "a rejected live submission must not advance the journal"
+        );
+        adapter.request_shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draining_a_store_delta_keeps_mutations_until_durable_retirement() {
+        let root = temp_root("drain-idempotent");
+        let mut store = research_store(&root);
+        store
+            .create_research_request(1, None, "Keep pending mutations")
+            .unwrap();
+        let first = store.drain_store_delta().unwrap();
+        assert!(!first.changes.is_empty() || !first.metadata.is_empty());
+        let second = store.drain_store_delta().unwrap();
+        assert_eq!(first.epoch, second.epoch);
+        assert_eq!(first.changes.len(), second.changes.len());
+        assert_eq!(first.metadata.len(), second.metadata.len());
+        store.retire_store_delta(&first);
+        assert!(store.drain_store_delta().unwrap().changes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

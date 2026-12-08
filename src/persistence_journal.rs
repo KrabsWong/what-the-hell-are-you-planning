@@ -338,6 +338,12 @@ impl ChangeJournal {
         self.stage_with_metadata(changes, Vec::new(), Vec::new())
     }
 
+    /// The generation the next staged group will receive. Used to prove that a
+    /// refused submission did not consume a journal slot.
+    pub(crate) fn next_generation(&self) -> u64 {
+        self.next_generation
+    }
+
     pub(crate) fn stage_with_effects(
         &mut self,
         changes: Vec<EntityChange>,
@@ -1441,8 +1447,10 @@ fn request_heap(request: &ResearchRequest) -> usize {
         understanding_source_signature,
         understanding_turns,
         understanding_draft,
+        attachments,
     } = request;
     let mut value = size_of::<ResearchRequest>();
+    value = self::attachments(value, attachments);
     value = text(value, understanding_feedback);
     value = text(value, understanding_source_signature);
     value = text(value, understanding_draft);
@@ -2350,6 +2358,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         });
         requests.push(ResearchRequest {
             id: 2,
@@ -2371,6 +2380,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         });
         let request_group = profile_journal
             .stage_with_metadata(

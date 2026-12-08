@@ -1557,6 +1557,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let mut journal = ChangeJournal::resume(7, 0);
         let group = journal
@@ -1603,6 +1604,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let bootstrap = json!({
             "meta": [],
@@ -1847,6 +1849,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let state = Arc::new(std::sync::Mutex::new(FakeState::default()));
         {
@@ -2597,6 +2600,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let auto_occ = AutomationOccurrence {
             id: 504,
@@ -2850,6 +2854,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let user_run = AgentRun {
             automation_occurrence_id: None,

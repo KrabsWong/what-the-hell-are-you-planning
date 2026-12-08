@@ -2720,6 +2720,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         });
         let next_id = store
             .runs()
@@ -4129,6 +4130,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         };
         let publication = crate::report_publish::Publication {
             id: "remote-report".into(),

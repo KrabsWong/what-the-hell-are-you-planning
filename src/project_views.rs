@@ -1,4 +1,4 @@
-use crate::{app::TaskApp, views::*};
+use crate::{app::TaskApp, appearance::palette, views::*};
 use gpui_kit::{
     base::FocusTrapElement,
     component::{
@@ -249,6 +249,84 @@ impl TaskApp {
                 .child(col().gap_2()
                     .child(div().font_weight(FontWeight::MEDIUM).child(selectable("What do you want to research?")))
                     .child(div().id("project-plan-brief").child(Textarea::new(&self.project_brief)).map(observed)))
+                .child({
+                    let busy = self.planning_attachment_import.is_some();
+                    let attachments = self.planning_attachments.clone();
+                    let colors = palette(cx);
+                    let mut materials = col().gap_2()
+                        .child(row().justify_between().gap_2()
+                            .child(muted(format!("Materials · {}", attachments.len()), cx))
+                            .child(row().gap_2()
+                                .child(quiet_button("plan-attachments-add", "Add Files")
+                                    .icon(assets::IconName::Plus)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|a, _, _, cx| {
+                                        a.choose_planning_attachments(
+                                            crate::app::PlanningAttachmentTarget::Draft,
+                                            cx,
+                                        )
+                                    })))
+                                .child(quiet_button("plan-attachments-paste", "Paste Image")
+                                    .icon(assets::IconName::ClipboardCheck)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|a, _, _, cx| {
+                                        let _ = a.paste_planning_attachments(
+                                            crate::app::PlanningAttachmentTarget::Draft,
+                                            cx,
+                                        );
+                                    })))));
+                    if busy {
+                        materials = materials.child(muted(
+                            format!(
+                                "{} · importing",
+                                if self.planning_attachment_status.is_empty() {
+                                    "Copying materials locally…"
+                                } else {
+                                    self.planning_attachment_status.as_str()
+                                }
+                            ),
+                            cx,
+                        ));
+                    } else if attachments.is_empty() {
+                        materials = materials.child(muted(
+                            "Add PDFs or images (up to 12, 25 MB each). The planning agent inspects them before drafting the plan.",
+                            cx,
+                        ));
+                    }
+                    if !attachments.is_empty() {
+                        let mut list = div().flex().flex_wrap().gap_2().min_w_0();
+                        for (index, attachment) in attachments.iter().enumerate() {
+                            list = list.child(
+                                row().gap_1().min_w_0().px_2().py_1()
+                                    .rounded(px(crate::appearance::CONTROL_RADIUS))
+                                    .border_1()
+                                    .border_color(rgb(colors.line))
+                                    .child(
+                                        gpui_kit::component::Icon::new(assets::IconName::FileText)
+                                            .size(px(14.))
+                                            .text_color(rgb(colors.muted)),
+                                    )
+                                    .child(div().max_w(px(280.)).truncate().text_sm()
+                                        .child(selectable(attachment.name.clone())))
+                                    .child(tool_icon(
+                                        format!("plan-attachment-remove-{index}"),
+                                        assets::IconName::Close,
+                                        "Remove material",
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |a, _, _, cx| {
+                                        a.remove_planning_attachment(
+                                            crate::app::PlanningAttachmentTarget::Draft,
+                                            index,
+                                            cx,
+                                        )
+                                    }))),
+                            );
+                        }
+                        materials = materials.child(list);
+                    }
+                    materials
+                })
                 .child(col().gap_1()
                     .child(row().gap_2().items_center().flex_wrap()
                         .child(label("Project", cx))

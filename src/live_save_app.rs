@@ -296,6 +296,21 @@ impl LiveCompletion {
 }
 
 impl TaskApp {
+    /// The generation of an already-staged group the persistence worker has not
+    /// accepted yet. Draining a newer store delta while this exists would make
+    /// the newer group unstageable and could drop its tracked mutations.
+    fn live_retained_generation(&self) -> Option<u64> {
+        self.dispatch_admission
+            .as_ref()
+            .and_then(|adapter| adapter.retained_generation())
+    }
+
+    fn defer_live_submission_for_retained(&mut self, generation: u64) {
+        self.live_pending_reason = Some(format!(
+            "Saving will resume after retained change {generation} is written."
+        ));
+    }
+
     /// The worker is attached and the live path owns ordinary writes.
     pub(crate) fn live_persistence_active(&self) -> bool {
         self.live_save_enabled && self.dispatch_admission.is_some()
@@ -336,6 +351,7 @@ impl TaskApp {
                 .is_some_and(|adapter| !adapter.is_started() && adapter.startup_error().is_none())
                 || self.live_has_pending_receipts()
                 || self.live_has_deferred_runtime()
+                || self.planning_attachment_import.is_some()
                 || self.history_needs_pump()
                 || (self.store.has_tracked_changes() && self.live_failure.is_none()))
     }
@@ -356,6 +372,20 @@ impl TaskApp {
         self.live_can_accept_primary()?;
         if !self.live_persistence_active() {
             return Err("Live persistence is unavailable.".into());
+        }
+        if let Some(generation) = self.live_retained_generation() {
+            let workspace = self.live_workspace.unwrap_or(0);
+            self.live_primary = Some(LivePending {
+                generation: 0,
+                epoch: self.store.dirty_epoch(),
+                workspace,
+                durable: false,
+                completion,
+            });
+            self.defer_live_submission_for_retained(generation);
+            self.last_save = std::time::Instant::now();
+            self.start_pump(cx);
+            return Ok(SaveAcceptance::Pending);
         }
         let delta = self.store.drain_store_delta()?;
         if delta.changes.is_empty() && delta.metadata.is_empty() {
@@ -411,6 +441,13 @@ impl TaskApp {
         if !self.live_persistence_active() {
             return Err("Live persistence is unavailable.".into());
         }
+        if let Some(generation) = self.live_retained_generation() {
+            self.retain_completion(completion);
+            self.defer_live_submission_for_retained(generation);
+            self.last_save = std::time::Instant::now();
+            self.start_pump(cx);
+            return Ok(SaveAcceptance::Pending);
+        }
         let delta = self.store.drain_store_delta()?;
         if delta.changes.is_empty() && delta.metadata.is_empty() {
             self.complete_live_now(completion, cx);
@@ -457,8 +494,24 @@ impl TaskApp {
         if pending.generation != 0 {
             return Ok(());
         }
+        if let Some(generation) = self.live_retained_generation() {
+            self.defer_live_submission_for_retained(generation);
+            return Ok(());
+        }
         let delta = self.store.drain_store_delta()?;
         if delta.changes.is_empty() && delta.metadata.is_empty() {
+            if self
+                .live_primary
+                .as_ref()
+                .is_some_and(|pending| pending.generation == 0)
+            {
+                // A deferred primary whose mutations were already covered by an
+                // earlier retained group can close once that group is durable.
+                self.live_primary.as_mut().unwrap().durable = true;
+            }
+            if let Some(cx) = cx {
+                self.finish_primary_if_ready(cx);
+            }
             return Ok(());
         }
         let workspace = self.live_workspace.unwrap_or(0);
@@ -501,6 +554,10 @@ impl TaskApp {
             .iter()
             .any(|group| group.generation == 0)
         {
+            return Ok(());
+        }
+        if let Some(generation) = self.live_retained_generation() {
+            self.defer_live_submission_for_retained(generation);
             return Ok(());
         }
         let delta = self.store.drain_store_delta()?;
@@ -586,6 +643,10 @@ impl TaskApp {
             .any(|group| group.generation == 0 || group.epoch == epoch)
         {
             let _ = self.submit_pending_followups(None);
+            return false;
+        }
+        if let Some(generation) = self.live_retained_generation() {
+            self.defer_live_submission_for_retained(generation);
             return false;
         }
         let delta = match self.store.drain_store_delta() {
@@ -708,6 +769,14 @@ impl TaskApp {
             for completion in group.completions {
                 self.complete_live_now(completion, cx);
             }
+        }
+        if let Some(pending) = self.live_primary.as_mut()
+            && pending.generation == 0
+            && !self.store.has_tracked_changes()
+        {
+            // The deferred primary's mutations were covered by the retained
+            // group that just became durable.
+            pending.durable = true;
         }
         if any_retired
             && self
@@ -2123,6 +2192,7 @@ impl TaskApp {
                     self.planning_destination_error = None;
                     self.planning_opener_focus = None;
                     self.navigation.planning_baseline.clear();
+                    self.planning_attachments.clear();
                     self.error.clear();
                     self.toast =
                         "Request saved · review the research understanding when ready".into();

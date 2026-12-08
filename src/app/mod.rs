@@ -25,6 +25,23 @@ pub enum AttachmentImport {
         Vec<Result<crate::attachments::Attachment, String>>,
     ),
 }
+
+/// Where a plan-stage material belongs. The composer draft has no persisted
+/// request yet; the understanding view edits an existing request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanningAttachmentTarget {
+    Draft,
+    Request(u64),
+}
+
+pub(crate) enum PlanningAttachmentImport {
+    Progress(String),
+    Complete(
+        PlanningAttachmentTarget,
+        PathBuf,
+        Vec<Result<crate::attachments::Attachment, String>>,
+    ),
+}
 type Discovery = Result<(String, Vec<String>), String>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -559,6 +576,12 @@ pub struct TaskApp {
     pub attachment_status: String,
     pub attachment_started: Option<Instant>,
     pub attachment_import: Option<mpsc::Receiver<AttachmentImport>>,
+    /// Materials staged in the open research-request composer before the
+    /// request is saved.
+    pub(crate) planning_attachments: Vec<crate::attachments::Attachment>,
+    pub(crate) planning_attachment_import: Option<mpsc::Receiver<PlanningAttachmentImport>>,
+    pub(crate) planning_attachment_started: Option<Instant>,
+    pub(crate) planning_attachment_status: String,
     pub show_run_result: bool,
     pub expanded_request_brief: Option<u64>,
     pub render_statuses:
@@ -1130,6 +1153,10 @@ impl TaskApp {
             attachment_status: String::new(),
             attachment_started: None,
             attachment_import: None,
+            planning_attachments: Vec::new(),
+            planning_attachment_import: None,
+            planning_attachment_started: None,
+            planning_attachment_status: String::new(),
             show_run_result: true,
             expanded_request_brief: None,
             render_statuses: Default::default(),

@@ -272,6 +272,15 @@ pub fn resolve(data_dir: &Path, attachment: &Attachment) -> Result<PathBuf, Stri
     canonicalize_managed_file(data_dir, relative)
 }
 
+/// Delete one managed local copy after the caller has established that no
+/// persisted record references it any more. Never follows a symlink outside the
+/// managed attachment folder.
+pub fn remove_managed_copy(data_dir: &Path, attachment: &Attachment) -> Result<(), String> {
+    let relative = validate_managed_relative(attachment)?;
+    let path = canonicalize_managed_file(data_dir, relative)?;
+    fs::remove_file(&path).map_err(|e| format!("Cannot remove attachment copy: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

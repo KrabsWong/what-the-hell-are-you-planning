@@ -867,6 +867,7 @@ fn every_persistent_scalar_and_collection_emits_typed_changes() {
         understanding_source_signature: String::new(),
         understanding_turns: Vec::new(),
         understanding_draft: String::new(),
+        attachments: Vec::new(),
     });
     store.remove_project(2);
 
@@ -1264,6 +1265,7 @@ fn hybrid_fixture_stores() -> (Store, Store) {
         understanding_source_signature: String::new(),
         understanding_turns: Vec::new(),
         understanding_draft: String::new(),
+        attachments: Vec::new(),
     };
     remote.push_request(user_req);
     remote.push_run(AgentRun {
@@ -1414,6 +1416,7 @@ fn hybrid_fixture_stores() -> (Store, Store) {
         understanding_source_signature: String::new(),
         understanding_turns: Vec::new(),
         understanding_draft: String::new(),
+        attachments: Vec::new(),
     };
     local.push_request(auto_req);
     local.push_occurrence(AutomationOccurrence {

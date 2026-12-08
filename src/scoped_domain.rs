@@ -2174,6 +2174,7 @@ mod tests {
             understanding_source_signature: String::new(),
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
+            attachments: Vec::new(),
         });
         fresh.research_config_mut().models = store.research_config().models.clone();
         fresh.set_default_model(store.default_model().clone());

@@ -1072,7 +1072,7 @@ impl DispatchAdmissionAdapter {
 
     /// The lowest generation that has been staged in the journal but not yet
     /// accepted by the worker. New journal groups must wait for this one.
-    pub(crate) fn retained_generation(&self) -> Option<u64> {
+    pub fn retained_generation(&self) -> Option<u64> {
         let live = self
             .live_retained
             .as_ref()
@@ -2552,7 +2552,7 @@ mod tests {
             .unwrap()
             .stage_with_metadata(
                 Vec::new(),
-                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
                     "retained".into(),
                 )],
                 Vec::new(),
@@ -2625,7 +2625,7 @@ mod tests {
             .unwrap()
             .stage_with_metadata(
                 Vec::new(),
-                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
                     "retained".into(),
                 )],
                 Vec::new(),
@@ -2639,7 +2639,7 @@ mod tests {
         let error = adapter
             .submit_live_group(
                 Vec::new(),
-                vec![crate::persistence_journal::MetadataDelta::DefaultModel(
+                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
                     "newer".into(),
                 )],
                 13,

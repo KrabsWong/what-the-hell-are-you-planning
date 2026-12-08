@@ -1172,10 +1172,13 @@ impl TaskApp {
                         }
                     }
                 }
-                self.toast = format!(
-                    "Report publication · {}",
-                    crate::i18n::tr_string(p.status.clone())
-                );
+                let status_line = format!("Report publication · {}", p.status);
+                let title = p.title.trim();
+                self.toast = if title.is_empty() {
+                    status_line
+                } else {
+                    format!("{title}\n{status_line}")
+                };
             }
             if let Some(publication) = online_publication {
                 self.store

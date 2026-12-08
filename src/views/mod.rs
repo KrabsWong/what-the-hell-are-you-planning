@@ -268,17 +268,34 @@ pub(crate) struct FloatingToast {
 
 fn is_transient_progress_toast(message: &str) -> bool {
     let trimmed = message.trim();
+    let status_part = trimmed
+        .rsplit_once('\n')
+        .map(|(_, detail)| detail.trim())
+        .unwrap_or(trimmed);
     trimmed.is_empty()
         || trimmed == "All changes saved"
         || trimmed.starts_with("Saving")
         || trimmed.starts_with("Verifying")
         || trimmed.starts_with("Checking")
+        || trimmed.starts_with("Publishing report")
+        || matches!(
+            status_part,
+            "Report publication · Generating HTML"
+                | "Report publication · Fetching repository"
+                | "Report publication · Preparing report commit"
+                | "Report publication · Checking outgoing history"
+                | "Report publication · Pushed · verifying live page"
+        )
         || trimmed == "Deleting archived research…"
         || (trimmed.contains("research running") && trimmed.contains("automation running"))
 }
 
 fn infer_toast_tone(message: &str) -> NoticeTone {
-    let lower = message.to_lowercase();
+    let status_part = message
+        .rsplit_once('\n')
+        .map(|(_, detail)| detail)
+        .unwrap_or(message);
+    let lower = status_part.to_lowercase();
     if lower.contains("failed")
         || lower.contains("error")
         || lower.contains("unavailable")
@@ -326,11 +343,7 @@ impl TaskApp {
             if let Some(feedback) = &self.automation_ui.feedback {
                 match feedback {
                     Ok(message) if !is_transient_progress_toast(message) => {
-                        let concise = message
-                            .split_once(" · ")
-                            .map(|(title, _)| title.to_string())
-                            .unwrap_or_else(|| message.clone());
-                        self.push_floating_toast(NoticeTone::Success, concise, cx);
+                        self.push_floating_toast(NoticeTone::Success, message.clone(), cx);
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -351,18 +364,25 @@ impl TaskApp {
         if message.trim().is_empty() {
             return;
         }
-        if self
-            .floating_toasts
-            .last()
-            .is_some_and(|existing| existing.message == message && existing.tone == tone)
+        let existing_index = self.floating_toasts.iter().position(|existing| {
+            split_toast_lines(&existing.message).0 == split_toast_lines(&message).0
+        });
+        if let Some(existing) = existing_index
+            && self.floating_toasts[existing].message == message
+            && self.floating_toasts[existing].tone == tone
         {
             return;
         }
         let id = self.next_floating_toast_id;
         self.next_floating_toast_id = self.next_floating_toast_id.saturating_add(1);
-        self.floating_toasts.push(FloatingToast { id, tone, message });
-        if self.floating_toasts.len() > 3 {
-            self.floating_toasts.remove(0);
+        let toast = FloatingToast { id, tone, message };
+        if let Some(existing) = existing_index {
+            self.floating_toasts[existing] = toast;
+        } else {
+            self.floating_toasts.push(toast);
+            if self.floating_toasts.len() > 3 {
+                self.floating_toasts.remove(0);
+            }
         }
         let seconds = match tone {
             NoticeTone::Danger | NoticeTone::Warning => 6,
@@ -426,14 +446,35 @@ impl TaskApp {
                             .flex_shrink_0()
                             .text_color(rgb(tone_color)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(rgb(colors.text))
-                            .child(selectable(crate::i18n::tr(toast.message.clone()))),
-                    )
+                    .child({
+                        let (primary, secondary) =
+                            if let Some((head, tail)) = toast.message.split_once('\n') {
+                                (
+                                    head.trim().to_string(),
+                                    Some(crate::i18n::tr_string(tail.trim().to_string())),
+                                )
+                            } else {
+                                let translated = crate::i18n::tr_string(toast.message.clone());
+                                let (head, tail) = split_toast_lines(&translated);
+                                (head.to_string(), tail.map(str::to_string))
+                            };
+                        let mut content = col().flex_1().min_w_0().gap_0p5().child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text))
+                                .child(selectable(primary)),
+                        );
+                        if let Some(detail) = secondary {
+                            content = content.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(colors.muted))
+                                    .child(selectable(detail)),
+                            );
+                        }
+                        content
+                    })
                     .child(
                         crate::controls::tool_icon(
                             ("dismiss-toast", toast_id as usize),
@@ -448,6 +489,24 @@ impl TaskApp {
         }
         stack.into_any_element()
     }
+}
+
+fn split_toast_lines(text: &str) -> (&str, Option<&str>) {
+    if let Some((head, tail)) = text.split_once('\n') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() {
+            return (head, Some(tail));
+        }
+    }
+    if let Some((head, tail)) = text.split_once(" · ") {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() {
+            return (head, Some(tail));
+        }
+    }
+    (text.trim(), None)
 }
 
 pub(crate) fn notice_panel(
@@ -1086,7 +1145,48 @@ pub(crate) fn run_color(status: &str, cx: &App) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::wrapped_tooltip;
+    use super::{NoticeTone, infer_toast_tone, split_toast_lines, wrapped_tooltip};
+
+    #[test]
+    fn split_toast_lines_separates_primary_and_secondary() {
+        assert_eq!(
+            split_toast_lines("Q4 Market · Overview\nReport publication · Pushing to GitHub"),
+            ("Q4 Market · Overview", Some("Report publication · Pushing to GitHub"))
+        );
+        assert_eq!(
+            split_toast_lines("Request saved · review the research understanding when ready"),
+            ("Request saved", Some("review the research understanding when ready"))
+        );
+        assert_eq!(split_toast_lines("Automation enabled"), ("Automation enabled", None));
+    }
+
+    #[test]
+    fn transient_toast_filters_intermediate_publication_stages() {
+        assert!(super::is_transient_progress_toast(
+            "杭州油价 · Manual run\nReport publication · Preparing report commit"
+        ));
+        assert!(super::is_transient_progress_toast(
+            "杭州油价 · Manual run\nReport publication · Checking outgoing history"
+        ));
+        assert!(!super::is_transient_progress_toast(
+            "杭州油价 · Manual run\nReport publication · Pushing to GitHub"
+        ));
+        assert!(!super::is_transient_progress_toast(
+            "杭州油价 · Manual run\nReport publication · Online"
+        ));
+    }
+
+    #[test]
+    fn infer_toast_tone_ignores_title_before_newline() {
+        assert_eq!(
+            infer_toast_tone("Error analysis\nReport publication · Pushing to GitHub"),
+            NoticeTone::Info
+        );
+        assert_eq!(
+            infer_toast_tone("Market report\nReport publication · Failed"),
+            NoticeTone::Danger
+        );
+    }
 
     #[test]
     fn wrapped_tooltip_preserves_newlines_and_word_boundaries() {

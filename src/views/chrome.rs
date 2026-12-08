@@ -469,7 +469,7 @@ impl TaskApp {
         } else if self.toast.is_empty() {
             "All changes saved".to_string()
         } else {
-            self.toast.clone()
+            self.toast.replace('\n', " · ")
         };
         row()
             .gap_2()

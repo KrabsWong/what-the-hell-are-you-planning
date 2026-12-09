@@ -1040,19 +1040,28 @@ impl Engine {
         task_id: u64,
         attachments: Vec<planning_core::attachments::Attachment>,
     ) -> Result<(), ApiError> {
+        let mut imported = Vec::with_capacity(attachments.len());
         for attachment in &attachments {
             if attachment.content_sha256.len() == 64 {
                 self.attachments
                     .resolve(attachment)
                     .map_err(ApiError::invalid)?;
             }
+            imported.push(
+                planning_core::scoped_material::imported_copy(
+                    &self.config.data_dir,
+                    task_id,
+                    attachment,
+                )
+                .map_err(ApiError::invalid)?,
+            );
         }
         let plan = planning_core::scoped_material::prepare_material_add(
             &self.store,
             &self.config.data_dir,
             task_id,
             attachments,
-            Vec::new(),
+            imported,
         )
         .map_err(scoped_edit_api_error)?;
         let rollback = self.store.clone();

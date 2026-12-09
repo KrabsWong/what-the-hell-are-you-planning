@@ -896,12 +896,13 @@ fn event_loop(
         } else if let Some(rest) = client.base.strip_prefix("http://") {
             format!("ws://{rest}")
         } else {
-            let _ = sender.send(ServerStreamEvent::Reconnecting {
+            if !sleep_backoff_countdown(
+                &stop,
+                30,
+                &sender,
                 attempt,
-                delay_secs: 30,
-                reason: "Central server URL must use https:// or http://.".into(),
-            });
-            if !sleep_backoff(&stop, 30) {
+                "Central server URL must use https:// or http://.",
+            ) {
                 return;
             }
             continue;
@@ -920,7 +921,7 @@ fn event_loop(
             );
             tungstenite::connect(request).map_err(|error| error.to_string())
         })();
-        match connect {
+        let disconnect_reason = match connect {
             Ok((mut socket, _response)) => {
                 attempt = 0;
                 let _ = sender.send(ServerStreamEvent::Connected {
@@ -947,41 +948,24 @@ fn event_loop(
                                 let _ = sender.send(ServerStreamEvent::Event(event));
                             }
                             Err(error) => {
-                                let _ = sender.send(ServerStreamEvent::Reconnecting {
-                                    attempt,
-                                    delay_secs: 1,
-                                    reason: format!("Invalid server event: {error}"),
-                                });
-                                break;
+                                break format!("Invalid server event: {error}");
                             }
                         },
-                        Ok(Message::Close(_)) => break,
+                        Ok(Message::Close(_)) => break "Server closed event stream".to_owned(),
                         Ok(_) => {}
                         Err(error) => {
-                            let _ = sender.send(ServerStreamEvent::Reconnecting {
-                                attempt,
-                                delay_secs: backoff_secs(attempt),
-                                reason: error.to_string(),
-                            });
-                            break;
+                            break error.to_string();
                         }
                     }
                 }
             }
-            Err(reason) => {
-                let delay_secs = backoff_secs(attempt);
-                let _ = sender.send(ServerStreamEvent::Reconnecting {
-                    attempt,
-                    delay_secs,
-                    reason,
-                });
-            }
-        }
+            Err(reason) => reason,
+        };
         let delay = backoff_secs(attempt);
-        attempt = attempt.saturating_add(1);
-        if !sleep_backoff(&stop, delay) {
+        if !sleep_backoff_countdown(&stop, delay, &sender, attempt, &disconnect_reason) {
             return;
         }
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -989,12 +973,43 @@ fn backoff_secs(attempt: u32) -> u64 {
     1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30)
 }
 
-fn sleep_backoff(stop: &AtomicBool, seconds: u64) -> bool {
-    for _ in 0..seconds {
+/// Sleeps for `seconds` while emitting per-second countdown updates so the UI
+/// shows a live `retrying in Ns` indicator instead of a static delay.
+fn sleep_backoff_countdown(
+    stop: &AtomicBool,
+    seconds: u64,
+    sender: &mpsc::Sender<ServerStreamEvent>,
+    attempt: u32,
+    reason: &str,
+) -> bool {
+    sleep_backoff_countdown_with_step(
+        stop,
+        seconds,
+        sender,
+        attempt,
+        reason,
+        Duration::from_secs(1),
+    )
+}
+
+fn sleep_backoff_countdown_with_step(
+    stop: &AtomicBool,
+    seconds: u64,
+    sender: &mpsc::Sender<ServerStreamEvent>,
+    attempt: u32,
+    reason: &str,
+    step: Duration,
+) -> bool {
+    for remaining in (1..=seconds).rev() {
         if stop.load(Ordering::Relaxed) {
             return false;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        let _ = sender.send(ServerStreamEvent::Reconnecting {
+            attempt,
+            delay_secs: remaining,
+            reason: reason.to_owned(),
+        });
+        std::thread::sleep(step);
     }
     !stop.load(Ordering::Relaxed)
 }
@@ -1817,6 +1832,29 @@ mod tests {
         assert_eq!(backoff_secs(4), 16);
         assert_eq!(backoff_secs(5), 30);
         assert_eq!(backoff_secs(60), 30);
+    }
+
+    #[test]
+    fn reconnect_countdown_emits_descending_seconds() {
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let completed = sleep_backoff_countdown_with_step(
+            &stop,
+            3,
+            &tx,
+            2,
+            "Connection reset",
+            Duration::from_millis(1),
+        );
+        assert!(completed);
+        let delays: Vec<u64> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                ServerStreamEvent::Reconnecting { delay_secs, .. } => Some(delay_secs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delays, vec![3, 2, 1]);
     }
 
     #[test]

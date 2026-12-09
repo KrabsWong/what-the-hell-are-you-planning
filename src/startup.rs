@@ -12,6 +12,10 @@ use gpui_kit::{
 };
 use std::{path::Path, sync::mpsc};
 
+/// Central-server startup must not hang the launch screen for the full request
+/// timeout. A cold or unreachable server fails over to a retry state quickly.
+const STARTUP_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub(crate) struct PreparedWorkspace {
     storage: crate::persistence::Storage,
     lock: std::fs::File,
@@ -80,7 +84,11 @@ impl TaskApp {
                     crate::persistence::Storage::new(destination.join("workspace.sqlite3"));
                 let lock = storage.acquire_lock()?;
                 report("Loading managed Research and local Automations…");
-                let (session, store) = crate::server_client::ServerSession::open(config)?;
+                let (session, store) =
+                    crate::server_client::ServerSession::open_with_bootstrap_timeout(
+                        config,
+                        STARTUP_BOOTSTRAP_TIMEOUT,
+                    )?;
                 Ok(PreparedWorkspace {
                     storage,
                     lock,

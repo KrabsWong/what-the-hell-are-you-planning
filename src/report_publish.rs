@@ -220,20 +220,17 @@ impl TaskApp {
         {
             let id = current_publication_index(&self.store.publications(), topic)
                 .map(|index| self.store.publications()[index].id.clone());
-            if let Some(id) = id {
-                if let Err(error) = self.submit_server_command(
-                    "Publishing the report on the central server",
-                    crate::server_client::ServerCommand::Publish { publication: id },
-                    cx,
-                ) {
-                    self.error = error;
-                    cx.notify();
-                }
-            } else {
-                self.show_action_error(
-                    "Publishing is managed by the central server and starts automatically when a report is ready.",
-                    cx,
-                );
+            let command = match id {
+                Some(publication) => crate::server_client::ServerCommand::Publish { publication },
+                None => crate::server_client::ServerCommand::PublishTopic { topic },
+            };
+            if let Err(error) = self.submit_server_command(
+                "Publishing the report on the central server",
+                command,
+                cx,
+            ) {
+                self.error = error;
+                cx.notify();
             }
             return;
         }
@@ -332,7 +329,11 @@ impl TaskApp {
         }
     }
 
-    fn hydrate_publication_run_body(&mut self, run_id: u64, body: Option<String>) -> Result<(), String> {
+    fn hydrate_publication_run_body(
+        &mut self,
+        run_id: u64,
+        body: Option<String>,
+    ) -> Result<(), String> {
         let Some(body) = body else {
             return Err(format!(
                 "The saved result body for run {run_id} is missing from durable storage. Open that result to verify it, or rerun the step."
@@ -340,8 +341,7 @@ impl TaskApp {
         };
         if !self.store.hydrate_run_body(run_id, body) {
             return Err(
-                "The saved final report changed while it was loading. Try publishing again."
-                    .into(),
+                "The saved final report changed while it was loading. Try publishing again.".into(),
             );
         }
         self.run_body_state
@@ -417,8 +417,7 @@ impl TaskApp {
                 })?
             } else {
                 return Err(
-                    "Remote report content is not loaded yet. Open the report to load it."
-                        .into(),
+                    "Remote report content is not loaded yet. Open the report to load it.".into(),
                 );
             };
             self.hydrate_publication_run_body(run_id, body)?;
@@ -766,8 +765,10 @@ impl TaskApp {
         };
         let control = if !busy
             && ready
-            && matches!(action, PublicationAction::Publish(_) | PublicationAction::Retry(_))
-        {
+            && matches!(
+                action,
+                PublicationAction::Publish(_) | PublicationAction::Retry(_)
+            ) {
             primary_button("publish-topic-report", text)
         } else {
             button("publish-topic-report", text)

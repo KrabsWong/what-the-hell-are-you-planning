@@ -215,8 +215,7 @@ impl TaskApp {
     }
     pub fn check_ego(&mut self, cx: &mut Context<Self>) {
         if self.server_configured() {
-            self.ego_status =
-                "Browser integration is disabled in central server mode.".into();
+            self.ego_status = "Browser integration is disabled in central server mode.".into();
             cx.notify();
             return;
         }
@@ -270,9 +269,16 @@ impl TaskApp {
                 .task(goal)
                 .is_some_and(|task| !self.store.task_is_automation_owned(task))
         {
+            // A single ready step uses the task start route. Continuous goal
+            // execution uses the goal route so the server owns auto-advance.
+            let command = if continuous {
+                crate::server_client::ServerCommand::GoalStart { goal }
+            } else {
+                crate::server_client::ServerCommand::StartTask { task: goal }
+            };
             if let Err(error) = self.submit_server_command(
                 "Starting the research goal on the central server",
-                crate::server_client::ServerCommand::GoalStart { goal },
+                command,
                 cx,
             ) {
                 self.error = error.clone();
@@ -809,9 +815,7 @@ impl TaskApp {
                 }
             };
             let allow_browser = match runtime {
-                planning_core::research_prompt::CollectionRuntime::Search => {
-                    plan.browser_enabled
-                }
+                planning_core::research_prompt::CollectionRuntime::Search => plan.browser_enabled,
                 planning_core::research_prompt::CollectionRuntime::Browser => true,
                 planning_core::research_prompt::CollectionRuntime::Unavailable => false,
             };
@@ -1095,11 +1099,12 @@ impl TaskApp {
             .is_some_and(|occurrence| occurrence.status.is_terminal());
         if !automation_terminal
             && self.storage_error.is_empty()
-            && let Some(retry) = agent_runtime::research_runtime::ResearchRuntime::prepare_auto_retry(
-                &mut self.store,
-                run_id,
-                chrono::Utc::now().timestamp(),
-            )
+            && let Some(retry) =
+                agent_runtime::research_runtime::ResearchRuntime::prepare_auto_retry(
+                    &mut self.store,
+                    run_id,
+                    chrono::Utc::now().timestamp(),
+                )
         {
             if let Err(error) = self.live_can_accept_auxiliary() {
                 self.error = error;

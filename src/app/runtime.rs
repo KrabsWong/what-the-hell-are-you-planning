@@ -604,10 +604,8 @@ impl TaskApp {
             return;
         }
         loop {
-            let admission = agent_runtime::research_runtime::slot_admission(
-                &self.active_runs,
-                &self.store,
-            );
+            let admission =
+                agent_runtime::research_runtime::slot_admission(&self.active_runs, &self.store);
             let research_full = admission.research_full;
             let automation_full = admission.automation_full;
             if research_full && automation_full {
@@ -1028,10 +1026,14 @@ impl TaskApp {
             && let Some(run) = self.store.runs().iter().find(|run| run.id == id)
             && !self.store.run_is_automation_owned(run)
         {
-            let task = run.task_id;
+            let command = if run.task_id == 0 || run.planning_owner.is_some() {
+                crate::server_client::ServerCommand::CancelRun { run: run.id }
+            } else {
+                crate::server_client::ServerCommand::CancelTask { task: run.task_id }
+            };
             if let Err(error) = self.submit_server_command(
                 "Stopping the research step on the central server",
-                crate::server_client::ServerCommand::CancelTask { task },
+                command,
                 cx,
             ) {
                 self.error = error;

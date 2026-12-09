@@ -165,13 +165,9 @@ impl ServerStorage {
                 EntityChange::Upsert(EntityPayload::Project(project)) => {
                     project.kind == ProjectKind::Automation
                 }
-                EntityChange::Upsert(EntityPayload::Topic(topic)) => {
-                    topics.contains(&topic.id)
-                }
+                EntityChange::Upsert(EntityPayload::Topic(topic)) => topics.contains(&topic.id),
                 EntityChange::Upsert(EntityPayload::ResearchRequest(request))
-                | EntityChange::EnsureResearchRequest(request) => {
-                    requests.contains(&request.id)
-                }
+                | EntityChange::EnsureResearchRequest(request) => requests.contains(&request.id),
                 EntityChange::Upsert(EntityPayload::Task(task)) => tasks.contains(&task.id),
                 EntityChange::Upsert(EntityPayload::Run(run)) => {
                     run.automation_occurrence_id.is_some()
@@ -216,19 +212,16 @@ impl ServerStorage {
                         .filter(|publication| topics.contains(&publication.topic))
                         .cloned()
                         .collect();
-                    if local.len() != publications.len() {
-                        metadata.push(MetadataDelta::Publications(local));
-                    }
                     // Always replace the local collection, including an empty
-                    // result, so removed automation publications disappear.
+                    // result, so pure-automation writes are never dropped just
+                    // because no server-owned publication was filtered out.
+                    metadata.push(MetadataDelta::Publications(local));
                     continue;
                 }
                 MetadataDelta::NotificationJobs(jobs) => {
                     let local: Vec<_> = jobs
                         .iter()
-                        .filter(|job| {
-                            job.occurrence.is_some() || topics.contains(&job.topic)
-                        })
+                        .filter(|job| job.occurrence.is_some() || topics.contains(&job.topic))
                         .cloned()
                         .collect();
                     metadata.push(MetadataDelta::NotificationJobs(local));
@@ -304,5 +297,82 @@ impl CommitSink for ServerStorage {
         self.automation_tasks = tasks;
         self.keys = keys;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Store;
+    use crate::persistence_journal::ChangeJournal;
+    use crate::report_publish::{Publication, PublishingConfig};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "wthayp-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn publications_for_automation_topics_survive_equal_length_partition() {
+        let data_dir = temp_dir("server-storage-publications");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let database_path = data_dir.join("automations.sqlite3");
+        let (database, incarnation) =
+            SqliteV4::open_or_create_local_automations(&database_path, &data_dir).unwrap();
+        drop(database);
+
+        let mut local_store = Store::empty();
+        let project = local_store
+            .ensure_automation_project(data_dir.to_string_lossy().into_owned())
+            .unwrap();
+        let topic = local_store
+            .create_topic(project, "Automation period")
+            .unwrap();
+        let session = ServerLocalSession {
+            data_dir,
+            workspace: 42,
+            local_automations_db: database_path,
+            local_automations_incarnation: incarnation,
+            local_store,
+        };
+        let storage = ServerStorage::new(&session).unwrap();
+
+        let publication = Publication {
+            id: "automation-publication".into(),
+            topic,
+            fingerprint: "fixture".into(),
+            config: PublishingConfig::default(),
+            title: "Report".into(),
+            markdown: "Body".into(),
+            status: "Online".into(),
+            commit: None,
+            message: String::new(),
+            path_prefix: String::new(),
+        };
+        let mut journal = ChangeJournal::new(42);
+        let group = journal
+            .stage_with_metadata(
+                Vec::new(),
+                vec![MetadataDelta::Publications(vec![publication])],
+                Vec::new(),
+            )
+            .unwrap();
+
+        let (_, metadata, ..) = storage.partition(&group);
+        let published = metadata
+            .iter()
+            .find_map(|delta| match delta {
+                MetadataDelta::Publications(values) => Some(values),
+                _ => None,
+            })
+            .expect("publication metadata must not be dropped");
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].id, "automation-publication");
     }
 }

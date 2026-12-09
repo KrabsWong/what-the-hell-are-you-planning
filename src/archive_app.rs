@@ -241,6 +241,50 @@ impl TaskApp {
         .detach();
     }
     pub(crate) fn confirm_archive(&mut self, target: ArchiveTarget, cx: &mut Context<Self>) {
+        // In central server mode ordinary Research is server-owned. Send the
+        // archive decision before touching the local store or any local agent
+        // session so the local projection can never diverge from the server.
+        if self.server_research_mode() {
+            match target {
+                ArchiveTarget::Task(goal) => {
+                    let automation_owned = self
+                        .store
+                        .task(goal)
+                        .is_some_and(|task| self.store.task_is_automation_owned(task));
+                    if !automation_owned {
+                        if let Err(error) = self.submit_server_command(
+                            "Archiving the research goal on the central server",
+                            crate::server_client::ServerCommand::GoalArchive { goal },
+                            cx,
+                        ) {
+                            self.error = error;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
+                ArchiveTarget::Topic(topic) => {
+                    let automation_owned = self
+                        .store
+                        .topic(topic)
+                        .is_some_and(|topic| self.store.topic_is_automation_owned(topic));
+                    if !automation_owned {
+                        if let Err(error) = self.submit_server_command(
+                            "Archiving the topic on the central server",
+                            crate::server_client::ServerCommand::PatchTopic {
+                                id: topic,
+                                body: serde_json::json!({ "archived": true }),
+                            },
+                            cx,
+                        ) {
+                            self.error = error;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if let Err(error) = self.live_can_accept_auxiliary() {
             self.storage_error = error;
             cx.notify();

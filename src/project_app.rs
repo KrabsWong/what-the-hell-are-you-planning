@@ -523,7 +523,10 @@ impl TaskApp {
                     .topic(source)
                     .map(|topic| topic.project_id)
                     .unwrap_or(project);
-                (Some(project), Some(source))
+                // An archived source topic cannot be mutated on the server. Replan
+                // into a fresh topic instead of overwriting the archived one.
+                let source_archived = self.store.topic(source).is_some_and(|topic| topic.archived);
+                (Some(project), (!source_archived).then_some(source))
             } else {
                 (Some(project), topic)
             };
@@ -543,6 +546,7 @@ impl TaskApp {
                     self.planning_destination = None;
                     self.planning_destination_error = None;
                     self.planning_opener_focus = None;
+                    self.planning_attachments.clear();
                     self.navigation.planning_baseline.clear();
                     self.error.clear();
                     self.toast = "Research request started on the central server".into();
@@ -689,9 +693,11 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) {
         if self.server_research_mode()
-            && self.store.research_requests().iter().any(|request| {
-                request.id == id && !self.store.request_is_automation_owned(request)
-            })
+            && self
+                .store
+                .research_requests()
+                .iter()
+                .any(|request| request.id == id && !self.store.request_is_automation_owned(request))
         {
             let Some(topic) = self
                 .store
@@ -700,16 +706,12 @@ impl TaskApp {
                 .find(|request| request.id == id)
                 .and_then(|request| request.topic_id)
             else {
-                self.error =
-                    "This research request has no topic on the central server.".into();
+                self.error = "This research request has no topic on the central server.".into();
                 cx.notify();
                 return;
             };
             let command = match feedback {
-                Some(feedback) => crate::server_client::ServerCommand::Refine {
-                    topic,
-                    feedback,
-                },
+                Some(feedback) => crate::server_client::ServerCommand::Refine { topic, feedback },
                 None => crate::server_client::ServerCommand::ConfirmPlan { topic },
             };
             if let Err(error) = self.submit_server_command(
@@ -718,6 +720,10 @@ impl TaskApp {
                 cx,
             ) {
                 self.error = error;
+                cx.notify();
+            } else {
+                self.understanding_editor = None;
+                self.understanding_editor_subscription = None;
                 cx.notify();
             }
             return;
@@ -803,8 +809,7 @@ impl TaskApp {
             && !self.store.request_is_automation_owned(&request)
         {
             let Some(topic) = request.topic_id else {
-                self.error =
-                    "This research request has no topic on the central server.".into();
+                self.error = "This research request has no topic on the central server.".into();
                 cx.notify();
                 return;
             };
@@ -1087,6 +1092,15 @@ impl TaskApp {
                 .and_then(|task| task.topic_id)
                 .or_else(|| self.store.task(id).and_then(|task| task.topic_id));
             if let Some(topic) = topic
+                && self.store.tasks().iter().any(|task| {
+                    task.topic_id == Some(topic)
+                        && task.stage == Stage::Backlog
+                        && task.automation_id.is_none()
+                        && task.research.as_ref().is_some_and(|research| {
+                            research.kind == crate::research::ResearchKind::Goal
+                        })
+                        && !self.store.goal_execution_approved(task.id)
+                })
                 && let Err(error) = self.submit_server_command(
                     "Approving research goals on the central server",
                     crate::server_client::ServerCommand::ApproveGoals { topic },

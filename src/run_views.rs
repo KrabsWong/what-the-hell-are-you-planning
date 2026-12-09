@@ -1,5 +1,5 @@
-use crate::execution_status::ExecutionStatusUi;
 use crate::app::Scope;
+use crate::execution_status::ExecutionStatusUi;
 use crate::{app::*, appearance::palette, domain::AgentRun, research::ResearchKind, views::*};
 use gpui_kit::{
     component::{Disableable, menu::DropdownMenu},
@@ -232,10 +232,7 @@ impl TaskApp {
                     .when(!meta.is_empty(), |d| d.child(label(meta.clone(), cx))),
             );
         if recent.is_empty() && stream.is_none() {
-            panel = panel.child(label(
-                "Waiting for the first live output…".to_string(),
-                cx,
-            ));
+            panel = panel.child(label("Waiting for the first live output…".to_string(), cx));
         }
         for line in recent {
             panel = panel.child(
@@ -279,7 +276,12 @@ impl TaskApp {
                 .batch_pending_runs
                 .iter()
                 .any(|pending| pending.run_id == run.id);
-        let stoppable = active || admission_pending || run.status == "Recovering";
+        let stoppable = active
+            || admission_pending
+            || run.status == "Recovering"
+            || (self.server_research_mode()
+                && !automation_owned
+                && matches!(run.status.as_str(), "Queued" | "Running" | "Cancelling"));
         // Recovered OpenCode sessions have no local worker/queue entry, but still
         // need the same progress outline as runs launched by this app instance.
         let ongoing = active
@@ -585,20 +587,19 @@ impl TaskApp {
                 || self.task_running(origin_task_id)
                 || self.goal_busy(origin_task_id)
                 || self.task_running(id);
-            let version_task = if is_topic_level
-                && !planning
-                && run.automation_occurrence_id.is_none()
-            {
-                if !self.previous_version_entries(origin_task_id).is_empty() {
-                    Some(origin_task_id)
-                } else if origin_task_id != id && !self.previous_version_entries(id).is_empty() {
-                    Some(id)
+            let version_task =
+                if is_topic_level && !planning && run.automation_occurrence_id.is_none() {
+                    if !self.previous_version_entries(origin_task_id).is_empty() {
+                        Some(origin_task_id)
+                    } else if origin_task_id != id && !self.previous_version_entries(id).is_empty()
+                    {
+                        Some(id)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
             let regenerate_request = result_topic.and_then(|topic_id| {
                 self.store
                     .research_requests()
@@ -691,8 +692,7 @@ impl TaskApp {
                                 });
                             }),
                         );
-                        if is_topic_level
-                            && let Some((topic_id, topic_project)) = result_topic_info
+                        if is_topic_level && let Some((topic_id, topic_project)) = result_topic_info
                         {
                             if let Some(req_id) = regenerate_request {
                                 let regen_entity = entity.clone();

@@ -437,6 +437,14 @@ pub struct TaskApp {
     pub(crate) server_status: crate::server_client::ServerConnectionStatus,
     pub(crate) server_status_reason: Option<String>,
     pub(crate) server_applied_rev: u64,
+    /// A `SnapshotRequired` refresh has not completed yet.
+    pub(crate) server_snapshot_pending: bool,
+    /// True while a snapshot fetch is running; prevents duplicate refreshes.
+    pub(crate) server_snapshot_inflight: bool,
+    /// Exponential retry delay after a failed snapshot refresh, in seconds.
+    pub(crate) server_snapshot_backoff_secs: u64,
+    /// Earliest time to retry a failed snapshot refresh.
+    pub(crate) server_snapshot_retry_at: Option<std::time::Instant>,
     pub(crate) server_run_text: std::collections::BTreeMap<u64, String>,
     /// Transient diagnostics streamed for a live server attempt. They stay out
     /// of the workspace so a store patch remains the authoritative log source.
@@ -916,6 +924,10 @@ impl TaskApp {
             server_status: crate::server_client::ServerConnectionStatus::Offline,
             server_status_reason: None,
             server_applied_rev: 0,
+            server_snapshot_pending: false,
+            server_snapshot_inflight: false,
+            server_snapshot_backoff_secs: 0,
+            server_snapshot_retry_at: None,
             server_run_text: std::collections::BTreeMap::new(),
             server_run_logs: std::collections::BTreeMap::new(),
             server_mode: false,
@@ -1182,6 +1194,41 @@ impl TaskApp {
         change: crate::scoped_settings::SettingsChange,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.server_research_mode() {
+            let update = match change {
+                crate::scoped_settings::SettingsChange::ExecutionConcurrency(limit) => {
+                    let limit = limit.clamp(1, planning_core::scheduler::MAX_CONCURRENT_RUNS);
+                    if self.store.max_concurrent_runs() == limit {
+                        return true;
+                    }
+                    Some(planning_core::server_protocol::SettingsUpdate {
+                        max_concurrent_runs: Some(limit),
+                        ..Default::default()
+                    })
+                }
+                crate::scoped_settings::SettingsChange::OutputLanguage(language) => {
+                    if self.store.output_language() == language {
+                        return true;
+                    }
+                    let mut research_config = self.store.research_config().clone();
+                    research_config.output_language = language;
+                    Some(planning_core::server_protocol::SettingsUpdate {
+                        research_config: Some(research_config),
+                        ..Default::default()
+                    })
+                }
+                _ => None,
+            };
+            if let Some(update) = update {
+                return match self.submit_server_settings(update, cx) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.show_save_error(error, cx);
+                        false
+                    }
+                };
+            }
+        }
         let mut staged = self.store.clone();
         let undo = match crate::scoped_settings::apply_settings_change(&mut staged, change) {
             Ok(undo) => undo,
@@ -1303,9 +1350,7 @@ impl TaskApp {
         }
         let command = match command {
             DomainCommand::ProjectCreate { name, .. } => {
-                crate::server_client::ServerCommand::CreateProject {
-                    name: name.clone(),
-                }
+                crate::server_client::ServerCommand::CreateProject { name: name.clone() }
             }
             DomainCommand::ProjectRename { project, name } => {
                 if project_automation(&self.store, *project) {
@@ -1392,7 +1437,8 @@ impl TaskApp {
             }
             _ => return None,
         };
-        match self.submit_server_command("Research change sent to the central server", command, cx) {
+        match self.submit_server_command("Research change sent to the central server", command, cx)
+        {
             Ok(()) => Some(Some(crate::scoped_domain::DomainOutcome {
                 undo: Default::default(),
                 created_topic: None,
@@ -1801,9 +1847,7 @@ impl TaskApp {
                 }
             }
             Some(_) => match selected_run {
-                Some(run)
-                    if run.task_id == context && !self.store.run_is_automation_owned(run) =>
-                {
+                Some(run) if run.task_id == context && !self.store.run_is_automation_owned(run) => {
                     ResultOwner::Task(context)
                 }
                 Some(run)
@@ -2081,7 +2125,9 @@ impl TaskApp {
                     | ResultOwner::AutomationTask { task, .. } => self
                         .store
                         .task(task)
-                        .map(|task| crate::navigation_route::ResearchScope::Project(task.project_id))
+                        .map(|task| {
+                            crate::navigation_route::ResearchScope::Project(task.project_id)
+                        })
                         .unwrap_or(crate::navigation_route::ResearchScope::All),
                     ResultOwner::PlanningProgress { request } => self
                         .store
@@ -2099,9 +2145,9 @@ impl TaskApp {
             Route::AutomationResults(_) => {
                 Route::automation_results(None, self.automation_ui.history_limit.max(1))
             }
-            Route::MarketResearch
-            | Route::Settings(_)
-            | Route::AutomationList => Route::research_list(ResearchScope::All, self.all_status),
+            Route::MarketResearch | Route::Settings(_) | Route::AutomationList => {
+                Route::research_list(ResearchScope::All, self.all_status)
+            }
         }
     }
 
@@ -2262,11 +2308,7 @@ impl TaskApp {
         cx.notify();
     }
 
-    pub(crate) fn close_task_detail_modal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn close_task_detail_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task_detail_modal = None;
         if let Some(opener) = self.task_detail_modal_opener.take() {
             window.focus(&opener, cx);
@@ -3250,9 +3292,7 @@ impl TaskApp {
 }
 
 #[allow(unused_imports)]
-pub(crate) use agent_runtime::research_runtime::{
-    MAX_RUN_LOGS, push_slim_run_log, record_events,
-};
+pub(crate) use agent_runtime::research_runtime::{MAX_RUN_LOGS, push_slim_run_log, record_events};
 
 pub fn valid_date(s: &str) -> bool {
     let p: Vec<_> = s.split('-').collect();

@@ -17,7 +17,7 @@ use axum::{
 };
 use planning_server::{
     ServerConfig, ServerRuntime,
-    config::{CloudflareConfig, StorageBackend},
+    config::CloudflareConfig,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -471,7 +471,6 @@ impl Harness {
             default_agent: Some("OpenCode".into()),
             auth_token_value: Some(SERVER_TOKEN.into()),
             telegram: Default::default(),
-            storage_backend: StorageBackend::Cloudflare,
             attachment_cache_max_bytes: cache_max_bytes,
             cloudflare: CloudflareConfig {
                 api_base_url: worker_url.into(),

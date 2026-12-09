@@ -394,14 +394,6 @@ pub fn select_existing_reporting(
                 &mut store,
             )?;
             normalize_loaded(&mut store)?;
-            // Standalone, version-gated one-shot startup migration runs strictly
-            // after `apply_recovery` so any pre-upgrade crash sidecar is merged first.
-            let _ = crate::legacy_execution_migration::run_if_needed(
-                path,
-                &root,
-                incarnation,
-                &mut store,
-            )?;
             // Honor restart-to-Paused policy for any ordinary goal left Active.
             let _ = store.settle_active_goals_on_startup();
             Ok(Some(LiveStartup {
@@ -435,14 +427,6 @@ pub fn select_existing_reporting(
                 &mut store,
             )?;
             normalize_loaded(&mut store)?;
-            // Standalone, version-gated one-shot startup migration runs strictly
-            // after `apply_recovery` so any pre-upgrade crash sidecar is merged first.
-            let _ = crate::legacy_execution_migration::run_if_needed(
-                path,
-                &root,
-                incarnation,
-                &mut store,
-            )?;
             // Honor restart-to-Paused policy for any ordinary goal left Active.
             let _ = store.settle_active_goals_on_startup();
             Ok(Some(LiveStartup {

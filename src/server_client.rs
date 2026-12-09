@@ -952,20 +952,8 @@ impl ServerSession {
         let data_dir = config.data_dir();
         std::fs::create_dir_all(data_dir.join("cache"))
             .map_err(|error| format!("Cannot create server workspace cache: {error}"))?;
-        let temporary = data_dir.join("cache/server-bootstrap.sqlite3");
-        let mut snapshot = bootstrap.snapshot.clone();
-        if let Some(object) = snapshot.as_object_mut() {
-            object.insert(
-                "server_rev".into(),
-                serde_json::json!(bootstrap.server_rev),
-            );
-        }
         let mut server_store =
-            planning_core::sqlite_v4::store_from_remote_bootstrap(
-                &data_dir,
-                &temporary,
-                &mut snapshot,
-            )?;
+            planning_core::sqlite_v4::store_from_bootstrap_json(&bootstrap.snapshot)?;
         server_store.strip_automation_data();
         planning_core::persistence_live::normalize_loaded(&mut server_store)?;
         let server_store = server_store.into_durably_saved();
@@ -1107,15 +1095,8 @@ pub fn fetch_server_store(
         "cache/server-refresh-{}-{revision}.sqlite3",
         std::process::id()
     ));
-    let mut snapshot = bootstrap.snapshot;
-    if let Some(object) = snapshot.as_object_mut() {
-        object.insert(
-            "server_rev".into(),
-            serde_json::json!(bootstrap.server_rev),
-        );
-    }
-    let mut store =
-        planning_core::sqlite_v4::store_from_remote_bootstrap(data_dir, &temporary, &mut snapshot)?;
+    let _ = data_dir;
+    let mut store = planning_core::sqlite_v4::store_from_bootstrap_json(&bootstrap.snapshot)?;
     store.strip_automation_data();
     planning_core::persistence_live::normalize_loaded(&mut store)?;
     Ok((

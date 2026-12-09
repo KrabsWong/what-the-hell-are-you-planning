@@ -280,6 +280,28 @@ fn upgrade(
     Ok(Some(backup))
 }
 
+pub(crate) fn decode_run_signature_path(
+    original: &str,
+    root: &Path,
+    project: bool,
+) -> Result<String, String> {
+    if original.is_empty() {
+        return Ok(String::new());
+    }
+    let mut wrapper = serde_json::json!({
+        "runs": [{
+            "input_signature": original,
+            "project_plan": if project { serde_json::json!(1) } else { Value::Null },
+            "research_kind": if project { Value::Null } else { serde_json::json!("collect") },
+        }]
+    });
+    transform_paths(&mut wrapper, root, false)?;
+    Ok(wrapper["runs"][0]["input_signature"]
+        .as_str()
+        .unwrap_or(original)
+        .to_owned())
+}
+
 /// Only operational paths are rewritten. Free text and historical evidence are immutable.
 /// Runtime stores remain absolute so execution, recovery and signature comparisons share a root.
 pub fn transform_paths(value: &mut Value, root: &Path, encode: bool) -> Result<(), String> {

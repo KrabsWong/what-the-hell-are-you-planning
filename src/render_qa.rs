@@ -353,3 +353,135 @@ pub fn scroll_native() {
         }).detach();
     });
 }
+
+pub fn perf_baseline() {
+    use crate::domain::{AgentRun, Project, ProjectKind, Stage, Task, Topic};
+    use gpui_kit::component::{Theme, ThemeMode};
+
+    let mut store = Store::empty();
+    let sample_body = "Findings: ".to_owned() + &"x".repeat(16 * 1024 - 10);
+    let mut next_topic_id = 100u64;
+    let mut next_task_id = 10_000u64;
+    let mut next_run_id = 100_000u64;
+    for p in 1..=10 {
+        let project_id = p as u64;
+        store.push_project(Project {
+            id: project_id,
+            name: format!("Research Project {p}"),
+            key: format!("PRJ{p}"),
+            directory: format!("/tmp/project-{p}"),
+            research_brief: format!("Brief for project {p}"),
+            kind: ProjectKind::User,
+        });
+        for t in 0..6 {
+            next_topic_id += 1;
+            let topic_id = next_topic_id;
+            store.push_topic(Topic {
+                replanned_from: None,
+                automation_id: None,
+                id: topic_id,
+                project_id,
+                name: format!("Topic {p}-{t}: Deep dive on market dynamics"),
+                archived: false,
+            });
+            for k in 0..10 {
+                next_task_id += 1;
+                let task_id = next_task_id;
+                store.push_task(Task {
+                    id: task_id,
+                    created_at: "2026-12-01T00:00:00Z".into(),
+                    automation_id: None,
+                    title: format!("Task {k} for topic {topic_id}"),
+                    description: "Analyze primary filings and synthesize findings.".into(),
+                    project_id,
+                    topic_id: Some(topic_id),
+                    approved_plan: Some("Approved plan".into()),
+                    stage: Stage::Done,
+                    labels: vec!["research".into()],
+                    due_date: String::new(),
+                    parent_id: None,
+                    comments: vec![],
+                    activity: vec!["Completed".into()],
+                    archived: false,
+                    attachments: vec![],
+                    research: None,
+                });
+                for r in 0..2 {
+                    next_run_id += 1;
+                    store.push_run(AgentRun {
+                        automation_occurrence_id: None,
+                        planning_owner: None,
+                        deadline_at: None,
+                        auto_retry_attempt: 0,
+                        retry_not_before: None,
+                        project_plan: None,
+                        id: next_run_id,
+                        task_title: format!("Task {k}"),
+                        directory: format!("/tmp/project-{p}"),
+                        prompt: String::new(),
+                        started_at: "2026-12-01T00:00:00Z".into(),
+                        queued_at: "2026-12-01T00:00:00Z".into(),
+                        workspace_source: None,
+                        ended_at: Some("2026-12-01T00:05:00Z".into()),
+                        session_id: None,
+                        exit_code: Some(0),
+                        task_id,
+                        agent: "OpenCode".into(),
+                        model: "deepseek/deepseek-v4-pro".into(),
+                        stage: Stage::Done,
+                        status: "Succeeded".into(),
+                        logs: vec![],
+                        output: if r == 1 {
+                            sample_body.clone()
+                        } else {
+                            "Intermediate run output".into()
+                        },
+                        attachments: vec![],
+                        research_kind: None,
+                        sources: vec![],
+                        input_signature: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut cx = HeadlessAppContext::with_platform(
+        platform::current_platform(true).text_system(),
+        Arc::new(assets::Assets),
+        platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+    let mut app = None;
+    let window = cx
+        .open_window(size(px(1440.), px(920.)), |w, cx| {
+            let view = cx.new(|cx| TaskApp::with_store(store, w, cx));
+            app = Some(view.clone());
+            cx.new(|cx| base::Root::new(view, w, cx))
+        })
+        .unwrap();
+    let handle: AnyWindowHandle = window.into();
+    let mut frame_times = Vec::new();
+    for i in 0..33 {
+        let t = Instant::now();
+        cx.update_window(handle, |_, w, cx| {
+            app.as_ref().unwrap().update(cx, |_, cx| cx.notify());
+            w.render_frame(cx);
+        })
+        .unwrap();
+        let elapsed = t.elapsed();
+        if i >= 3 {
+            frame_times.push(elapsed);
+        }
+    }
+    frame_times.sort();
+    eprintln!(
+        "[baseline] TaskApp::render (600 tasks, 1200 runs): p50={:?}, p95={:?}, max={:?}",
+        frame_times[frame_times.len() / 2],
+        frame_times[(frame_times.len() * 95) / 100],
+        frame_times.last().unwrap()
+    );
+}

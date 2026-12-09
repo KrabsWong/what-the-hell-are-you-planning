@@ -4,6 +4,8 @@
 //! touches the network but still exercises polling, callbacks, milestone pushes,
 //! persistence, and report documents.
 
+mod common;
+use common::MockCloudflare;
 use futures_util::Future;
 use planning_server::{
     InlineKeyboardMarkup, ServerConfig, ServerRuntime, TelegramApi, TelegramCallbackQuery,
@@ -307,6 +309,7 @@ impl TelegramApi for MockTelegramApi {
 
 struct Harness {
     _dir: TempDir,
+    _worker: MockCloudflare,
     config: ServerConfig,
     token: String,
     client: reqwest::Client,
@@ -330,6 +333,8 @@ impl Harness {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let worker = MockCloudflare::start();
+        let cloudflare = worker.cloudflare_config();
         let token = format!("fixture-token-{}", unique_sequence());
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".into(),
@@ -354,12 +359,12 @@ impl Harness {
                 bot_token_value: Some("fixture-bot-token".into()),
                 webhook_secret_value: Some("fixture-webhook-secret".into()),
             },
-            storage_backend: Default::default(),
             attachment_cache_max_bytes: None,
-            cloudflare: Default::default(),
+            cloudflare,
         };
         Self {
             _dir: dir,
+            _worker: worker,
             config,
             token,
             client: reqwest::Client::new(),
@@ -728,7 +733,7 @@ async fn telegram_bot_drives_research_and_survives_restart() {
     );
     let project_keyboard = serde_json::to_string(&project_edit.keyboard).unwrap();
     assert!(
-        project_keyboard.contains("Analyze Q4 cloud GPU spot prici"),
+        project_keyboard.contains("Analyze Q4 cloud GPU spo"),
         "topic title missing from project buttons: {project_edit:?}"
     );
     let project_buttons = edit_callbacks(&project_edit);

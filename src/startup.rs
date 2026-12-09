@@ -51,52 +51,6 @@ fn probe_agent(agent: &str, path: &str) -> Result<String, String> {
     Ok(version.trim().to_owned())
 }
 impl TaskApp {
-    pub(crate) fn begin_remote_workspace_open(
-        &mut self,
-        config: crate::remote_config::RemoteConfig,
-        cx: &mut Context<Self>,
-    ) {
-        if self.startup.workspace_pending.is_some() {
-            return;
-        }
-        self.cancel_automation_timer();
-        self.workspace_required = true;
-        self.startup.required = true;
-        self.storage_error.clear();
-        self.startup.workspace_phase = Some("Connecting to your cloud workspace…");
-        self.startup.pending = None;
-        self.startup.checks = None;
-        let (tx, rx) = mpsc::channel();
-        self.startup.workspace_pending = Some(rx);
-        std::thread::spawn(move || {
-            let report = |phase: &'static str| {
-                let _ = tx.send(WorkspaceOpenEvent::Progress(phase));
-            };
-            let result = (|| {
-                let root = std::path::PathBuf::from(config.local_workspace_dir.trim());
-                let destination = crate::workspace::initialize_remote(&root)?;
-                let storage =
-                    crate::persistence::Storage::new(destination.join("workspace.sqlite3"));
-                let lock = storage.acquire_lock()?;
-                report("Loading your work from Cloudflare…");
-                let mut session = crate::remote_storage::open_session(config)?;
-                let store = std::mem::replace(&mut session.store, crate::domain::Store::empty());
-                Ok(PreparedWorkspace {
-                    storage,
-                    lock,
-                    store: Some(store),
-                    backup: None,
-                    live: None,
-                    remote: Some(session.runtime),
-                    server: None,
-                })
-            })();
-            let _ = tx.send(WorkspaceOpenEvent::Complete(result));
-        });
-        self.start_pump(cx);
-        cx.notify();
-    }
-
     pub(crate) fn begin_server_workspace_open(
         &mut self,
         config: crate::remote_config::RemoteConfig,
@@ -585,14 +539,11 @@ impl TaskApp {
                     cx.listener(|this, _, _, cx| {
                         this.storage_error.clear();
                         match crate::remote_config::RemoteConfig::load() {
-                            Ok(Some(config)) if config.is_server() => {
+                            Ok(Some(config)) => {
                                 this.server_mode = true;
                                 this.begin_server_workspace_open(config, cx)
                             }
-                            Ok(Some(config)) if config.is_remote() => {
-                                this.begin_remote_workspace_open(config, cx)
-                            }
-                            Ok(_) => {
+                            Ok(None) => {
                                 this.storage_error =
                                     "Central server mode is no longer configured. Update remote-config.json and restart."
                                         .into();
@@ -765,17 +716,15 @@ impl TaskApp {
                     .when(self.workspace_required && self.workspace_root.is_some() && !self.storage_error.is_empty(), |view| view.child(
                         button("retry-workspace-upgrade", "Retry workspace preparation").on_click(cx.listener(|this,_,_,cx| {
                             match crate::remote_config::RemoteConfig::load() {
-                                Ok(Some(config)) if config.is_server() => {
+                                Ok(Some(config)) => {
                                     this.server_mode = true;
                                     this.begin_server_workspace_open(config, cx)
                                 }
-                                Ok(Some(config)) if config.is_remote() => {
-                                    this.begin_remote_workspace_open(config, cx)
-                                }
-                                Ok(_) => {
-                                    if let Some(root) = &this.workspace_root {
-                                        this.begin_workspace_open(crate::persistence::Storage::new(root.join("workspace/workspace.sqlite3")), cx);
-                                    }
+                                Ok(None) => {
+                                    this.storage_error =
+                                        "Central server configuration (remote-config.json) is missing."
+                                            .into();
+                                    cx.notify();
                                 }
                                 Err(error) => {
                                     this.storage_error = error;

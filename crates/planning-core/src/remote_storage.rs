@@ -68,17 +68,34 @@ impl RemoteRuntime {
     }
 
     /// Fetch a complete snapshot and decode it into a clean in-memory store
-    /// containing only remote ordinary research. Used by idle cross-device
-    /// refresh; the disposable SQLite file is removed before returning.
+    /// containing only remote ordinary research.
     pub fn hydrate_from_server(&self) -> Result<(u64, Store, BTreeMap<String, Value>), String> {
-        let mut bootstrap = self
+        let wire = self
             .api
-            .bootstrap()
+            .bootstrap_wire()
             .map_err(|error| format!("Cannot refresh remote workspace: {error}"))?;
-        let temporary = refresh_database_path(&self.data_dir);
-        let (rev, mut store, meta_cache) =
-            decode_remote_bootstrap(&self.data_dir, &temporary, &mut bootstrap)?;
+        let rev = wire.server_rev;
+        let (mut store, meta) =
+            crate::sqlite_v4::store_from_bootstrap_wire(&wire, &self.data_dir)?;
+        store.strip_automation_data();
+        crate::persistence_live::normalize_loaded(&mut store)?;
+        let mut store = store.into_durably_saved();
         store.set_remote_device_id(self.config.device_id, self.config.id_epoch_ms);
+        let meta_cache = meta
+            .into_iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "topics"
+                        | "research_requests"
+                        | "publications"
+                        | "appearance"
+                        | "liquid_glass"
+                        | "interface_language"
+                        | "last_active_project"
+                )
+            })
+            .collect();
         Ok((rev, store, meta_cache))
     }
 }
@@ -94,7 +111,8 @@ fn decode_remote_bootstrap(
         .ok_or("Remote bootstrap did not include server_rev.")?;
     merge_local_settings(bootstrap, data_dir);
     let meta_cache = filter_bootstrap_meta(bootstrap, bootstrap_meta(bootstrap));
-    let mut store = crate::sqlite_v4::store_from_remote_bootstrap(data_dir, temporary, bootstrap)?;
+    let _ = temporary;
+    let mut store = crate::sqlite_v4::store_from_bootstrap_json(bootstrap)?;
     store.strip_automation_data();
     crate::persistence_live::normalize_loaded(&mut store)?;
     let store = store.into_durably_saved();
@@ -138,15 +156,6 @@ pub fn open_session(mut config: RemoteConfig) -> Result<RemoteSession, String> {
         },
         store,
     })
-}
-
-fn refresh_database_path(data_dir: &Path) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    data_dir.join("cache").join(format!(
-        "remote-refresh-{}-{sequence}.sqlite3",
-        std::process::id()
-    ))
 }
 
 /// Preserve machine-local preferences from an existing v4 workspace when the

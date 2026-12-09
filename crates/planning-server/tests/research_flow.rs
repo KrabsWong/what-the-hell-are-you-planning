@@ -1,5 +1,7 @@
 //! End-to-end Research flow against the real router, scheduler, and SQLite v4.
 
+mod common;
+use common::MockCloudflare;
 use futures_util::{SinkExt, StreamExt};
 use planning_server::{ServerConfig, ServerRuntime};
 use reqwest::StatusCode;
@@ -99,6 +101,7 @@ sys.stdout.flush()
 
 struct Harness {
     _dir: TempDir,
+    _worker: MockCloudflare,
     config: ServerConfig,
     token: String,
     client: reqwest::Client,
@@ -122,6 +125,8 @@ impl Harness {
             std::process::id(),
             unique_sequence()
         );
+        let worker = MockCloudflare::start();
+        let cloudflare = worker.cloudflare_config();
         let token = format!("fixture-token-{}", unique_sequence());
         let config = ServerConfig {
             listen_addr: "127.0.0.1:0".into(),
@@ -135,12 +140,12 @@ impl Harness {
             default_agent: Some("OpenCode".into()),
             auth_token_value: Some(token.clone()),
             telegram: Default::default(),
-            storage_backend: Default::default(),
             attachment_cache_max_bytes: None,
-            cloudflare: Default::default(),
+            cloudflare,
         };
         Self {
             _dir: dir,
+            _worker: worker,
             config,
             token,
             client: reqwest::Client::new(),

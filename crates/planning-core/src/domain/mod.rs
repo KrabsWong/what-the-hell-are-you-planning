@@ -1276,7 +1276,8 @@ impl Store {
         included.len()
     }
     pub fn task(&self, id: u64) -> Option<&Task> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.tasks
+            .get_by_key(crate::persistence_journal::EntityKey::Task(id))
     }
     pub fn task_mut(&mut self, id: u64) -> Option<&mut Task> {
         self.tasks
@@ -1336,7 +1337,8 @@ impl Store {
     }
 
     pub fn project(&self, id: u64) -> Option<&Project> {
-        self.projects.iter().find(|project| project.id == id)
+        self.projects
+            .get_by_key(crate::persistence_journal::EntityKey::Project(id))
     }
     pub fn project_mut(&mut self, id: u64) -> Option<&mut Project> {
         self.projects
@@ -1367,7 +1369,13 @@ impl Store {
     }
 
     pub fn topic(&self, id: u64) -> Option<&Topic> {
-        self.topics.iter().find(|topic| topic.id == id)
+        self.topics
+            .get_by_key(crate::persistence_journal::EntityKey::Topic(id))
+    }
+
+    pub fn run(&self, id: u64) -> Option<&AgentRun> {
+        self.runs
+            .get_by_key(crate::persistence_journal::EntityKey::Run(id))
     }
     pub fn topic_mut(&mut self, id: u64) -> Option<&mut Topic> {
         self.topics
@@ -2344,7 +2352,44 @@ impl Store {
 
     /// Remove all automation-owned entities and collections while keeping
     /// ordinary research and shared settings untouched.
+    pub fn has_automation_data(&self) -> bool {
+        !self.automations.is_empty()
+            || !self.automation_occurrences.is_empty()
+            || self
+                .projects
+                .iter()
+                .any(|project| project.kind == ProjectKind::Automation)
+            || self
+                .topics
+                .iter()
+                .any(|topic| self.topic_is_automation_owned(topic))
+            || self
+                .research_requests
+                .iter()
+                .any(|request| self.request_is_automation_owned(request))
+            || self
+                .tasks
+                .iter()
+                .any(|task| self.task_is_automation_owned(task))
+            || self
+                .runs
+                .iter()
+                .any(|run| self.run_is_automation_owned(run))
+            || self
+                .publications
+                .iter()
+                .any(|publication| self.publication_is_automation_owned(publication))
+            || self
+                .notification_jobs
+                .iter()
+                .any(|job| self.notification_job_is_automation_owned(job))
+    }
+
     pub fn strip_automation_data(&mut self) {
+        if !self.has_automation_data() {
+            self.clear_all_tracking();
+            return;
+        }
         let projects: Vec<_> = self
             .projects
             .iter()
@@ -2492,6 +2537,9 @@ impl Store {
         local_automations: &Store,
     ) -> Result<Store, String> {
         remote_research.strip_automation_data();
+        if !local_automations.has_automation_data() {
+            return Ok(remote_research);
+        }
         let local = local_automations.extract_automation_store();
 
         fn check_u64_collision<A, B>(
@@ -2501,7 +2549,10 @@ impl Store {
             remote_id: impl Fn(&A) -> u64,
             local_id: impl Fn(&B) -> u64,
         ) -> Result<(), String> {
-            let remote_ids: std::collections::BTreeSet<u64> =
+            if local.is_empty() || remote.is_empty() {
+                return Ok(());
+            }
+            let remote_ids: std::collections::HashSet<u64> =
                 remote.iter().map(remote_id).collect();
             for item in local {
                 let id = local_id(item);
@@ -2521,7 +2572,10 @@ impl Store {
             remote_id: impl Fn(&A) -> &str,
             local_id: impl Fn(&B) -> &str,
         ) -> Result<(), String> {
-            let remote_ids: std::collections::BTreeSet<&str> =
+            if local.is_empty() || remote.is_empty() {
+                return Ok(());
+            }
+            let remote_ids: std::collections::HashSet<&str> =
                 remote.iter().map(&remote_id).collect();
             for item in local {
                 let id = local_id(item);

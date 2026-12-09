@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const MODE_LOCAL: &str = "local";
-pub const MODE_REMOTE: &str = "remote";
 /// Central `planning-server` mode. Ordinary Research is server-owned while
 /// Automations stay in the device-local `automations.sqlite3`.
 pub const MODE_SERVER: &str = "server";
@@ -35,7 +33,7 @@ pub struct RemoteConfig {
 }
 
 fn default_storage_mode() -> String {
-    MODE_LOCAL.into()
+    MODE_SERVER.into()
 }
 
 impl RemoteConfig {
@@ -63,10 +61,6 @@ impl RemoteConfig {
         Ok(Some(config))
     }
 
-    pub fn load_remote() -> Result<Option<Self>, String> {
-        Ok(Self::load()?.filter(|config| config.is_remote()))
-    }
-
     pub fn load_server() -> Result<Option<Self>, String> {
         Ok(Self::load()?.filter(|config| config.is_server()))
     }
@@ -75,20 +69,6 @@ impl RemoteConfig {
         reqwest::Url::parse(self.api_base_url.trim())
             .map_err(|error| format!("Invalid api_base_url in remote configuration: {error}"))?;
         match self.storage_mode.as_str() {
-            MODE_LOCAL => {}
-            MODE_REMOTE => {
-                if self.auth_token.trim().is_empty() {
-                    return Err("Remote storage requires auth_token in remote-config.json.".into());
-                }
-                if self.local_workspace_dir.trim().is_empty()
-                    || !Path::new(self.local_workspace_dir.trim()).is_absolute()
-                {
-                    return Err(
-                        "Remote storage requires an absolute local_workspace_dir in remote-config.json."
-                            .into(),
-                    );
-                }
-            }
             MODE_SERVER => {
                 if self.auth_token.trim().is_empty() {
                     return Err(
@@ -106,15 +86,11 @@ impl RemoteConfig {
             }
             other => {
                 return Err(format!(
-                    "Unsupported storage_mode {other:?}; expected \"local\", \"remote\", or \"server\"."
+                    "Unsupported storage_mode {other:?}; expected \"server\"."
                 ));
             }
         }
         Ok(())
-    }
-
-    pub fn is_remote(&self) -> bool {
-        self.storage_mode == MODE_REMOTE
     }
 
     pub fn is_server(&self) -> bool {
@@ -177,24 +153,6 @@ pub fn default_device_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn remote_mode_requires_token_and_absolute_workspace() {
-        let mut config = RemoteConfig {
-            api_base_url: "https://sync.example.com".into(),
-            auth_token: String::new(),
-            storage_mode: MODE_REMOTE.into(),
-            local_workspace_dir: "/tmp/workspace".into(),
-            device_id: 0,
-            device_name: "test".into(),
-            id_epoch_ms: default_id_epoch_ms(),
-        };
-        assert!(config.validate().is_err());
-        config.auth_token = "secret".into();
-        assert!(config.validate().is_ok());
-        config.local_workspace_dir = "relative".into();
-        assert!(config.validate().is_err());
-    }
 
     #[test]
     fn server_mode_requires_token_and_absolute_local_workspace() {

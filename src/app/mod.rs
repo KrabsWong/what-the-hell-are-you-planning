@@ -441,9 +441,6 @@ pub struct TaskApp {
     /// True while the app is configured for `storage_mode: "server"`, even
     /// before the first bootstrap finishes.
     pub(crate) server_mode: bool,
-    /// Idle `/v1/changes` watcher for cross-device refreshes.
-    pub(crate) remote_refresh: Option<crate::remote_refresh::RemoteRefresh>,
-    pub(crate) remote_refresh_error: Option<String>,
     pub(crate) remote_attachment_fetches:
         std::cell::RefCell<std::collections::BTreeMap<String, Option<std::time::Instant>>>,
     pub(crate) live_save_inflight_epoch: Option<u64>,
@@ -593,28 +590,16 @@ impl TaskApp {
         let mut app = Self::with_store(Store::empty(), window, cx);
         app.workspace_required = true;
         match crate::remote_config::RemoteConfig::load() {
-            Ok(Some(config)) if config.is_server() => {
+            Ok(Some(config)) => {
                 app.server_mode = true;
                 app.workspace_root =
                     Some(std::path::PathBuf::from(config.local_workspace_dir.trim()));
                 app.begin_server_workspace_open(config, cx);
             }
-            Ok(Some(config)) if config.is_remote() => {
-                app.workspace_root =
-                    Some(std::path::PathBuf::from(config.local_workspace_dir.trim()));
-                app.begin_remote_workspace_open(config, cx);
+            Ok(None) => {
+                app.storage_error =
+                    "Central server configuration (remote-config.json) is missing.".into();
             }
-            Ok(_) => match crate::workspace::configured() {
-                Ok(Some(root)) => {
-                    app.workspace_root = Some(root.clone());
-                    app.begin_workspace_open(
-                        Storage::new(root.join("workspace/workspace.sqlite3")),
-                        cx,
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => app.storage_error = e,
-            },
             Err(e) => app.storage_error = e,
         }
         for input in [
@@ -736,7 +721,7 @@ impl TaskApp {
     pub fn new_mock(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_store(Store::mock(), window, cx)
     }
-    fn with_store(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn with_store(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(feature = "qa")]
         crate::brand::start_render_probe_logging();
         let nav = Self::initial_nav(&store);
@@ -930,8 +915,6 @@ impl TaskApp {
             server_applied_rev: 0,
             server_run_text: std::collections::BTreeMap::new(),
             server_mode: false,
-            remote_refresh: None,
-            remote_refresh_error: None,
             remote_attachment_fetches: Default::default(),
             live_save_inflight_epoch: None,
             live_command_generation: None,
@@ -2886,7 +2869,6 @@ impl TaskApp {
         self.live_attach = None;
         self.live_recovery_path = None;
         self.remote_attach = Some(runtime.clone());
-        self.start_remote_refresh(&runtime, cx);
         self.last_saved = Store::empty();
         let intent_path = runtime.data_dir.join("dispatch-intents.json");
         match self.attach_dispatch_admission_remote(&runtime, intent_path) {

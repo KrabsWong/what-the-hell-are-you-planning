@@ -5,7 +5,7 @@
 //! no `DerefMut`, `IndexMut`, raw `&mut Vec`, or untracked `iter_mut` escape.
 
 use crate::persistence_journal::{EntityChange, EntityKey, EntityPayload};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut, Index};
 use std::sync::Arc;
 
@@ -43,6 +43,7 @@ pub struct TrackedVec<T> {
     /// O(1) and still copies the owned dirty set; the first mutation on one clone
     /// copies only that collection's items (`Arc::make_mut`).
     items: Arc<Vec<T>>,
+    index: Arc<HashMap<EntityKey, usize>>,
     dirty: DirtySet,
     identity: fn(&T) -> EntityKey,
     payload: fn(&T) -> EntityPayload,
@@ -52,6 +53,7 @@ impl<T> TrackedVec<T> {
     pub fn new(identity: fn(&T) -> EntityKey, payload: fn(&T) -> EntityPayload) -> Self {
         Self {
             items: Arc::new(Vec::new()),
+            index: Arc::new(HashMap::new()),
             dirty: DirtySet::default(),
             identity,
             payload,
@@ -63,10 +65,10 @@ impl<T> TrackedVec<T> {
         identity: fn(&T) -> EntityKey,
         payload: fn(&T) -> EntityPayload,
     ) -> Result<Self, String> {
-        let mut seen = BTreeSet::new();
-        for item in &items {
+        let mut index = HashMap::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
             let key = (identity)(item);
-            if !seen.insert(key) {
+            if index.insert(key, idx).is_some() {
                 return Err(format!(
                     "loaded data contains duplicate tracked entity identity {key:?}"
                 ));
@@ -74,6 +76,7 @@ impl<T> TrackedVec<T> {
         }
         Ok(Self {
             items: Arc::new(items),
+            index: Arc::new(index),
             dirty: DirtySet::default(),
             identity,
             payload,
@@ -84,6 +87,12 @@ impl<T> TrackedVec<T> {
         &self.items
     }
 
+    /// O(1) lookup by entity identity.
+    pub fn get_by_key(&self, key: EntityKey) -> Option<&T> {
+        let idx = *self.index.get(&key)?;
+        self.items.get(idx)
+    }
+
     /// Expose one item for mutation. Access itself records the upsert, so a
     /// later early return cannot hide a write; identity changes remain a sticky
     /// violation checked by the next `pending_changes`.
@@ -91,10 +100,7 @@ impl<T> TrackedVec<T> {
     where
         T: Clone,
     {
-        let index = self
-            .items
-            .iter()
-            .position(|item| (self.identity)(item) == key)?;
+        let index = *self.index.get(&key)?;
         self.dirty.mark_upsert(key);
         Some(&mut Arc::make_mut(&mut self.items)[index])
     }
@@ -118,17 +124,16 @@ impl<T> TrackedVec<T> {
         T: Clone,
     {
         let key = (self.identity)(&item);
-        if self
-            .items
-            .iter()
-            .any(|existing| (self.identity)(existing) == key)
-        {
+        if self.index.contains_key(&key) {
             self.dirty.violation = Some(format!(
                 "tracked collection already contains identity {key:?}"
             ));
             return;
         }
-        Arc::make_mut(&mut self.items).push(item);
+        let items = Arc::make_mut(&mut self.items);
+        let idx = items.len();
+        items.push(item);
+        Arc::make_mut(&mut self.index).insert(key, idx);
         self.dirty.mark_upsert(key);
     }
 
@@ -137,17 +142,18 @@ impl<T> TrackedVec<T> {
         T: Clone,
     {
         let key = (self.identity)(&item);
-        if self
-            .items
-            .iter()
-            .any(|existing| (self.identity)(existing) == key)
-        {
+        if self.index.contains_key(&key) {
             self.dirty.violation = Some(format!(
                 "tracked collection already contains identity {key:?}"
             ));
             return;
         }
-        Arc::make_mut(&mut self.items).insert(index, item);
+        let items = Arc::make_mut(&mut self.items);
+        items.insert(index, item);
+        let map = Arc::make_mut(&mut self.index);
+        for (i, entry) in items.iter().enumerate().skip(index) {
+            map.insert((self.identity)(entry), i);
+        }
         self.dirty.mark_upsert(key);
         self.mark_reorder_unsupported();
     }
@@ -187,6 +193,9 @@ impl<T> TrackedVec<T> {
             return false;
         }
         if old != key {
+            let map = Arc::make_mut(&mut self.index);
+            map.remove(&old);
+            map.insert(key, index);
             self.dirty.mark_delete(old);
         }
         self.dirty.mark_upsert(key);
@@ -199,6 +208,7 @@ impl<T> TrackedVec<T> {
     {
         let item = Arc::make_mut(&mut self.items).pop()?;
         let key = (self.identity)(&item);
+        Arc::make_mut(&mut self.index).remove(&key);
         self.dirty.mark_delete(key);
         Some(item)
     }
@@ -207,11 +217,14 @@ impl<T> TrackedVec<T> {
     where
         T: Clone,
     {
-        let index = self
-            .items
-            .iter()
-            .position(|item| (self.identity)(item) == key)?;
-        let item = Arc::make_mut(&mut self.items).remove(index);
+        let index = *self.index.get(&key)?;
+        let items = Arc::make_mut(&mut self.items);
+        let item = items.remove(index);
+        let map = Arc::make_mut(&mut self.index);
+        map.remove(&key);
+        for (i, entry) in items.iter().enumerate().skip(index) {
+            map.insert((self.identity)(entry), i);
+        }
         self.dirty.mark_delete(key);
         Some(item)
     }
@@ -221,7 +234,8 @@ impl<T> TrackedVec<T> {
         T: Clone,
     {
         let mut removed = Vec::new();
-        Arc::make_mut(&mut self.items).retain(|item| {
+        let items = Arc::make_mut(&mut self.items);
+        items.retain(|item| {
             if keep(item) {
                 true
             } else {
@@ -229,8 +243,15 @@ impl<T> TrackedVec<T> {
                 false
             }
         });
-        for key in removed {
-            self.dirty.mark_delete(key);
+        if !removed.is_empty() {
+            let map = Arc::make_mut(&mut self.index);
+            map.clear();
+            for (i, item) in items.iter().enumerate() {
+                map.insert((self.identity)(item), i);
+            }
+            for key in removed {
+                self.dirty.mark_delete(key);
+            }
         }
     }
 
@@ -241,6 +262,7 @@ impl<T> TrackedVec<T> {
         }
         // Replacing the Arc avoids cloning the old Vec merely to empty a clone.
         self.items = Arc::new(Vec::new());
+        self.index = Arc::new(HashMap::new());
     }
 
     /// Explicit whole-collection setter. This is not dirty detection: the
@@ -248,26 +270,27 @@ impl<T> TrackedVec<T> {
     /// tombstones and every retained item is an upsert. Duplicate identities
     /// are rejected without mutating the live collection.
     pub fn replace_tracked(&mut self, items: Vec<T>) {
-        let mut seen = BTreeSet::new();
-        for item in &items {
-            if !seen.insert((self.identity)(item)) {
+        let mut new_index = HashMap::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let key = (self.identity)(item);
+            if new_index.insert(key, idx).is_some() {
                 self.dirty.violation = Some(format!(
-                    "replacement contains duplicate tracked identity {:?}",
-                    (self.identity)(item)
+                    "replacement contains duplicate tracked identity {key:?}"
                 ));
                 return;
             }
         }
         for item in self.items.iter() {
             let key = (self.identity)(item);
-            if !seen.contains(&key) {
+            if !new_index.contains_key(&key) {
                 self.dirty.mark_delete(key);
             }
         }
-        for key in &seen {
+        for key in new_index.keys() {
             self.dirty.mark_upsert(*key);
         }
         self.items = Arc::new(items);
+        self.index = Arc::new(new_index);
     }
 
     /// Explicit positional reorder. Persisted order is positional, so every
@@ -279,8 +302,12 @@ impl<T> TrackedVec<T> {
         if first >= self.items.len() || second >= self.items.len() || first == second {
             return false;
         }
-        Arc::make_mut(&mut self.items).swap(first, second);
-        for item in self.items.iter() {
+        let items = Arc::make_mut(&mut self.items);
+        items.swap(first, second);
+        let map = Arc::make_mut(&mut self.index);
+        map.insert((self.identity)(&items[first]), first);
+        map.insert((self.identity)(&items[second]), second);
+        for item in items.iter() {
             self.dirty.mark_upsert((self.identity)(item));
         }
         true
@@ -290,9 +317,13 @@ impl<T> TrackedVec<T> {
     where
         T: Clone,
     {
-        Arc::make_mut(&mut self.items).reverse();
-        for item in self.items.iter() {
-            self.dirty.mark_upsert((self.identity)(item));
+        let items = Arc::make_mut(&mut self.items);
+        items.reverse();
+        let map = Arc::make_mut(&mut self.index);
+        for (i, item) in items.iter().enumerate() {
+            let key = (self.identity)(item);
+            map.insert(key, i);
+            self.dirty.mark_upsert(key);
         }
     }
 
@@ -338,9 +369,8 @@ impl<T> TrackedVec<T> {
         }
         for key in self.dirty.upserts.iter().copied() {
             let item = self
-                .items
-                .iter()
-                .find(|item| (self.identity)(item) == key)
+                .get_by_key(key)
+                .filter(|item| (self.identity)(item) == key)
                 .ok_or_else(|| {
                     format!("dirty entity {key:?} disappeared before drain; identity changed")
                 })?;
@@ -392,6 +422,7 @@ impl<T: Clone> Clone for TrackedVec<T> {
         // `from_vec` explicitly.
         Self {
             items: Arc::clone(&self.items),
+            index: Arc::clone(&self.index),
             dirty: self.dirty.clone(),
             identity: self.identity,
             payload: self.payload,

@@ -15,6 +15,43 @@ pub struct RemoteApi {
     token: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BootstrapWireRow {
+    #[serde(default)]
+    pub position: u64,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub has_body: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct BootstrapWire {
+    pub server_rev: u64,
+    #[serde(default)]
+    pub meta: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub projects: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub topics: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub research_requests: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub tasks: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub policies: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub automations: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub automation_occurrences: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub runs: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub publications: Vec<BootstrapWireRow>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteError {
     pub status: Option<u16>,
@@ -172,6 +209,10 @@ impl RemoteApi {
     }
 
     pub fn bootstrap(&self) -> Result<Value, RemoteError> {
+        self.get_json_timeout("/v1/bootstrap", Duration::from_secs(180))
+    }
+
+    pub fn bootstrap_wire(&self) -> Result<BootstrapWire, RemoteError> {
         self.get_json_timeout("/v1/bootstrap", Duration::from_secs(180))
     }
 

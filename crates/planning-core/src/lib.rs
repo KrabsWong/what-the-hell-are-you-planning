@@ -34,7 +34,6 @@ mod i18n_catalog_automation;
 mod i18n_catalog_core;
 mod i18n_catalog_domain;
 mod i18n_catalog_export;
-pub mod legacy_execution_migration;
 pub mod material_verify;
 pub mod model_profiles;
 pub mod navigation_state;

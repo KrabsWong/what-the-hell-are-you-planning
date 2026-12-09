@@ -599,9 +599,6 @@ impl Drop for LiveRenderGuard {
 
 impl Render for TaskApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(refresh) = self.remote_refresh.as_ref() {
-            refresh.set_active(window.is_window_active());
-        }
         #[cfg(feature = "qa")]
         let live_render_started = std::time::Instant::now();
         #[cfg(feature = "qa")]

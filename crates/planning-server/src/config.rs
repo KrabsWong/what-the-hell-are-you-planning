@@ -17,39 +17,7 @@ pub const DEFAULT_CLOUDFLARE_AUTH_TOKEN_ENV: &str = "CLOUDFLARE_SYNC_TOKEN";
 pub const DEFAULT_CLOUDFLARE_DEVICE_ID: u32 = 1;
 pub const DEFAULT_CLOUDFLARE_DEVICE_NAME: &str = "planning-server";
 
-/// Durable storage target for Ordinary Research.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StorageBackend {
-    /// Authoritative SQLite v4 database under `<data_dir>/workspace.sqlite3`.
-    #[default]
-    Sqlite,
-    /// Cloudflare D1 + R2 through the remote-sync Worker. The server becomes a
-    /// stateless/bounded-cache compute node.
-    Cloudflare,
-}
-
-impl StorageBackend {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sqlite => "sqlite",
-            Self::Cloudflare => "cloudflare",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "sqlite" => Ok(Self::Sqlite),
-            "cloudflare" => Ok(Self::Cloudflare),
-            other => Err(format!(
-                "storage_backend must be \"sqlite\" or \"cloudflare\", not {other:?}"
-            )),
-        }
-    }
-}
-
-/// Cloudflare D1 + R2 connection settings used when
-/// `storage_backend = "cloudflare"`.
+/// Cloudflare D1 + R2 connection settings.
 #[derive(Clone, Debug)]
 pub struct CloudflareConfig {
     /// Base URL of the remote-sync Worker, for example `https://sync.example.com`.
@@ -233,10 +201,8 @@ pub struct ServerConfig {
     /// without mutating process-wide environment variables.
     pub auth_token_value: Option<String>,
     pub telegram: TelegramConfig,
-    /// Durable Ordinary Research storage target.
-    pub storage_backend: StorageBackend,
-    /// Optional byte cap for the local attachment cache in `cloudflare` mode.
-    /// `None` keeps every cached blob (matching authoritative SQLite semantics).
+    /// Optional byte cap for the local attachment cache.
+    /// `None` keeps every cached blob.
     pub attachment_cache_max_bytes: Option<u64>,
     pub cloudflare: CloudflareConfig,
 }
@@ -255,7 +221,6 @@ impl Default for ServerConfig {
             default_agent: None,
             auth_token_value: None,
             telegram: TelegramConfig::default(),
-            storage_backend: StorageBackend::default(),
             attachment_cache_max_bytes: None,
             cloudflare: CloudflareConfig::default(),
         }
@@ -275,7 +240,6 @@ struct FileConfig {
     default_model: Option<String>,
     default_agent: Option<String>,
     telegram: Option<FileTelegramConfig>,
-    storage_backend: Option<StorageBackend>,
     attachment_cache_max_bytes: Option<u64>,
     cloudflare: Option<FileCloudflareConfig>,
 }
@@ -356,9 +320,6 @@ impl ServerConfig {
         }
         if file.default_agent.is_some() {
             self.default_agent = file.default_agent;
-        }
-        if let Some(value) = file.storage_backend {
-            self.storage_backend = value;
         }
         if let Some(value) = file.attachment_cache_max_bytes {
             self.attachment_cache_max_bytes = Some(value);
@@ -446,9 +407,6 @@ impl ServerConfig {
         if let Ok(value) = env::var("PLANNING_TELEGRAM_API_BASE_URL") {
             self.telegram.api_base_url = value;
         }
-        if let Ok(value) = env::var("PLANNING_STORAGE_BACKEND") {
-            self.storage_backend = StorageBackend::parse(&value)?;
-        }
         if let Ok(value) = env::var("PLANNING_ATTACHMENT_CACHE_MAX_BYTES") {
             self.attachment_cache_max_bytes =
                 Some(parse_u64("PLANNING_ATTACHMENT_CACHE_MAX_BYTES", &value)?);
@@ -495,9 +453,7 @@ impl ServerConfig {
         self.telegram.validate()?;
         self.cloudflare.api_base_url =
             self.cloudflare.api_base_url.trim_end_matches('/').to_string();
-        if self.storage_backend == StorageBackend::Cloudflare {
-            self.cloudflare.validate()?;
-        }
+        self.cloudflare.validate()?;
         Ok(())
     }
 
@@ -535,10 +491,6 @@ impl ServerConfig {
 
     pub fn report_git_dir(&self) -> PathBuf {
         self.data_dir.join("report-git")
-    }
-
-    pub fn database_path(&self) -> PathBuf {
-        self.data_dir.join("workspace.sqlite3")
     }
 
     pub fn telegram_state_path(&self) -> PathBuf {
@@ -645,6 +597,9 @@ mod tests {
     fn toml_config_forces_browser_off_and_resolves_relative_data_dir() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("server.toml");
+        unsafe {
+            env::set_var("PLANNING_TEST_CONFIG_SYNC_TOKEN", "fixture-sync-token");
+        }
         std::fs::write(
             &path,
             r#"
@@ -656,6 +611,10 @@ opencode_path = "/usr/local/bin/opencode"
 codex_path = "/usr/local/bin/codex"
 max_concurrent_runs = 99
 default_model = "fixture/model"
+
+[cloudflare]
+api_base_url = "https://sync.example.com"
+auth_token_env = "PLANNING_TEST_CONFIG_SYNC_TOKEN"
 "#,
         )
         .unwrap();
@@ -727,10 +686,9 @@ api_base_url = "http://127.0.0.1:9/"
     }
 
     #[test]
-    fn toml_cloudflare_section_maps_backend_and_cache_cap() {
+    fn toml_cloudflare_section_maps_cache_cap() {
         let file: FileConfig = toml::from_str(
             r#"
-storage_backend = "cloudflare"
 attachment_cache_max_bytes = 2147483648
 [cloudflare]
 api_base_url = "https://sync.example.com/"
@@ -743,7 +701,6 @@ device_name = "lighthouse-server"
         let mut config = ServerConfig::default();
         config.cloudflare.auth_token_value = Some("fixture-token".into());
         config.apply_file(file);
-        assert_eq!(config.storage_backend, StorageBackend::Cloudflare);
         assert_eq!(
             config.attachment_cache_max_bytes,
             Some(2_147_483_648)
@@ -782,13 +739,7 @@ device_name = "lighthouse-server"
     }
 
     #[test]
-    fn storage_backend_and_numeric_parsers_are_strict() {
-        assert_eq!(
-            StorageBackend::parse("Cloudflare").unwrap(),
-            StorageBackend::Cloudflare
-        );
-        assert_eq!(StorageBackend::parse("sqlite").unwrap(), StorageBackend::Sqlite);
-        assert!(StorageBackend::parse("d1").is_err());
+    fn numeric_parsers_are_strict() {
         assert_eq!(
             parse_u64("CACHE", "2048").unwrap(),
             2048

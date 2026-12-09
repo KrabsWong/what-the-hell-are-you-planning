@@ -1,13 +1,7 @@
-//! Content-addressed server attachment storage under `<data_dir>/attachments/`.
-//!
-//! In `"sqlite"` mode this directory is authoritative. In `"cloudflare"` mode
-//! Cloudflare R2 is authoritative and this directory is a bounded LRU cache.
+//! Content-addressed server attachment storage backed by Cloudflare R2 with
+//! a bounded local LRU cache under `<data_dir>/attachments/`.
 
-use crate::{
-    config::{ServerConfig, StorageBackend},
-    error::ApiError,
-    storage::run_blocking,
-};
+use crate::{config::ServerConfig, error::ApiError, storage::run_blocking};
 use planning_core::{attachments::Attachment, remote_api::RemoteApi};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,49 +14,33 @@ use std::{
 
 pub const MAX_BYTES: u64 = planning_core::attachments::MAX_BYTES;
 
-/// Attachment transport selected by `storage_backend`.
-pub enum AttachmentBackend {
-    Sqlite {
-        data_dir: PathBuf,
-    },
-    Cloudflare(CloudflareAttachments),
-}
+/// Attachment transport backed by Cloudflare R2 with a local LRU cache.
+pub struct AttachmentBackend(CloudflareAttachments);
 
 impl AttachmentBackend {
     pub fn from_config(config: &ServerConfig) -> Result<Self, String> {
         let data_dir = config.data_dir.clone();
         fs::create_dir_all(data_dir.join("attachments"))
             .map_err(|error| format!("Cannot create attachment folder: {error}"))?;
-        match config.storage_backend {
-            StorageBackend::Sqlite => Ok(Self::Sqlite { data_dir }),
-            StorageBackend::Cloudflare => {
-                let token = config.cloudflare.auth_token()?;
-                let base_url = config.cloudflare.api_base_url.clone();
-                let api = run_blocking(move || RemoteApi::new(&base_url, &token))?;
-                let root = data_dir.join("attachments");
-                Ok(Self::Cloudflare(CloudflareAttachments {
-                    api,
-                    data_dir,
-                    root,
-                    max_bytes: config.attachment_cache_max_bytes,
-                    gate: Mutex::new(()),
-                }))
-            }
-        }
+        let token = config.cloudflare.auth_token()?;
+        let base_url = config.cloudflare.api_base_url.clone();
+        let api = run_blocking(move || RemoteApi::new(&base_url, &token))?;
+        let root = data_dir.join("attachments");
+        Ok(Self(CloudflareAttachments {
+            api,
+            data_dir,
+            root,
+            max_bytes: config.attachment_cache_max_bytes,
+            gate: Mutex::new(()),
+        }))
     }
 
     pub fn exists(&self, sha: &str) -> Result<bool, ApiError> {
-        match self {
-            Self::Sqlite { data_dir } => exists(data_dir, sha),
-            Self::Cloudflare(cloudflare) => cloudflare.exists(sha),
-        }
+        self.0.exists(sha)
     }
 
     pub fn read(&self, sha: &str) -> Result<Vec<u8>, ApiError> {
-        match self {
-            Self::Sqlite { data_dir } => read(data_dir, sha),
-            Self::Cloudflare(cloudflare) => cloudflare.read(sha),
-        }
+        self.0.read(sha)
     }
 
     pub fn write(
@@ -72,28 +50,19 @@ impl AttachmentBackend {
         media_type: &str,
         extension: &str,
     ) -> Result<(), ApiError> {
-        match self {
-            Self::Sqlite { data_dir } => write(data_dir, sha, bytes),
-            Self::Cloudflare(cloudflare) => cloudflare.write(sha, bytes, media_type, extension),
-        }
+        self.0.write(sha, bytes, media_type, extension)
     }
 
     /// Resolve one Research material to a local regular file, downloading from
     /// Cloudflare R2 (and caching it) when necessary.
     pub fn resolve(&self, attachment: &Attachment) -> Result<PathBuf, String> {
-        match self {
-            Self::Sqlite { data_dir } => planning_core::attachments::resolve(data_dir, attachment),
-            Self::Cloudflare(cloudflare) => cloudflare.resolve(attachment),
-        }
+        self.0.resolve(attachment)
     }
 
     /// Fetch a lazily persisted run body from Cloudflare D1 without holding the
-    /// engine mutex. `None` means the selected backend is local-only.
+    /// engine mutex.
     pub fn remote_run_body(&self, run_id: u64) -> Option<Result<Option<String>, String>> {
-        match self {
-            Self::Sqlite { .. } => None,
-            Self::Cloudflare(cloudflare) => Some(cloudflare.run_body(run_id)),
-        }
+        Some(self.0.run_body(run_id))
     }
 }
 

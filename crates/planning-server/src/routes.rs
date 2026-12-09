@@ -140,12 +140,30 @@ async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
     ))
 }
 
-async fn bootstrap(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let engine = state.engine()?;
-    let response = engine.bootstrap_result();
-    Ok(Json(
-        serde_json::to_value(response).map_err(|error| ApiError::internal(error.to_string()))?,
-    ))
+async fn bootstrap(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let accept_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("gzip"));
+    let (bytes, gzipped) = {
+        let mut engine = state.engine()?;
+        engine.bootstrap_bytes(accept_gzip)
+    };
+    if gzipped {
+        Ok((
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+            ],
+            bytes,
+        )
+            .into_response())
+    } else {
+        Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    }
 }
 
 async fn run_body(

@@ -58,7 +58,6 @@ mod i18n;
 #[cfg(feature = "qa")]
 mod intake_qa;
 mod intake_views;
-mod legacy_execution_migration { pub use planning_core::legacy_execution_migration::*; }
 #[cfg(feature = "qa")]
 mod live_performance_qa;
 #[cfg(feature = "qa")]
@@ -100,7 +99,6 @@ mod qa;
 mod recovery;
 mod remote_api { pub use planning_core::remote_api::*; }
 mod remote_config { pub use planning_core::remote_config::*; }
-mod remote_refresh;
 mod remote_storage { pub use planning_core::remote_storage::*; }
 mod server_client;
 #[cfg(feature = "qa")]
@@ -303,6 +301,11 @@ fn main() {
     #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-render-perf") {
         render_qa::run();
+        return;
+    }
+    #[cfg(feature = "qa")]
+    if std::env::args().any(|arg| arg == "--qa-perf-baseline") {
+        render_qa::perf_baseline();
         return;
     }
     #[cfg(feature = "qa")]

@@ -3,7 +3,7 @@
 use crate::{
     attachments::AttachmentBackend,
     bootstrap,
-    config::{ServerConfig, StorageBackend},
+    config::ServerConfig,
     error::ApiError,
     events::EventsHub,
     storage::{self, Persistence},
@@ -32,7 +32,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const PUBLISHING_STATES: [&str; 7] = [
@@ -78,6 +77,7 @@ pub struct Engine {
     queued_runs: Vec<(u64, Vec<PathBuf>)>,
     run_tasks: HashMap<u64, u64>,
     publication_scan: bool,
+    bootstrap_cache: Option<(u64, bytes::Bytes, bytes::Bytes)>,
 }
 
 struct ServerSink<'a> {
@@ -130,25 +130,13 @@ impl Engine {
         store.strip_automation_data();
         planning_core::persistence_live::normalize_loaded(&mut store)
             .map_err(ApiError::internal)?;
-        match config.storage_backend {
-            // Local SQLite remains the sole writer with the reserved server
-            // bucket (device_id = 0), exactly as before.
-            StorageBackend::Sqlite => store.use_server_id_allocator(epoch_ms()),
-            // D1 keeps per-device buckets. Hydration already installed this
-            // allocator; setting it again after startup recovery keeps newly
-            // allocated ids inside the configured server bucket.
-            StorageBackend::Cloudflare => {
-                store.set_remote_device_id(config.cloudflare.device_id, REMOTE_ID_EPOCH_MS)
-            }
-        }
+        store.set_remote_device_id(config.cloudflare.device_id, REMOTE_ID_EPOCH_MS);
         apply_server_settings(&mut store, &config);
         ensure_project_directories(&mut store, &config);
-        if config.storage_backend == StorageBackend::Cloudflare {
-            // A replacement server starts with an empty local disk. Recreate
-            // only directories the server itself manages; user-supplied
-            // external paths are never created here.
-            restore_managed_project_directories(&store, &config);
-        }
+        // A replacement server starts with an empty local disk. Recreate
+        // only directories the server itself manages; user-supplied
+        // external paths are never created here.
+        restore_managed_project_directories(&store, &config);
 
         let now = chrono::Utc::now().timestamp();
         store.recover_interrupted_runs();
@@ -171,6 +159,7 @@ impl Engine {
             queued_runs: vec![],
             run_tasks: HashMap::new(),
             publication_scan: true,
+            bootstrap_cache: None,
         };
         engine.commit(hub)?;
         hub.set_revision(engine.server_rev);
@@ -213,6 +202,36 @@ impl Engine {
         }
     }
 
+    pub fn bootstrap_bytes(&mut self, accept_gzip: bool) -> (bytes::Bytes, bool) {
+        if let Some((rev, raw, gz)) = &self.bootstrap_cache
+            && *rev == self.server_rev
+        {
+            if accept_gzip && !gz.is_empty() {
+                return (gz.clone(), true);
+            }
+            return (raw.clone(), false);
+        }
+        let mut capabilities = self.capabilities();
+        capabilities.browser_enabled = false;
+        let raw = bootstrap::response_bytes(&self.store, self.server_rev, &capabilities);
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
+        let gz = if std::io::Write::write_all(&mut encoder, &raw).is_ok()
+            && let Ok(compressed) = encoder.finish()
+        {
+            bytes::Bytes::from(compressed)
+        } else {
+            bytes::Bytes::new()
+        };
+        let out = if accept_gzip && !gz.is_empty() {
+            (gz.clone(), true)
+        } else {
+            (raw.clone(), false)
+        };
+        self.bootstrap_cache = Some((self.server_rev, raw, gz));
+        out
+    }
+
     pub fn bootstrap_result(&self) -> planning_core::server_protocol::BootstrapResponse {
         let mut capabilities = self.capabilities();
         capabilities.browser_enabled = false;
@@ -228,16 +247,12 @@ impl Engine {
         if local.output.is_some() {
             return Ok(local);
         }
-        if matches!(self.persistence, Persistence::Cloudflare(_)) {
-            let output = self.persistence.body(run_id).map_err(ApiError::internal)?;
-            return Ok(RunBodyResponse { run_id, output });
-        }
-        Ok(local)
+        let output = self.persistence.body(run_id).map_err(ApiError::internal)?;
+        Ok(RunBodyResponse { run_id, output })
     }
 
-    /// Read whatever is already local (the in-memory output or, in SQLite
-    /// mode, the local body table) without touching Cloudflare. The HTTP route
-    /// uses this to release the engine lock before a remote body fetch.
+    /// Read whatever is already in memory without touching Cloudflare. The HTTP
+    /// route uses this to release the engine lock before a remote body fetch.
     pub fn local_run_body(&self, run_id: u64) -> Result<RunBodyResponse, ApiError> {
         let run = self
             .store
@@ -245,16 +260,7 @@ impl Engine {
             .iter()
             .find(|run| run.id == run_id)
             .ok_or_else(|| ApiError::not_found("Run not found."))?;
-        let output = if !run.output.trim().is_empty() {
-            Some(run.output.clone())
-        } else {
-            match &self.persistence {
-                Persistence::Sqlite(database) => {
-                    database.body(run_id).map_err(ApiError::internal)?
-                }
-                Persistence::Cloudflare(_) => None,
-            }
-        };
+        let output = (!run.output.trim().is_empty()).then(|| run.output.clone());
         Ok(RunBodyResponse { run_id, output })
     }
 
@@ -2204,11 +2210,4 @@ fn remove_managed_directory(path: &Path) -> Result<(), ApiError> {
 
 fn is_executable(path: &str) -> bool {
     !path.trim().is_empty() && Path::new(path).is_file()
-}
-
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }

@@ -589,16 +589,20 @@ impl TaskApp {
                 cx,
             ))
             .child(section("Research", cx));
-        let count = self
-            .store
-            .tasks()
-            .iter()
-            .filter(|t| {
-                !self.store.task_is_archived(t.id)
-                    && t.parent_id.is_none()
-                    && t.automation_id.is_none()
-            })
-            .count();
+        let mut count = 0usize;
+        let mut project_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for t in self.store.tasks() {
+            if t.parent_id.is_none()
+                && t.automation_id.is_none()
+                && !self.store.task_is_archived(t.id)
+            {
+                count += 1;
+                if !matches!(t.stage, Stage::Done | Stage::Cancelled) {
+                    *project_counts.entry(t.project_id).or_insert(0) += 1;
+                }
+            }
+        }
         side = side.child(self.nav("all", "All research", Scope::All, count, cx));
         // Separate navigation groups vertically without consuming title width.
         // Project rows sit one 12 px step right of the heading, and every
@@ -635,18 +639,7 @@ impl TaskApp {
         let mut projects: Vec<_> = self.store.visible_projects().collect();
         projects.sort_by_key(|project| crate::display_order::newest_id(project.id));
         for project in projects {
-            let count = self
-                .store
-                .tasks()
-                .iter()
-                .filter(|t| {
-                    !self.store.task_is_archived(t.id)
-                        && t.parent_id.is_none()
-                        && t.project_id == project.id
-                        && t.automation_id.is_none()
-                        && !matches!(t.stage, Stage::Done | Stage::Cancelled)
-                })
-                .count();
+            let count = project_counts.get(&project.id).copied().unwrap_or(0);
             let pid = project.id;
             let expanded = self.expanded_sidebar_projects.contains(&pid);
             let active = self.sidebar_scope() == Scope::Project(pid);

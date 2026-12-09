@@ -1081,6 +1081,536 @@ impl SqliteV4 {
 /// The snapshot is first materialized into a disposable SQLite file so hydration
 /// reuses the exact row decoders, path codecs and validation used by the local
 /// backend. The file is not the source of truth and is removed before returning.
+fn resolve_bootstrap_path(text: &mut String, root: &Path) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let original = Path::new(text.as_str());
+    if !original.is_absolute() {
+        if !root.is_absolute() {
+            return Err("Workspace storage root must be absolute".into());
+        }
+        if text.contains('\\')
+            || original
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            return Err("Invalid relative workspace path".into());
+        }
+        let resolved = if text == "." {
+            root.to_path_buf()
+        } else {
+            root.join(original)
+        };
+        *text = resolved.to_string_lossy().into_owned();
+    }
+    Ok(())
+}
+
+/// Decode a typed [`crate::remote_api::BootstrapWire`] payload directly into an
+/// in-memory `Store` without creating a `serde_json::Value` DOM tree or SQLite DB.
+pub fn store_from_bootstrap_wire(
+    wire: &crate::remote_api::BootstrapWire,
+    root: &Path,
+) -> Result<(Store, BTreeMap<String, Value>), String> {
+    let mut loader = Store::begin_load();
+    let mut meta: BTreeMap<String, Value> = BTreeMap::new();
+    for row in &wire.meta {
+        if row.key.is_empty() {
+            return Err("remote meta row is missing key".into());
+        }
+        let value: Value = serde_json::from_str(&row.payload)
+            .map_err(|error| format!("invalid remote meta {}: {error}", row.key))?;
+        meta.insert(row.key.clone(), value);
+    }
+
+    fn sorted_wire_rows<'a>(
+        rows: &'a [crate::remote_api::BootstrapWireRow],
+    ) -> Vec<&'a crate::remote_api::BootstrapWireRow> {
+        let mut refs: Vec<&crate::remote_api::BootstrapWireRow> = rows.iter().collect();
+        refs.sort_by_key(|row| row.position);
+        refs
+    }
+
+    let mut topics = Vec::with_capacity(wire.topics.len());
+    for row in sorted_wire_rows(&wire.topics) {
+        topics.push(
+            serde_json::from_str::<crate::domain::Topic>(&row.payload)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let mut requests = Vec::with_capacity(wire.research_requests.len());
+    for row in sorted_wire_rows(&wire.research_requests) {
+        requests.push(
+            serde_json::from_str::<crate::request_planning::ResearchRequest>(&row.payload)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let mut publications = Vec::with_capacity(wire.publications.len());
+    for row in sorted_wire_rows(&wire.publications) {
+        publications.push(
+            serde_json::from_str::<crate::report_publish::Publication>(&row.payload)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    let defaults = Store::empty();
+    loader.set_metadata(MetadataDelta::NextId(parse_meta_or(
+        &meta,
+        "next_id",
+        defaults.next_id(),
+    )?));
+    loader.set_metadata(MetadataDelta::RunIdFloor(parse_meta_or(
+        &meta,
+        "run_id_floor",
+        0u64,
+    )?));
+    loader.set_metadata(MetadataDelta::OpenCodePath(parse_meta_or(
+        &meta,
+        "opencode_path",
+        defaults.opencode_path().to_owned(),
+    )?));
+    loader.set_metadata(MetadataDelta::DefaultModel(parse_meta_or(
+        &meta,
+        "default_model",
+        defaults.default_model().to_owned(),
+    )?));
+    loader.set_metadata(MetadataDelta::ModelProfiles(parse_meta_or(
+        &meta,
+        "model_profiles",
+        defaults.model_profiles().to_vec(),
+    )?));
+    loader.set_metadata(MetadataDelta::ActiveModelProfile(parse_meta_or(
+        &meta,
+        "active_model_profile",
+        defaults.active_model_profile().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::MaxConcurrentRuns(parse_meta_or(
+        &meta,
+        "max_concurrent_runs",
+        defaults.max_concurrent_runs(),
+    )?));
+    loader.set_metadata(MetadataDelta::MaxConcurrentAutomations(parse_meta_or(
+        &meta,
+        "max_concurrent_automations",
+        defaults.max_concurrent_automations(),
+    )?));
+    loader.set_metadata(MetadataDelta::ResearchConfig(parse_meta_or(
+        &meta,
+        "research_config",
+        defaults.research_config().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::Appearance(parse_meta_or(
+        &meta,
+        "appearance",
+        defaults.appearance().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::LiquidGlass(parse_meta_or(
+        &meta,
+        "liquid_glass",
+        defaults.liquid_glass(),
+    )?));
+    loader.set_metadata(MetadataDelta::InterfaceLanguage(parse_meta_or(
+        &meta,
+        "interface_language",
+        crate::i18n::InterfaceLanguage::English,
+    )?));
+    loader.set_metadata(MetadataDelta::LastActiveProject(parse_meta_or(
+        &meta,
+        "last_active_project",
+        defaults.last_active_project(),
+    )?));
+    loader.set_metadata(MetadataDelta::AutomationSchemaVersion(parse_meta_or(
+        &meta,
+        "automation_schema_version",
+        defaults.automation_schema_version(),
+    )?));
+    loader.set_metadata(MetadataDelta::PublishingConfig(parse_meta_or(
+        &meta,
+        "report_publishing",
+        defaults.report_publishing().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::RecoverySnapshot(parse_meta_or(
+        &meta,
+        "recovery_snapshot",
+        String::new(),
+    )?));
+    loader.set_metadata(MetadataDelta::Publications(if !wire.publications.is_empty() {
+        publications
+    } else {
+        parse_meta_or(&meta, "publications", defaults.publications().to_vec())?
+    }));
+    loader.set_metadata(MetadataDelta::NotificationConfig(parse_meta_or(
+        &meta,
+        "notification_config",
+        crate::notification::NotificationConfig::default(),
+    )?));
+    loader.set_metadata(MetadataDelta::NotificationJobs(parse_meta_or(
+        &meta,
+        "notification_jobs",
+        Vec::new(),
+    )?));
+    loader.set_metadata(MetadataDelta::Topics(if !wire.topics.is_empty() {
+        topics
+    } else {
+        parse_meta_or(&meta, "topics", defaults.topics().to_vec())?
+    }));
+    let mut planning_markers = BTreeMap::new();
+    for (key, value) in &meta {
+        let Some(rest) = key.strip_prefix("request_plan:") else {
+            continue;
+        };
+        let Some((id, revision)) = rest.split_once(':') else {
+            continue;
+        };
+        let (Ok(id), Ok(revision), Ok(run_id)) = (
+            id.parse::<u64>(),
+            revision.parse::<u32>(),
+            serde_json::from_value::<u64>(value.clone()),
+        ) else {
+            continue;
+        };
+        planning_markers.insert((id, revision), run_id);
+    }
+    loader.set_metadata(MetadataDelta::ResearchRequests(
+        if !wire.research_requests.is_empty() {
+            requests
+        } else {
+            parse_meta_or(
+                &meta,
+                "research_requests",
+                defaults.research_requests().to_vec(),
+            )?
+        },
+    ));
+
+    let mut tasks = Vec::with_capacity(wire.tasks.len());
+    for row in sorted_wire_rows(&wire.tasks) {
+        if let Ok(task) = serde_json::from_str::<Task>(&row.payload) {
+            tasks.push(task);
+        } else {
+            let mut value: Value = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            tasks.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
+    }
+    loader.tasks(tasks)?;
+
+    let mut projects = Vec::with_capacity(wire.projects.len());
+    for row in sorted_wire_rows(&wire.projects) {
+        let mut project =
+            serde_json::from_str::<Project>(&row.payload).map_err(|e| e.to_string())?;
+        resolve_bootstrap_path(&mut project.directory, root)?;
+        projects.push(project);
+    }
+    loader.projects(projects)?;
+
+    let mut policies = Vec::with_capacity(wire.policies.len());
+    for row in sorted_wire_rows(&wire.policies) {
+        if let Ok(policy) = serde_json::from_str::<StagePolicy>(&row.payload) {
+            policies.push(policy);
+        } else {
+            let mut value: Value = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            policies.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
+    }
+    loader.policies(policies)?;
+
+    let mut automations = Vec::with_capacity(wire.automations.len());
+    for row in sorted_wire_rows(&wire.automations) {
+        automations.push(serde_json::from_str(&row.payload).map_err(|e| e.to_string())?);
+    }
+
+    let mut occurrences = Vec::with_capacity(wire.automation_occurrences.len());
+    for row in sorted_wire_rows(&wire.automation_occurrences) {
+        occurrences.push(serde_json::from_str(&row.payload).map_err(|e| e.to_string())?);
+    }
+
+    let mut runs = Vec::with_capacity(wire.runs.len());
+    let mut lazy_bodies = Vec::new();
+    for row in sorted_wire_rows(&wire.runs) {
+        let mut run: AgentRun = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+        run.output.clear();
+        resolve_bootstrap_path(&mut run.directory, root)?;
+        if let Some(source) = run.workspace_source.as_mut() {
+            resolve_bootstrap_path(source, root)?;
+        }
+        if (run.project_plan.is_some() || run.research_kind.is_some())
+            && !run.input_signature.is_empty()
+        {
+            run.input_signature = crate::sqlite_storage::decode_run_signature_path(
+                &run.input_signature,
+                root,
+                run.project_plan.is_some(),
+            )?;
+        }
+        let has_body = row
+            .has_body
+            .as_ref()
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+            .unwrap_or(false);
+        if has_body {
+            lazy_bodies.push(run.id);
+        }
+        runs.push(run);
+    }
+    loader.runs(runs, automations, occurrences)?;
+    let mut store = loader.finish();
+    store.resolve_loaded_planning_links(&planning_markers);
+    for run_id in lazy_bodies {
+        store.mark_lazy_body(run_id);
+    }
+    Ok((store, meta))
+}
+
+/// Decode a `/v1/bootstrap` JSON payload directly into an in-memory `Store`
+/// without creating a temporary SQLite database on disk.
+pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
+    let mut loader = Store::begin_load();
+    let mut meta: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(rows) = bootstrap.get("meta").and_then(Value::as_array) {
+        for row in rows {
+            let key = row
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("remote meta row is missing key")?;
+            let payload = row
+                .get("payload")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("remote meta row {key} is missing payload"))?;
+            let value: Value = serde_json::from_str(payload)
+                .map_err(|error| format!("invalid remote meta {key}: {error}"))?;
+            meta.insert(key.to_owned(), value);
+        }
+    }
+    for key in ["topics", "research_requests", "publications"] {
+        if bootstrap.get(key).is_some() {
+            let values = remote_collection_values(bootstrap, key)?;
+            meta.insert(key.to_owned(), Value::Array(values));
+        }
+    }
+
+    let defaults = Store::empty();
+    loader.set_metadata(MetadataDelta::NextId(parse_meta_or(
+        &meta,
+        "next_id",
+        defaults.next_id(),
+    )?));
+    loader.set_metadata(MetadataDelta::RunIdFloor(parse_meta_or(
+        &meta,
+        "run_id_floor",
+        0u64,
+    )?));
+    loader.set_metadata(MetadataDelta::OpenCodePath(parse_meta_or(
+        &meta,
+        "opencode_path",
+        defaults.opencode_path().to_owned(),
+    )?));
+    loader.set_metadata(MetadataDelta::DefaultModel(parse_meta_or(
+        &meta,
+        "default_model",
+        defaults.default_model().to_owned(),
+    )?));
+    loader.set_metadata(MetadataDelta::ModelProfiles(parse_meta_or(
+        &meta,
+        "model_profiles",
+        defaults.model_profiles().to_vec(),
+    )?));
+    loader.set_metadata(MetadataDelta::ActiveModelProfile(parse_meta_or(
+        &meta,
+        "active_model_profile",
+        defaults.active_model_profile().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::MaxConcurrentRuns(parse_meta_or(
+        &meta,
+        "max_concurrent_runs",
+        defaults.max_concurrent_runs(),
+    )?));
+    loader.set_metadata(MetadataDelta::MaxConcurrentAutomations(parse_meta_or(
+        &meta,
+        "max_concurrent_automations",
+        defaults.max_concurrent_automations(),
+    )?));
+    loader.set_metadata(MetadataDelta::ResearchConfig(parse_meta_or(
+        &meta,
+        "research_config",
+        defaults.research_config().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::Appearance(parse_meta_or(
+        &meta,
+        "appearance",
+        defaults.appearance().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::LiquidGlass(parse_meta_or(
+        &meta,
+        "liquid_glass",
+        defaults.liquid_glass(),
+    )?));
+    loader.set_metadata(MetadataDelta::InterfaceLanguage(parse_meta_or(
+        &meta,
+        "interface_language",
+        crate::i18n::InterfaceLanguage::English,
+    )?));
+    loader.set_metadata(MetadataDelta::LastActiveProject(parse_meta_or(
+        &meta,
+        "last_active_project",
+        defaults.last_active_project(),
+    )?));
+    loader.set_metadata(MetadataDelta::AutomationSchemaVersion(parse_meta_or(
+        &meta,
+        "automation_schema_version",
+        defaults.automation_schema_version(),
+    )?));
+    loader.set_metadata(MetadataDelta::PublishingConfig(parse_meta_or(
+        &meta,
+        "report_publishing",
+        defaults.report_publishing().clone(),
+    )?));
+    loader.set_metadata(MetadataDelta::RecoverySnapshot(parse_meta_or(
+        &meta,
+        "recovery_snapshot",
+        String::new(),
+    )?));
+    loader.set_metadata(MetadataDelta::Publications(parse_meta_or(
+        &meta,
+        "publications",
+        defaults.publications().to_vec(),
+    )?));
+    loader.set_metadata(MetadataDelta::NotificationConfig(parse_meta_or(
+        &meta,
+        "notification_config",
+        crate::notification::NotificationConfig::default(),
+    )?));
+    loader.set_metadata(MetadataDelta::NotificationJobs(parse_meta_or(
+        &meta,
+        "notification_jobs",
+        Vec::new(),
+    )?));
+    loader.set_metadata(MetadataDelta::Topics(parse_meta_or(
+        &meta,
+        "topics",
+        defaults.topics().to_vec(),
+    )?));
+    let mut planning_markers = BTreeMap::new();
+    for (key, value) in &meta {
+        let Some(rest) = key.strip_prefix("request_plan:") else {
+            continue;
+        };
+        let Some((id, revision)) = rest.split_once(':') else {
+            continue;
+        };
+        let (Ok(id), Ok(revision), Ok(run_id)) = (
+            id.parse::<u64>(),
+            revision.parse::<u32>(),
+            serde_json::from_value::<u64>(value.clone()),
+        ) else {
+            continue;
+        };
+        planning_markers.insert((id, revision), run_id);
+    }
+    loader.set_metadata(MetadataDelta::ResearchRequests(parse_meta_or(
+        &meta,
+        "research_requests",
+        defaults.research_requests().to_vec(),
+    )?));
+
+    fn sorted_payloads<'a>(bootstrap: &'a Value, table: &str) -> Result<Vec<&'a Value>, String> {
+        let Some(rows) = bootstrap.get(table).and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut refs: Vec<&Value> = rows.iter().collect();
+        refs.sort_by_key(|row| row.get("position").and_then(Value::as_u64).unwrap_or(0));
+        Ok(refs)
+    }
+
+    let mut tasks = Vec::new();
+    for row in sorted_payloads(bootstrap, "tasks")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote tasks row is missing payload")?;
+        if let Ok(task) = serde_json::from_str::<Task>(payload) {
+            tasks.push(task);
+        } else {
+            let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            tasks.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
+    }
+    loader.tasks(tasks)?;
+
+    let mut projects = Vec::new();
+    for row in sorted_payloads(bootstrap, "projects")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote projects row is missing payload")?;
+        projects.push(serde_json::from_str::<Project>(payload).map_err(|e| e.to_string())?);
+    }
+    loader.projects(projects)?;
+
+    let mut policies = Vec::new();
+    for row in sorted_payloads(bootstrap, "policies")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote policies row is missing payload")?;
+        if let Ok(policy) = serde_json::from_str::<StagePolicy>(payload) {
+            policies.push(policy);
+        } else {
+            let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            policies.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
+    }
+    loader.policies(policies)?;
+
+    let mut automations = Vec::new();
+    for row in sorted_payloads(bootstrap, "automations")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote automations row is missing payload")?;
+        automations.push(serde_json::from_str(payload).map_err(|e| e.to_string())?);
+    }
+
+    let mut occurrences = Vec::new();
+    for row in sorted_payloads(bootstrap, "automation_occurrences")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote automation_occurrences row is missing payload")?;
+        occurrences.push(serde_json::from_str(payload).map_err(|e| e.to_string())?);
+    }
+
+    let mut runs = Vec::new();
+    let mut lazy_bodies = Vec::new();
+    for row in sorted_payloads(bootstrap, "runs")? {
+        let payload = row
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("remote runs row is missing payload")?;
+        let mut run: AgentRun = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+        run.output.clear();
+        let has_body = row
+            .get("has_body")
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+            .unwrap_or(false);
+        if has_body {
+            lazy_bodies.push(run.id);
+        }
+        runs.push(run);
+    }
+    loader.runs(runs, automations, occurrences)?;
+    let mut store = loader.finish();
+    store.resolve_loaded_planning_links(&planning_markers);
+    for run_id in lazy_bodies {
+        store.mark_lazy_body(run_id);
+    }
+    Ok(store)
+}
+
 pub fn store_from_remote_bootstrap(
     root: &Path,
     temporary: &Path,
@@ -1878,10 +2408,8 @@ fn seed_metadata(connection: &Connection, store: &Store) -> Result<(), String> {
             serde_json::to_value(store.automation_schema_version()),
         ),
         (
-            crate::legacy_execution_migration::EXECUTION_STATE_VERSION_META_KEY,
-            serde_json::to_value(
-                crate::legacy_execution_migration::CURRENT_EXECUTION_STATE_VERSION,
-            ),
+            "execution_state_version",
+            serde_json::to_value(3u64),
         ),
         (
             "report_publishing",

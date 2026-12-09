@@ -352,7 +352,9 @@ fn run_worker(
             "--title",
             &request.title,
         ]);
-        if let Some(session) = &request.session_id {
+        if let Some(session) = &request.session_id
+            && (supports_standalone(&request.executable) || !session.starts_with("ses_tm"))
+        {
             cmd.arg("--session").arg(session);
         }
         for file in &request.files {

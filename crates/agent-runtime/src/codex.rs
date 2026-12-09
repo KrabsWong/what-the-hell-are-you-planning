@@ -43,6 +43,17 @@ pub fn start_with_runtime(
 }
 
 pub fn configure_command(cmd: &mut Command, request: &Request) {
+    configure_command_with_output(cmd, request, None);
+}
+
+/// Build the Codex command line. `output` receives `--output-last-message`
+/// before the positional `"-"`, because Codex treats everything after the
+/// positional argument as prompt text rather than options.
+pub fn configure_command_with_output(
+    cmd: &mut Command,
+    request: &Request,
+    output: Option<&Path>,
+) {
     cmd.stdin(Stdio::piped())
         .args([
             "exec",
@@ -105,6 +116,9 @@ pub fn configure_command(cmd: &mut Command, request: &Request) {
         if is_image(file) {
             cmd.arg("--image").arg(file);
         }
+    }
+    if let Some(output) = output {
+        cmd.arg("--output-last-message").arg(output);
     }
     cmd.arg("-");
 }
@@ -324,6 +338,36 @@ mod tests {
                 .any(|e| matches!(e, Event::BrowserBlocked(_)))
         );
     }
+    #[test]
+    fn final_output_flag_precedes_the_stdin_positional() {
+        let request = Request {
+            agent: None,
+            browser_executable: None,
+            gateway_url: None,
+            executable: "/bin/false".into(),
+            directory: "/tmp".into(),
+            model: "test-model".into(),
+            prompt: "prompt".into(),
+            title: "title".into(),
+            files: vec![],
+            session_id: None,
+        };
+        let mut cmd = Command::new(&request.executable);
+        configure_command_with_output(&mut cmd, &request, Some(Path::new("/tmp/final.txt")));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--output-last-message")
+            .expect("output flag");
+        let positional = args.iter().position(|arg| arg == "-").expect("stdin marker");
+        assert!(flag < positional);
+        assert_eq!(args[flag + 1], "/tmp/final.txt");
+        assert_eq!(args.last().unwrap(), "-");
+    }
+
     #[test]
     fn catalog_only_contains_visible_local_slugs() {
         let models = cached_models(

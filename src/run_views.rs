@@ -407,7 +407,9 @@ impl TaskApp {
                                 "{} · {} ({})",
                                 self.store
                                     .task(r.task_id)
-                                    .map(|t| self.store.identifier(t))
+                                    .map(|t| crate::views::compact_identifier(
+                                        &self.store.identifier(t)
+                                    ))
                                     .unwrap_or_default(),
                                 r.task_title,
                                 self.store
@@ -560,12 +562,41 @@ impl TaskApp {
                 );
         }
         if stoppable {
-            if run_goal.is_some_and(|goal| self.research_sequences.contains(&goal)) {
+            // Server mode owns auto-advance, so the pause control must render
+            // for a live goal-owned run even though this client never added the
+            // goal to its local sequence set.
+            let can_pause_after_step = run_goal.is_some_and(|goal| {
+                self.research_sequences.contains(&goal)
+                    || (self.server_research_mode()
+                        && self.store.task(goal).is_some_and(|task| {
+                            !self.store.task_is_automation_owned(task)
+                        }))
+            });
+            if can_pause_after_step {
                 actions = actions.child(
                     quiet_button("pause-research", "Pause after this step").on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(goal) = run_goal {
-                                this.research_sequences.remove(&goal);
+                                if this.server_research_mode()
+                                    && this.store.task(goal).is_some_and(|task| {
+                                        !this.store.task_is_automation_owned(task)
+                                    })
+                                {
+                                    // The server owns auto-advance, so the pause
+                                    // must be requested there rather than only
+                                    // dropped from this client's sequence set.
+                                    if let Err(error) = this.submit_server_command(
+                                        "Pausing the research goal on the central server",
+                                        crate::server_client::ServerCommand::GoalPause { goal },
+                                        cx,
+                                    ) {
+                                        this.error = error;
+                                        cx.notify();
+                                        return;
+                                    }
+                                } else {
+                                    this.research_sequences.remove(&goal);
+                                }
                             }
                             this.toast = "Research will pause after this step".into();
                             cx.notify();

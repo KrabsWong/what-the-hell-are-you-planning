@@ -1865,6 +1865,14 @@ impl TaskApp {
         self.live_deferred_recovery = false;
         self.live_workspace = None;
         self.remote_attach = None;
+        self.server_attach = None;
+        self.server_stream = None;
+        self.server_run_text.clear();
+        self.server_run_logs.clear();
+        self.server_applied_rev = 0;
+        self.server_status = crate::server_client::ServerConnectionStatus::Offline;
+        self.server_status_reason = None;
+        self.server_snapshot_pending = false;
         crate::remote_storage::clear_attachments();
         self.remote_attachment_fetches.borrow_mut().clear();
         self.live_failure = None;

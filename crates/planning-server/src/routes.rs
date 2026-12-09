@@ -140,9 +140,17 @@ async fn telegram_webhook(
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let engine = state.engine()?;
+    let engine = Arc::clone(&state.engine);
+    let health = tokio::task::spawn_blocking(move || {
+        engine
+            .lock()
+            .map(|engine| engine.health())
+            .map_err(|_| ApiError::internal("Server state is unavailable."))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Health task failed: {error}")))??;
     Ok(Json(
-        serde_json::to_value(engine.health())
+        serde_json::to_value(health)
             .map_err(|error| ApiError::internal(error.to_string()))?,
     ))
 }
@@ -155,10 +163,9 @@ async fn bootstrap(
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("gzip"));
-    let (bytes, gzipped) = {
-        let mut engine = state.engine()?;
-        engine.bootstrap_bytes(accept_gzip)
-    };
+    let (bytes, gzipped) = state
+        .run_engine(move |engine, _hub| Ok(engine.bootstrap_bytes(accept_gzip)))
+        .await?;
     if gzipped {
         Ok((
             [
@@ -179,16 +186,21 @@ async fn run_body(
 ) -> Result<Json<Value>, ApiError> {
     // Release the engine lock before a Cloudflare body fetch. SQLite mode has
     // already resolved the body locally inside `local_run_body`.
-    let local = {
-        let engine = state.engine()?;
-        engine.local_run_body(id)?
-    };
+    let local = state
+        .run_engine(move |engine, _hub| engine.local_run_body(id))
+        .await?;
     let output = match local.output {
         Some(output) => Some(output),
-        None => match state.attachments.remote_run_body(id) {
-            Some(result) => result.map_err(ApiError::internal)?,
-            None => None,
-        },
+        None => {
+            let attachments = Arc::clone(&state.attachments);
+            let remote = tokio::task::spawn_blocking(move || attachments.remote_run_body(id))
+                .await
+                .map_err(|error| ApiError::internal(format!("Run body task failed: {error}")))?;
+            match remote {
+                Some(result) => result.map_err(ApiError::internal)?,
+                None => None,
+            }
+        }
     };
     let response = RunBodyResponse { run_id: id, output };
     Ok(Json(
@@ -200,16 +212,23 @@ async fn cancel_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.cancel_run(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "run_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.cancel_run(hub, id)?;
+            Ok(engine.command_response(json!({ "run_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn head_attachment(
     State(state): State<Arc<AppState>>,
     Path(sha): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let exists = state.attachments.exists(&sha)?;
+    let attachments = Arc::clone(&state.attachments);
+    let exists = tokio::task::spawn_blocking(move || attachments.exists(&sha))
+        .await
+        .map_err(|error| ApiError::internal(format!("Attachment probe failed: {error}")))??;
     Ok(if exists {
         StatusCode::OK
     } else {
@@ -222,13 +241,18 @@ async fn upload_attachment(
     Path(sha): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let (media_type, extension) = sniff_media_type(&body);
-    state
-        .attachments
-        .write(&sha, &body, media_type, extension)?;
+    let size = body.len();
+    let attachments = Arc::clone(&state.attachments);
+    let written = sha.clone();
+    tokio::task::spawn_blocking(move || {
+        let (media_type, extension) = sniff_media_type(&body);
+        attachments.write(&written, &body, media_type, extension)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Attachment upload failed: {error}")))??;
     Ok(Json(json!({
         "sha256": sha,
-        "size": body.len(),
+        "size": size,
     })))
 }
 
@@ -236,7 +260,10 @@ async fn download_attachment(
     State(state): State<Arc<AppState>>,
     Path(sha): Path<String>,
 ) -> Result<Response, ApiError> {
-    let bytes = state.attachments.read(&sha)?;
+    let attachments = Arc::clone(&state.attachments);
+    let bytes = tokio::task::spawn_blocking(move || attachments.read(&sha))
+        .await
+        .map_err(|error| ApiError::internal(format!("Attachment download failed: {error}")))??;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -266,12 +293,16 @@ async fn create_project(
     State(state): State<Arc<AppState>>,
     Json(input): Json<CreateProject>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let (id, directory) = engine.create_project(&state.hub, input.name, input.directory)?;
-    Ok(Json(engine.command_response(json!({
-        "project_id": id,
-        "directory": directory,
-    }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let (id, directory) = engine.create_project(hub, input.name, input.directory)?;
+            Ok(engine.command_response(json!({
+                "project_id": id,
+                "directory": directory,
+            })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn patch_project(
@@ -279,26 +310,34 @@ async fn patch_project(
     Path(id): Path<u64>,
     Json(input): Json<PatchProject>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.patch_project(
-        &state.hub,
-        id,
-        ProjectMutation {
-            name: input.name,
-            directory: input.directory,
-            research_brief: input.research_brief,
-        },
-    )?;
-    Ok(Json(engine.command_response(json!({ "project_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.patch_project(
+                hub,
+                id,
+                ProjectMutation {
+                    name: input.name,
+                    directory: input.directory,
+                    research_brief: input.research_brief,
+                },
+            )?;
+            Ok(engine.command_response(json!({ "project_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn delete_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.delete_project(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "project_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.delete_project(hub, id)?;
+            Ok(engine.command_response(json!({ "project_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -325,9 +364,13 @@ async fn create_topic(
     State(state): State<Arc<AppState>>,
     Json(input): Json<CreateTopic>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let id = engine.create_topic(&state.hub, input.project_id, input.name)?;
-    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let id = engine.create_topic(hub, input.project_id, input.name)?;
+            Ok(engine.command_response(json!({ "topic_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn patch_topic(
@@ -335,16 +378,20 @@ async fn patch_topic(
     Path(id): Path<u64>,
     Json(input): Json<PatchTopic>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.patch_topic(
-        &state.hub,
-        id,
-        TopicMutation {
-            name: input.name,
-            archived: input.archived,
-        },
-    )?;
-    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.patch_topic(
+                hub,
+                id,
+                TopicMutation {
+                    name: input.name,
+                    archived: input.archived,
+                },
+            )?;
+            Ok(engine.command_response(json!({ "topic_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn copy_topic(
@@ -352,18 +399,26 @@ async fn copy_topic(
     Path(id): Path<u64>,
     Json(input): Json<CopyTopic>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let copy = engine.copy_topic(&state.hub, id, input.name)?;
-    Ok(Json(engine.command_response(json!({ "topic_id": copy }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let copy = engine.copy_topic(hub, id, input.name)?;
+            Ok(engine.command_response(json!({ "topic_id": copy })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn delete_topic(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.delete_topic(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "topic_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.delete_topic(hub, id)?;
+            Ok(engine.command_response(json!({ "topic_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize, Default)]
@@ -382,9 +437,13 @@ async fn understand_topic(
     Path(id): Path<u64>,
     Json(input): Json<UnderstandRequest>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let run_id = engine.understand_topic(&state.hub, id, input.input)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let run_id = engine.understand_topic(hub, id, input.input)?;
+            Ok(engine.command_response(json!({ "run_id": run_id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn refine_topic(
@@ -392,63 +451,87 @@ async fn refine_topic(
     Path(id): Path<u64>,
     Json(input): Json<RefineRequest>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let run_id = engine.refine_topic(&state.hub, id, input.feedback)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let run_id = engine.refine_topic(hub, id, input.feedback)?;
+            Ok(engine.command_response(json!({ "run_id": run_id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn confirm_plan(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let run_id = engine.confirm_plan(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let run_id = engine.confirm_plan(hub, id)?;
+            Ok(engine.command_response(json!({ "run_id": run_id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn approve_goals(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let goals = engine.approve_goals(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "goal_ids": goals }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let goals = engine.approve_goals(hub, id)?;
+            Ok(engine.command_response(json!({ "goal_ids": goals })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn start_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    // Joining an in-flight attempt is a success, not a conflict. Report it so
-    // the client can show live-run feedback instead of an error toast.
-    let joined_existing =
-        engine.live_run_for_task(id).is_some() || engine.live_run_for_goal(id).is_some();
-    let run_id = engine.start_task(&state.hub, id)?;
-    Ok(Json(engine.command_response(
-        json!({ "run_id": run_id, "joined_existing": joined_existing }),
-    )))
+    let response = state
+        .run_engine(move |engine, hub| {
+            // Joining an in-flight attempt is a success, not a conflict. Report
+            // it so the client can show live-run feedback instead of an error.
+            let joined_existing =
+                engine.live_run_for_task(id).is_some() || engine.live_run_for_goal(id).is_some();
+            let run_id = engine.start_task(hub, id)?;
+            Ok(engine.command_response(
+                json!({ "run_id": run_id, "joined_existing": joined_existing }),
+            ))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn cancel_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.cancel_task(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "task_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.cancel_task(hub, id)?;
+            Ok(engine.command_response(json!({ "task_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn retry_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let joined_existing = engine.live_run_for_task(id).is_some();
-    let run_id = engine.retry_task(&state.hub, id)?;
-    Ok(Json(engine.command_response(
-        json!({ "run_id": run_id, "joined_existing": joined_existing }),
-    )))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let joined_existing = engine.live_run_for_task(id).is_some();
+            let run_id = engine.retry_task(hub, id)?;
+            Ok(engine.command_response(
+                json!({ "run_id": run_id, "joined_existing": joined_existing }),
+            ))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize, Default)]
@@ -464,9 +547,13 @@ async fn regenerate_report(
     Path(id): Path<u64>,
     Json(input): Json<RegenerateRequest>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let run_id = engine.regenerate_report(&state.hub, id, input.run_id, input.style)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let run_id = engine.regenerate_report(hub, id, input.run_id, input.style)?;
+            Ok(engine.command_response(json!({ "run_id": run_id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -484,9 +571,13 @@ async fn add_task_materials(
     Path(id): Path<u64>,
     Json(input): Json<AddMaterialsRequest>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.add_task_materials(&state.hub, id, input.attachments)?;
-    Ok(Json(engine.command_response(json!({ "task_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.add_task_materials(hub, id, input.attachments)?;
+            Ok(engine.command_response(json!({ "task_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn remove_task_material(
@@ -494,80 +585,107 @@ async fn remove_task_material(
     Path(id): Path<u64>,
     Json(input): Json<RemoveMaterialRequest>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.remove_task_material(&state.hub, id, input.index)?;
-    Ok(Json(engine.command_response(json!({ "task_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.remove_task_material(hub, id, input.index)?;
+            Ok(engine.command_response(json!({ "task_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn start_goal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let joined_existing = engine.live_run_for_goal(id).is_some();
-    engine.start_goal(&state.hub, id)?;
-    Ok(Json(engine.command_response(
-        json!({ "goal_id": id, "joined_existing": joined_existing }),
-    )))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let joined_existing = engine.live_run_for_goal(id).is_some();
+            engine.start_goal(hub, id)?;
+            Ok(engine.command_response(
+                json!({ "goal_id": id, "joined_existing": joined_existing }),
+            ))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn pause_goal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.pause_goal(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.pause_goal(hub, id)?;
+            Ok(engine.command_response(json!({ "goal_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn stop_goal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.stop_goal(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.stop_goal(hub, id)?;
+            Ok(engine.command_response(json!({ "goal_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn archive_goal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.archive_goal(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.archive_goal(hub, id)?;
+            Ok(engine.command_response(json!({ "goal_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn publish(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let publication = {
-        let mut engine = state.engine()?;
-        engine.publication_for_retry(&state.hub, &id)?
-    };
+    let publication = state
+        .run_engine({
+            let id = id.clone();
+            move |engine, hub| engine.publication_for_retry(hub, &id)
+        })
+        .await?;
     spawn_publisher(&state, publication)?;
-    let engine = state.engine()?;
-    Ok(Json(
-        engine.command_response(json!({ "publication_id": id })),
-    ))
+    let response = state
+        .run_engine(move |engine, _hub| {
+            Ok(engine.command_response(json!({ "publication_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn publish_topic(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let publication = {
-        let mut engine = state.engine()?;
-        engine.publish_topic(&state.hub, id)?
-    };
+    let publication = state
+        .run_engine(move |engine, hub| engine.publish_topic(hub, id))
+        .await?;
     let publication_id = publication.id.clone();
     spawn_publisher(&state, publication)?;
-    let engine = state.engine()?;
-    Ok(Json(engine.command_response(json!({
-        "topic_id": id,
-        "publication_id": publication_id,
-    }))))
+    let response = state
+        .run_engine(move |engine, _hub| {
+            Ok(engine.command_response(json!({
+                "topic_id": id,
+                "publication_id": publication_id,
+            })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 fn spawn_publisher(
@@ -598,29 +716,34 @@ async fn retry_notification(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    engine.notification_for_retry(&state.hub, &id)?;
-    Ok(Json(
-        engine.command_response(json!({ "notification_id": id })),
-    ))
+    let response = state
+        .run_engine(move |engine, hub| {
+            engine.notification_for_retry(hub, &id)?;
+            Ok(engine.command_response(json!({ "notification_id": id })))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn settings(
     State(state): State<Arc<AppState>>,
     Json(update): Json<SettingsUpdate>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let result = engine.apply_settings(&state.hub, update)?;
-    Ok(Json(engine.command_response(result)))
+    let response = state
+        .run_engine(move |engine, hub| {
+            let result = engine.apply_settings(hub, update)?;
+            Ok(engine.command_response(result))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 async fn discover_agents(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let (opencode_path, codex_path, directory) = {
-        let engine = state.engine()?;
-        engine.discovery_paths()
-    };
+    let (opencode_path, codex_path, directory) = state
+        .run_engine(|engine, _hub| Ok(engine.discovery_paths()))
+        .await?;
     let result = tokio::task::spawn_blocking(move || {
         let opencode = match opencode::discover(std::path::Path::new(&opencode_path), &directory) {
             Ok((version, models)) => DiscoveryResult {
@@ -655,10 +778,14 @@ async fn discover_agents(
     .await
     .map_err(|error| ApiError::internal(format!("Discovery task failed: {error}")))?;
     state.hub.agent_discovery(result.clone());
-    let engine = state.engine()?;
-    Ok(Json(engine.command_response(
-        serde_json::to_value(result).map_err(|error| ApiError::internal(error.to_string()))?,
-    )))
+    let response = state
+        .run_engine(move |engine, _hub| {
+            let value = serde_json::to_value(result)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            Ok(engine.command_response(value))
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]

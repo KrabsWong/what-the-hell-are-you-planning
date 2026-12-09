@@ -77,7 +77,10 @@ pub struct Engine {
     queued_runs: Vec<(u64, Vec<PathBuf>)>,
     run_tasks: HashMap<u64, u64>,
     publication_scan: bool,
-    bootstrap_cache: Option<(u64, bytes::Bytes, bytes::Bytes)>,
+    /// Bootstrap bytes cached by `(server_rev, capabilities)` so a capability
+    /// change that does not move the revision (for example installing an agent
+    /// or enabling publishing) is reflected on the next bootstrap request.
+    bootstrap_cache: Option<(u64, ServerCapabilities, bytes::Bytes, bytes::Bytes)>,
 }
 
 struct ServerSink<'a> {
@@ -210,16 +213,17 @@ impl Engine {
     }
 
     pub fn bootstrap_bytes(&mut self, accept_gzip: bool) -> (bytes::Bytes, bool) {
-        if let Some((rev, raw, gz)) = &self.bootstrap_cache
+        let mut capabilities = self.capabilities();
+        capabilities.browser_enabled = false;
+        if let Some((rev, cached_capabilities, raw, gz)) = &self.bootstrap_cache
             && *rev == self.server_rev
+            && *cached_capabilities == capabilities
         {
             if accept_gzip && !gz.is_empty() {
                 return (gz.clone(), true);
             }
             return (raw.clone(), false);
         }
-        let mut capabilities = self.capabilities();
-        capabilities.browser_enabled = false;
         let raw = bootstrap::response_bytes(&self.store, self.server_rev, &capabilities);
         let mut encoder =
             flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 4), flate2::Compression::fast());
@@ -235,7 +239,7 @@ impl Engine {
         } else {
             (raw.clone(), false)
         };
-        self.bootstrap_cache = Some((self.server_rev, raw, gz));
+        self.bootstrap_cache = Some((self.server_rev, capabilities, raw, gz));
         out
     }
 
@@ -2683,6 +2687,64 @@ fn scoped_edit_api_error(error: planning_core::scoped_edit::ScopedEditError) -> 
     }
 }
 
+/// A configured agent path may be a bare command name. Resolve it through
+/// `PATH` and, on Unix, require an executable permission bit so a stale or
+/// non-executable download is not advertised as available.
 fn is_executable(path: &str) -> bool {
-    !path.trim().is_empty() && Path::new(path).is_file()
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let configured = Path::new(path);
+    let resolved = if configured.is_absolute() || configured.components().count() > 1 {
+        Some(configured.to_path_buf())
+    } else {
+        std::env::var_os("PATH").and_then(|value| {
+            std::env::split_paths(&value)
+                .map(|directory| directory.join(path))
+                .find(|candidate| candidate.is_file())
+        })
+    };
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    if !resolved.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        resolved
+            .metadata()
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::is_executable;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn executable_check_requires_the_unix_exec_bit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("opencode");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&path.to_string_lossy()));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&path.to_string_lossy()));
+    }
+
+    #[test]
+    fn executable_check_rejects_missing_and_empty_paths() {
+        assert!(!is_executable(""));
+        assert!(!is_executable("   "));
+        assert!(!is_executable("/nonexistent/opencode-binary"));
+    }
 }

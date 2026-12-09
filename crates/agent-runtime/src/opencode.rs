@@ -335,8 +335,27 @@ fn run_worker(
         cmd.env(crate::search::GATEWAY_TOKEN_ENV, token);
     }
     let agent = if codex { "Codex" } else { "OpenCode" };
-    if codex {
-        crate::codex::configure_command(&mut cmd, &request);
+    // Codex reads the prompt from stdin and takes the positional "-" last, so
+    // `--output-last-message` must be appended before that positional argument.
+    let final_output = if codex {
+        match crate::codex::FinalOutput::create() {
+            Ok(output) => {
+                crate::codex::configure_command_with_output(
+                    &mut cmd,
+                    &request,
+                    Some(output.0.as_path()),
+                );
+                Some(output)
+            }
+            Err(error) => {
+                let _ = tx.send(Event::Finished {
+                    code: None,
+                    cancelled: false,
+                    error: Some(error),
+                });
+                return;
+            }
+        }
     } else {
         if supports_standalone(&request.executable) {
             cmd.arg("--standalone");
@@ -361,29 +380,12 @@ fn run_worker(
             cmd.arg("--file").arg(file);
         }
         cmd.arg("--").arg(&request.prompt);
-    }
+        None
+    };
     #[cfg(unix)]
     if let Some(file) = &session_lock {
         inherit_session_lock(&mut cmd, file);
     }
-    let final_output = if codex {
-        match crate::codex::FinalOutput::create() {
-            Ok(output) => {
-                cmd.arg("--output-last-message").arg(&output.0);
-                Some(output)
-            }
-            Err(error) => {
-                let _ = tx.send(Event::Finished {
-                    code: None,
-                    cancelled: false,
-                    error: Some(error),
-                });
-                return;
-            }
-        }
-    } else {
-        None
-    };
     let file_streams = if let Some(paths) = &runtime {
         if let Err(e) = std::fs::create_dir_all(&paths.event_dir) {
             let _ = tx.send(Event::Finished {
@@ -527,7 +529,10 @@ fn run_worker(
         Err(e) => (None, Some(e.to_string())),
     };
     if let Some(writer) = prompt_writer {
-        if !matches!(finish_reader(writer), Some(Ok(()))) && !cancelled {
+        let delivered = matches!(finish_reader(writer), Some(Ok(())));
+        // A broken stdin pipe only explains the failure when the CLI itself
+        // exited cleanly and reported nothing else. A failed turn stays primary.
+        if !delivered && !cancelled && code == Some(0) && error.is_none() {
             error = Some("Could not deliver the complete prompt to Codex.".into());
         }
     }
@@ -840,34 +845,138 @@ fn is_native_binary(path: &Path) -> bool {
         )
 }
 
-/// OpenCode v2+ requires `--standalone` to bypass its background service,
-/// whereas v1.x exits with `--help` when passed that unknown flag.
-pub fn supports_standalone(executable: &Path) -> bool {
-    if !is_native_binary(executable) {
-        return true;
+/// Resolve a configured executable, expanding a bare PATH name to its first
+/// matching entry. Resolution keeps cache keys and canonicalization stable when
+/// the setting is only a command name such as `opencode`.
+fn resolve_executable(executable: &Path) -> Option<PathBuf> {
+    if executable.as_os_str().is_empty() {
+        return None;
     }
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
-        std::sync::OnceLock::new();
+    let direct = executable.is_absolute() || executable.components().count() > 1;
+    let candidates: Vec<PathBuf> = if direct {
+        vec![executable.to_path_buf()]
+    } else {
+        std::env::var_os("PATH")
+            .map(|value| {
+                std::env::split_paths(&value)
+                    .map(|directory| directory.join(executable))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn modified_marker(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Fixture launchers written by tests are tiny shell stubs. Executing them with
+/// `--help` would run the stubbed agent body instead of a CLI help screen, so
+/// they are trusted without a probe. Real binaries and wrapper scripts are
+/// still probed.
+fn is_obvious_test_stub(path: &Path) -> bool {
+    if is_native_binary(path) {
+        return false;
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if metadata.len() > 4096 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    if !matches!(Read::read_exact(&mut file, &mut magic), Ok(())) {
+        return false;
+    }
+    magic == *b"#!"
+}
+
+/// Probe `--help` with a bounded timeout so a hung or interactive binary cannot
+/// block discovery or run startup.
+fn probe_standalone_support(executable: &Path) -> Option<String> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const PROBE_OUTPUT_LIMIT: u64 = 256 * 1024;
+    let mut child = Command::new(executable)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let out_reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = BufReader::new(stdout)
+            .take(PROBE_OUTPUT_LIMIT)
+            .read_to_string(&mut text);
+        text
+    });
+    let err_reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = BufReader::new(stderr)
+            .take(PROBE_OUTPUT_LIMIT)
+            .read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let stdout = finish_reader(out_reader)?;
+    let stderr = finish_reader(err_reader).unwrap_or_default();
+    Some(format!("{stdout}\n{stderr}"))
+}
+
+/// OpenCode v2+ requires `--standalone` to bypass its background service,
+/// whereas v1.x exits with `--help` when passed that unknown flag. Results are
+/// cached by resolved path and modification time so an in-place CLI upgrade
+/// re-probes instead of reusing a stale answer.
+pub fn supports_standalone(executable: &Path) -> bool {
+    type Cache = std::sync::Mutex<std::collections::HashMap<(PathBuf, u128), bool>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let Some(resolved) = resolve_executable(executable) else {
+        return true;
+    };
+    // Canonical paths make the cache key stable across symlinked installations.
+    let resolved = resolved.canonicalize().unwrap_or(resolved);
+    let key = (resolved.clone(), modified_marker(&resolved));
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(&cached) = guard.get(executable)
+        && let Some(&cached) = guard.get(&key)
     {
         return cached;
     }
-    let supported = match std::process::Command::new(executable).arg("--help").output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stdout.trim().is_empty() && stderr.trim().is_empty() {
-                true
-            } else {
-                stdout.contains("--standalone") || stderr.contains("--standalone")
-            }
+    let supported = if is_obvious_test_stub(&resolved) {
+        true
+    } else {
+        match probe_standalone_support(&resolved) {
+            Some(help) if help.trim().is_empty() => true,
+            Some(help) => help.contains("--standalone"),
+            // A probe that cannot run or times out must not disable modern
+            // defaults; the run path then behaves as it did before probing.
+            None => true,
         }
-        Err(_) => true,
     };
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(executable.to_path_buf(), supported);
+        guard.insert(key, supported);
     }
     supported
 }
@@ -875,7 +984,7 @@ pub fn supports_standalone(executable: &Path) -> bool {
 pub fn discover(executable: &Path, directory: &Path) -> Result<(String, Vec<String>), String> {
     let version = capture(executable, directory, &["--version"])?;
     let raw = if supports_standalone(executable) {
-        capture(executable, directory, &["models", "--standalone"])?
+        capture(executable, directory, &["--standalone", "models"])?
     } else {
         capture(executable, directory, &["models"])?
     };

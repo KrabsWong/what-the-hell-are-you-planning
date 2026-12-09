@@ -2411,7 +2411,8 @@ impl TaskApp {
                 Some(crate::research::ResearchKind::Advise) => "Final report",
                 _ => "Step",
             };
-            let identifier = self.store.identifier(task);
+            let identifier =
+                crate::views::compact_identifier(&self.store.identifier(task));
             let title = task.title.clone();
             list = list.child(
                 row()

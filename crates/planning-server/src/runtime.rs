@@ -46,6 +46,26 @@ impl AppState {
             .lock()
             .map_err(|_| ApiError::internal("Server state is unavailable."))
     }
+
+    /// Run a blocking `Engine` operation — including its Cloudflare D1 commit —
+    /// on the blocking pool. Holding the engine mutex across a slow remote call
+    /// on a Tokio worker would starve the runtime and delay `/v1/health`.
+    pub async fn run_engine<T, F>(&self, task: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Engine, &EventsHub) -> Result<T, ApiError> + Send + 'static,
+    {
+        let engine = Arc::clone(&self.engine);
+        let hub = Arc::clone(&self.hub);
+        tokio::task::spawn_blocking(move || {
+            let mut engine = engine
+                .lock()
+                .map_err(|_| ApiError::internal("Server state is unavailable."))?;
+            task(&mut engine, &hub)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("Engine task failed: {error}")))?
+    }
 }
 
 pub struct WorkerGuard {

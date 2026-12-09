@@ -44,6 +44,8 @@ struct Inner {
     meta: BTreeMap<String, String>,
     attachments: HashMap<String, Vec<u8>>,
     run_bodies: BTreeMap<u64, String>,
+    bootstrap_calls: u64,
+    changes_calls: u64,
 }
 
 #[derive(Clone)]
@@ -62,6 +64,7 @@ impl MockState {
 
 pub struct MockCloudflare {
     pub address: SocketAddr,
+    inner: Arc<Mutex<Inner>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -71,8 +74,9 @@ impl MockCloudflare {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
+        let inner = Arc::new(Mutex::new(Inner::default()));
         let state = MockState {
-            inner: Arc::new(Mutex::new(Inner::default())),
+            inner: inner.clone(),
             token: Arc::new(WORKER_TOKEN.into()),
         };
         let router = mock_router(state);
@@ -94,6 +98,7 @@ impl MockCloudflare {
         });
         Self {
             address,
+            inner,
             shutdown: Some(shutdown),
             thread: Some(thread),
         }
@@ -101,6 +106,22 @@ impl MockCloudflare {
 
     pub fn url(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// How many full `/v1/bootstrap` hydrations the server requested.
+    pub fn bootstrap_calls(&self) -> u64 {
+        self.lock().bootstrap_calls
+    }
+
+    /// How many incremental `/v1/changes` hydrations the server requested.
+    pub fn changes_calls(&self) -> u64 {
+        self.lock().changes_calls
     }
 
     pub fn cloudflare_config(&self) -> CloudflareConfig {
@@ -128,6 +149,7 @@ impl Drop for MockCloudflare {
 fn mock_router(state: MockState) -> Router {
     Router::new()
         .route("/v1/bootstrap", get(mock_bootstrap))
+        .route("/v1/changes", get(mock_changes))
         .route("/v1/commit", post(mock_commit))
         .route("/v1/runs/{id}/body", get(mock_run_body))
         .route(
@@ -158,7 +180,8 @@ async fn mock_auth(
 }
 
 async fn mock_bootstrap(State(state): State<MockState>) -> Json<Value> {
-    let inner = state.lock();
+    let mut inner = state.lock();
+    inner.bootstrap_calls += 1;
     let mut body = serde_json::Map::new();
     body.insert("server_rev".into(), json!(inner.rev));
     let meta: Vec<Value> = inner
@@ -177,6 +200,45 @@ async fn mock_bootstrap(State(state): State<MockState>) -> Json<Value> {
         body.insert(table.into(), Value::Array(rows));
     }
     Json(Value::Object(body))
+}
+
+/// Incremental hydration source. The fixture Worker keeps no delta log, so it
+/// replays the full row set as one change group; clients only use this path to
+/// prove a restart resumes from the warm snapshot instead of a full bootstrap.
+async fn mock_changes(
+    State(state): State<MockState>,
+    axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>,
+) -> Json<Value> {
+    let since = query
+        .get("since")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut inner = state.lock();
+    inner.changes_calls += 1;
+    let server_rev = inner.rev;
+    let full_refresh = since > server_rev;
+    let mut entities = Vec::new();
+    if full_refresh || since < server_rev {
+        for (key, payload) in &inner.meta {
+            entities.push(json!({
+                "table": "meta",
+                "row": { "key": key, "payload": payload, "rev": server_rev },
+            }));
+        }
+        for table in TABLES {
+            if let Some(rows) = inner.tables.get(table) {
+                for row in rows.values() {
+                    entities.push(json!({ "table": table, "row": row }));
+                }
+            }
+        }
+    }
+    Json(json!({
+        "server_rev": server_rev,
+        "full_refresh": full_refresh,
+        "entities": entities,
+        "deleted_keys": [],
+    }))
 }
 
 async fn mock_commit(State(state): State<MockState>, Json(body): Json<Value>) -> Response {

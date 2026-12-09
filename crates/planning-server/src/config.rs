@@ -582,6 +582,9 @@ fn default_opencode_path() -> String {
         PathBuf::from("/opt/homebrew/bin/opencode"),
         PathBuf::from("/usr/local/bin/opencode"),
     ]);
+    if let Some(home) = env::var_os("HOME") {
+        paths.push(PathBuf::from(home).join(".opencode/bin/opencode"));
+    }
     paths
         .into_iter()
         .find(|path| path.is_file())

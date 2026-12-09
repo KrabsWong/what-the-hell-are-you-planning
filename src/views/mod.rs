@@ -300,6 +300,8 @@ fn is_transient_progress_toast(message: &str) -> bool {
     trimmed.is_empty()
         || trimmed == "All changes saved"
         || trimmed.starts_with("Saving")
+        || trimmed.starts_with("Sending ")
+        || trimmed.starts_with("Resynchronizing")
         || trimmed.starts_with("Verifying")
         || trimmed.starts_with("Checking")
         || trimmed.starts_with("Publishing report")
@@ -1205,6 +1207,12 @@ mod tests {
         ));
         assert!(super::is_transient_progress_toast(
             "杭州油价 · Manual run\nReport publication · Checking outgoing history"
+        ));
+        assert!(super::is_transient_progress_toast(
+            "Sending the change to the central server…"
+        ));
+        assert!(super::is_transient_progress_toast(
+            "Resynchronizing the workspace snapshot…"
         ));
         assert!(!super::is_transient_progress_toast(
             "杭州油价 · Manual run\nReport publication · Pushing to GitHub"

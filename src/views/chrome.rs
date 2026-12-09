@@ -1467,7 +1467,10 @@ impl TaskApp {
                         .on_click(cx.listener(|a, _, w, cx| a.request_back(w, cx))),
                 )
             })
-            .child(trail.map(observed));
+            .child(trail.map(observed))
+            .when(self.server_research_mode(), |d| {
+                d.child(self.server_connection_banner(cx))
+            });
         if cfg!(target_os = "macos") {
             gpui_kit::component::TitleBar::new()
                 .w_full()

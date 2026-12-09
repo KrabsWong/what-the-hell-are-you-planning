@@ -280,10 +280,36 @@ impl TaskApp {
                 .task(prepared.id())
                 .is_some_and(|task| !self.store.task_is_automation_owned(task))
         {
-            let message =
-                "Research materials are managed by the central server in this mode.".to_string();
-            self.show_save_error(&message, cx);
-            return TaskSaveOutcome::Rejected(message);
+            self.pending_material_edit = None;
+            self.research_save_impact = None;
+            let local_data_dir = self.material_data_dir().unwrap_or_default();
+            let (label, command) = match &prepared {
+                PreparedMaterialSave::Add(plan) => (
+                    "Uploading materials to the central server",
+                    crate::server_client::ServerCommand::AddTaskMaterials {
+                        task: plan.id(),
+                        attachments: plan.attachments().to_vec(),
+                        local_data_dir,
+                    },
+                ),
+                PreparedMaterialSave::Remove(plan) => (
+                    "Removing material on the central server",
+                    crate::server_client::ServerCommand::RemoveTaskMaterial {
+                        task: plan.id(),
+                        index: plan.index(),
+                    },
+                ),
+            };
+            return match self.submit_server_command(label, command, cx) {
+                Ok(()) => {
+                    cx.notify();
+                    TaskSaveOutcome::Saved
+                }
+                Err(error) => {
+                    self.show_save_error(&error, cx);
+                    TaskSaveOutcome::Rejected(error)
+                }
+            };
         }
         if prepared
             .reference_paths()

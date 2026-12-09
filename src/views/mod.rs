@@ -880,9 +880,6 @@ impl Render for TaskApp {
                                     .min_w_0()
                                     .h_full()
                                     .child(self.navigation_header(window, cx))
-                                    .when(self.server_research_mode(), |d| {
-                                        d.child(self.server_connection_banner(cx))
-                                    })
                                     .when(self.save_feedback.is_some(), |d| {
                                         d.child(self.save_feedback_view(cx))
                                     })

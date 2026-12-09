@@ -65,6 +65,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/v1/tasks/{id}/retry", post(retry_task))
         .route("/v1/tasks/{id}/regenerate-report", post(regenerate_report))
+        .route("/v1/tasks/{id}/materials/add", post(add_task_materials))
+        .route("/v1/tasks/{id}/materials/remove", post(remove_task_material))
         .route("/v1/goals/{id}/start", post(start_goal))
         .route("/v1/goals/{id}/pause", post(pause_goal))
         .route("/v1/goals/{id}/stop", post(stop_goal))
@@ -442,6 +444,36 @@ async fn regenerate_report(
     let mut engine = state.engine()?;
     let run_id = engine.regenerate_report(&state.hub, id, input.run_id, input.style)?;
     Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+}
+
+#[derive(Deserialize)]
+struct AddMaterialsRequest {
+    attachments: Vec<planning_core::attachments::Attachment>,
+}
+
+#[derive(Deserialize)]
+struct RemoveMaterialRequest {
+    index: usize,
+}
+
+async fn add_task_materials(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<AddMaterialsRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.add_task_materials(&state.hub, id, input.attachments)?;
+    Ok(Json(engine.command_response(json!({ "task_id": id }))))
+}
+
+async fn remove_task_material(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(input): Json<RemoveMaterialRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.remove_task_material(&state.hub, id, input.index)?;
+    Ok(Json(engine.command_response(json!({ "task_id": id }))))
 }
 
 async fn start_goal(

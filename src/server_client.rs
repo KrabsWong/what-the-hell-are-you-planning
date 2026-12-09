@@ -330,6 +330,34 @@ impl ServerClient {
         )
     }
 
+    pub fn add_task_materials(
+        &self,
+        task: u64,
+        attachments: &[planning_core::attachments::Attachment],
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/materials/add");
+        self.send_json(
+            self.client
+                .post(self.url(&path))
+                .json(&serde_json::json!({ "attachments": attachments })),
+            &path,
+        )
+    }
+
+    pub fn remove_task_material(
+        &self,
+        task: u64,
+        index: usize,
+    ) -> Result<CommandResponse, ServerError> {
+        let path = format!("/v1/tasks/{task}/materials/remove");
+        self.send_json(
+            self.client
+                .post(self.url(&path))
+                .json(&serde_json::json!({ "index": index })),
+            &path,
+        )
+    }
+
     fn goal_action(&self, goal: u64, action: &str) -> Result<CommandResponse, ServerError> {
         let path = format!("/v1/goals/{goal}/{action}");
         self.send_json(self.client.post(self.url(&path)), &path)
@@ -531,6 +559,15 @@ pub enum ServerCommand {
         run_id: Option<u64>,
         style: Option<String>,
     },
+    AddTaskMaterials {
+        task: u64,
+        attachments: Vec<planning_core::attachments::Attachment>,
+        local_data_dir: PathBuf,
+    },
+    RemoveTaskMaterial {
+        task: u64,
+        index: usize,
+    },
     GoalStart {
         goal: u64,
     },
@@ -695,6 +732,45 @@ fn run_command(
             style,
         } => (
             client.regenerate_report(task, run_id, style.as_deref()),
+            ServerFollowUp::None,
+            None,
+        ),
+        ServerCommand::AddTaskMaterials {
+            task,
+            attachments,
+            local_data_dir,
+        } => {
+            let result = (|| -> Result<CommandResponse, ServerError> {
+                for attachment in &attachments {
+                    if attachment.content_sha256.len() == 64 {
+                        let exists = client.attachment_head(&attachment.content_sha256)?;
+                        if !exists {
+                            let local_path = local_data_dir.join(&attachment.relative_path);
+                            let bytes = std::fs::read(&local_path).map_err(|error| {
+                                ServerError::offline(format!(
+                                    "Cannot read attachment {}: {error}",
+                                    local_path.display()
+                                ))
+                            })?;
+                            let ext = std::path::Path::new(&attachment.relative_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("bin");
+                            client.attachment_put(
+                                &attachment.content_sha256,
+                                &bytes,
+                                &attachment.media_type,
+                                ext,
+                            )?;
+                        }
+                    }
+                }
+                client.add_task_materials(task, &attachments)
+            })();
+            (result, ServerFollowUp::None, None)
+        }
+        ServerCommand::RemoveTaskMaterial { task, index } => (
+            client.remove_task_material(task, index),
             ServerFollowUp::None,
             None,
         ),
@@ -1558,24 +1634,28 @@ impl crate::app::TaskApp {
         };
         gpui_kit::div()
             .id("server-connection-banner")
-            .w_full()
-            .min_h(px(28.))
-            .px_3()
-            .py_1()
-            .gap_2()
+            .h(px(24.))
+            .flex_shrink_0()
+            .max_w(px(420.))
+            .overflow_hidden()
+            .px_2p5()
+            .gap_1p5()
             .flex()
             .items_center()
+            .rounded(px(999.))
             .bg(gpui_kit::rgb(colors.tag_surface))
-            .border_b_1()
+            .border_1()
             .border_color(gpui_kit::rgb(colors.subtle_line))
             .child(
                 gpui_kit::component::Icon::new(icon)
-                    .size_4()
+                    .size_3p5()
+                    .flex_shrink_0()
                     .text_color(gpui_kit::rgb(tone)),
             )
             .child(
                 gpui_kit::div()
                     .text_xs()
+                    .whitespace_nowrap()
                     .text_color(gpui_kit::rgb(colors.muted))
                     .child(crate::views::selectable(text)),
             )
@@ -1583,6 +1663,7 @@ impl crate::app::TaskApp {
                 row.child(
                     gpui_kit::div()
                         .text_xs()
+                        .whitespace_nowrap()
                         .text_color(gpui_kit::rgb(colors.muted))
                         .child(crate::views::selectable(format!("· {reason}"))),
                 )

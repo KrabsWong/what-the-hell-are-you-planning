@@ -1034,6 +1034,72 @@ impl Engine {
         Ok(id)
     }
 
+    pub fn add_task_materials(
+        &mut self,
+        hub: &EventsHub,
+        task_id: u64,
+        attachments: Vec<planning_core::attachments::Attachment>,
+    ) -> Result<(), ApiError> {
+        for attachment in &attachments {
+            if attachment.content_sha256.len() == 64 {
+                self.attachments
+                    .resolve(attachment)
+                    .map_err(ApiError::invalid)?;
+            }
+        }
+        let plan = planning_core::scoped_material::prepare_material_add(
+            &self.store,
+            &self.config.data_dir,
+            task_id,
+            attachments,
+            Vec::new(),
+        )
+        .map_err(scoped_edit_api_error)?;
+        let rollback = self.store.clone();
+        if let Err(error) = planning_core::scoped_material::apply_material_add(
+            &mut self.store,
+            &self.config.data_dir,
+            &plan,
+        ) {
+            self.store = rollback;
+            return Err(scoped_edit_api_error(error));
+        }
+        if let Err(error) = self.commit(hub) {
+            self.store = rollback;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn remove_task_material(
+        &mut self,
+        hub: &EventsHub,
+        task_id: u64,
+        index: usize,
+    ) -> Result<(), ApiError> {
+        let plan = planning_core::scoped_material::prepare_material_remove(
+            &self.store,
+            &self.config.data_dir,
+            task_id,
+            index,
+        )
+        .map_err(scoped_edit_api_error)?;
+        let rollback = self.store.clone();
+        if let Err(error) = planning_core::scoped_material::apply_material_remove(
+            &mut self.store,
+            &self.config.data_dir,
+            &plan,
+        ) {
+            self.store = rollback;
+            return Err(scoped_edit_api_error(error));
+        }
+        if let Err(error) = self.commit(hub) {
+            self.store = rollback;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn start_goal(&mut self, hub: &EventsHub, goal_id: u64) -> Result<(), ApiError> {
         let goal = self
             .store
@@ -2205,6 +2271,17 @@ fn remove_managed_directory(path: &Path) -> Result<(), ApiError> {
         Err(error) => Err(ApiError::internal(format!(
             "Cannot inspect project directory: {error}"
         ))),
+    }
+}
+
+fn scoped_edit_api_error(error: planning_core::scoped_edit::ScopedEditError) -> ApiError {
+    match error {
+        planning_core::scoped_edit::ScopedEditError::Rejected(message) => {
+            ApiError::invalid(message)
+        }
+        planning_core::scoped_edit::ScopedEditError::Conflict(message) => {
+            ApiError::conflict(message)
+        }
     }
 }
 

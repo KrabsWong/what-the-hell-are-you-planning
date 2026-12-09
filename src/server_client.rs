@@ -495,6 +495,8 @@ pub enum ServerFollowUp {
     ProjectCreated(u64),
     TopicCreated(u64),
     TopicCopied(u64),
+    RunStarted { task: u64, run: u64, joined: bool },
+    GoalStarted { goal: u64, joined: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -604,6 +606,28 @@ pub struct ServerCommandOutcome {
     pub follow_up: ServerFollowUp,
     pub result: Result<CommandResponse, ServerError>,
     pub discovery: Option<AgentDiscovery>,
+}
+
+fn command_follow_up_run(
+    task: u64,
+    result: &Result<CommandResponse, ServerError>,
+) -> ServerFollowUp {
+    match result {
+        Ok(response) => ServerFollowUp::RunStarted {
+            task,
+            run: response
+                .result
+                .get("run_id")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            joined: response
+                .result
+                .get("joined_existing")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        },
+        Err(_) => ServerFollowUp::None,
+    }
 }
 
 fn run_command(
@@ -718,13 +742,17 @@ fn run_command(
             (client.approve_goals(topic), ServerFollowUp::None, None)
         }
         ServerCommand::StartTask { task } => {
-            (client.start_task(task), ServerFollowUp::None, None)
+            let result = client.start_task(task);
+            let follow_up = command_follow_up_run(task, &result);
+            (result, follow_up, None)
         }
         ServerCommand::CancelTask { task } => {
             (client.cancel_task(task), ServerFollowUp::None, None)
         }
         ServerCommand::RetryTask { task } => {
-            (client.retry_task(task), ServerFollowUp::None, None)
+            let result = client.retry_task(task);
+            let follow_up = command_follow_up_run(task, &result);
+            (result, follow_up, None)
         }
         ServerCommand::RegenerateReport {
             task,
@@ -775,7 +803,19 @@ fn run_command(
             None,
         ),
         ServerCommand::GoalStart { goal } => {
-            (client.goal_start(goal), ServerFollowUp::None, None)
+            let result = client.goal_start(goal);
+            let follow_up = match &result {
+                Ok(response) => ServerFollowUp::GoalStarted {
+                    goal,
+                    joined: response
+                        .result
+                        .get("joined_existing")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                },
+                Err(_) => ServerFollowUp::None,
+            };
+            (result, follow_up, None)
         }
         ServerCommand::GoalPause { goal } => {
             (client.goal_pause(goal), ServerFollowUp::None, None)
@@ -1485,6 +1525,39 @@ impl crate::app::TaskApp {
         self.codex_status = format!("Managed by server · {}", discovery.codex.status);
     }
 
+    fn visible_live_run_for_task(&self, task: u64) -> Option<u64> {
+        self.store
+            .runs()
+            .iter()
+            .rev()
+            .find(|run| {
+                run.project_plan.is_none()
+                    && run.task_id == task
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .map(|run| run.id)
+    }
+
+    fn visible_live_run_for_goal(&self, goal: u64) -> Option<u64> {
+        self.store
+            .runs()
+            .iter()
+            .rev()
+            .find(|run| {
+                run.project_plan.is_none()
+                    && (run.task_id == goal
+                        || self.store.owning_research_goal(run.task_id) == Some(goal))
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .map(|run| run.id)
+    }
+
     fn poll_server_command_outcomes(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let Some(session) = self.server_attach.as_ref() else {
             return;
@@ -1506,6 +1579,26 @@ impl crate::app::TaskApp {
                         | ServerFollowUp::TopicCreated(_)
                         | ServerFollowUp::TopicCopied(_)
                         | ServerFollowUp::None => {}
+                        ServerFollowUp::RunStarted { task, run, joined } => {
+                            if joined {
+                                self.toast = "Joined the active run on the central server.".into();
+                                let run = self
+                                    .visible_live_run_for_task(task)
+                                    .or((run != 0).then_some(run));
+                                self.show_run_result = true;
+                                self.set_result_selection(Some(task), run);
+                                self.reveal_selected_run();
+                            }
+                        }
+                        ServerFollowUp::GoalStarted { goal, joined } => {
+                            if joined {
+                                self.toast = "Joined the active run on the central server.".into();
+                                let run = self.visible_live_run_for_goal(goal);
+                                self.show_run_result = true;
+                                self.set_result_selection(Some(goal), run);
+                                self.reveal_selected_run();
+                            }
+                        }
                     }
                 }
                 Err(error) => {
@@ -1533,6 +1626,18 @@ impl crate::app::TaskApp {
         let previous = self.store.clone();
         let mut next = previous.clone();
         apply_server_patch(&mut next, &patch);
+        let touched_runs: Vec<u64> = patch
+            .upserts
+            .iter()
+            .filter_map(|payload| match payload {
+                planning_core::persistence_journal::EntityPayload::Run(run) => Some(run.id),
+                _ => None,
+            })
+            .chain(patch.deletions.iter().filter_map(|key| match key {
+                planning_core::persistence_journal::EntityKey::Run(id) => Some(*id),
+                _ => None,
+            }))
+            .collect();
         let local = next.extract_automation_store();
         let mut merged = match Store::merge_local_automations(next, &local) {
             Ok(merged) => merged,
@@ -1557,8 +1662,16 @@ impl crate::app::TaskApp {
             self.last_saved = self.store.clone();
         }
         self.automation_ui.clear_store_caches();
+        // A finished or updated run changes task/step projections, collection
+        // rows and lazily loaded result bodies. Drop them immediately so the
+        // next frame reflects the server state without a restart.
+        self.collection_cache.borrow_mut().take();
         self.render_statuses.borrow_mut().clear();
         self.render_executions.borrow_mut().clear();
+        self.render_status_epoch.set(self.store.dirty_epoch());
+        for run_id in touched_runs {
+            self.run_body_state.remove(&run_id);
+        }
         self.reconcile_nav_after_store_change();
         if !self.automation_timer_armed {
             self.arm_automation_timer(_cx);
@@ -1602,6 +1715,8 @@ impl crate::app::TaskApp {
                             session.set_rev(rev);
                         }
                         this.automation_ui.clear_store_caches();
+                        this.collection_cache.borrow_mut().take();
+                        this.run_body_state.clear();
                         this.render_statuses.borrow_mut().clear();
                         this.render_executions.borrow_mut().clear();
                         this.reconcile_nav_after_store_change();
@@ -1862,5 +1977,63 @@ mod tests {
         assert_eq!(topic_name("  \nMarket thesis\nmore"), "Market thesis");
         assert_eq!(topic_name("   "), "Research");
         assert_eq!(topic_name(&"x".repeat(120)).chars().count(), 80);
+    }
+
+    #[test]
+    fn server_patch_updates_finished_run_and_step_state() {
+        use crate::domain::{Stage, Store};
+        use crate::goal_steps::StepState;
+        use planning_core::persistence_journal::EntityPayload;
+        use planning_core::server_protocol::StorePatched;
+
+        let mut store = Store::empty();
+        store.set_default_model("fixture/model".into());
+        store.project_at_mut(0).unwrap().directory = std::env::temp_dir().to_string_lossy().into();
+        let goal = store
+            .create_research_goal("Review".into(), "Analyze earnings".into(), 1)
+            .unwrap();
+        let steps = store
+            .apply_research_plan(
+                goal,
+                r#"{"tasks":[{"title":"Collect","instructions":"Find filings","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"Compare evidence","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"Summarize","kind":"advise","depends_on":[1]}]}"#,
+            )
+            .unwrap();
+        let step = steps[0];
+        let mut run = store.prepare_run(step).unwrap();
+        run.status = "Running".into();
+        let run_id = run.id;
+        store.push_run(run);
+        assert_eq!(store.step_state(step), StepState::Running);
+
+        let mut finished = store
+            .runs()
+            .iter()
+            .find(|run| run.id == run_id)
+            .cloned()
+            .unwrap();
+        finished.status = "Succeeded".into();
+        finished.output = "Verified evidence".into();
+        let mut task = store.task(step).cloned().unwrap();
+        task.stage = Stage::Done;
+        let patch = StorePatched {
+            server_rev: 2,
+            upserts: vec![EntityPayload::Run(finished), EntityPayload::Task(task)],
+            deletions: vec![],
+            meta: vec![],
+        };
+
+        apply_server_patch(&mut store, &patch);
+
+        assert_eq!(
+            store
+                .runs()
+                .iter()
+                .find(|run| run.id == run_id)
+                .unwrap()
+                .status,
+            "Succeeded"
+        );
+        assert_eq!(store.step_state(step), StepState::Done);
+        assert!(store.research_result(step).is_some());
     }
 }

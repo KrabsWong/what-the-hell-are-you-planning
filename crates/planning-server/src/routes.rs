@@ -406,8 +406,14 @@ async fn start_task(
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
     let mut engine = state.engine()?;
+    // Joining an in-flight attempt is a success, not a conflict. Report it so
+    // the client can show live-run feedback instead of an error toast.
+    let joined_existing =
+        engine.live_run_for_task(id).is_some() || engine.live_run_for_goal(id).is_some();
     let run_id = engine.start_task(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    Ok(Json(engine.command_response(
+        json!({ "run_id": run_id, "joined_existing": joined_existing }),
+    )))
 }
 
 async fn cancel_task(
@@ -424,8 +430,11 @@ async fn retry_task(
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
     let mut engine = state.engine()?;
+    let joined_existing = engine.live_run_for_task(id).is_some();
     let run_id = engine.retry_task(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "run_id": run_id }))))
+    Ok(Json(engine.command_response(
+        json!({ "run_id": run_id, "joined_existing": joined_existing }),
+    )))
 }
 
 #[derive(Deserialize, Default)]
@@ -481,8 +490,11 @@ async fn start_goal(
     Path(id): Path<u64>,
 ) -> Result<Json<CommandResponse>, ApiError> {
     let mut engine = state.engine()?;
+    let joined_existing = engine.live_run_for_goal(id).is_some();
     engine.start_goal(&state.hub, id)?;
-    Ok(Json(engine.command_response(json!({ "goal_id": id }))))
+    Ok(Json(engine.command_response(
+        json!({ "goal_id": id, "joined_existing": joined_existing }),
+    )))
 }
 
 async fn pause_goal(

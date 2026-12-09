@@ -34,6 +34,13 @@ impl TaskApp {
             }
         }
         if self.goal_busy(goal) {
+            if self.server_research_mode() {
+                return (
+                    "Running live…",
+                    false,
+                    "This goal is running on the central server. Open the live run to follow progress.",
+                );
+            }
             return (
                 "Running…",
                 true,
@@ -43,6 +50,13 @@ impl TaskApp {
         match self.store.goal_execution_state(goal) {
             crate::research::GoalExecutionState::Active { .. } => {
                 if !self.store.goal_is_active_topic_head(goal) {
+                    if self.server_research_mode() {
+                        return (
+                            "Queued live…",
+                            false,
+                            "Queued behind an earlier active goal on the central server.",
+                        );
+                    }
                     return (
                         "Queued",
                         true,
@@ -128,10 +142,79 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> gpui_kit::component::button::Button {
         let (title, disabled, hint) = self.goal_run_state(goal);
+        let watch_live = self.goal_watch_live(goal);
         button(element, title)
             .disabled(disabled)
             .tooltip(crate::i18n::tr_string(hint))
-            .on_click(cx.listener(move |a, _, _, cx| a.approve_and_run_research_topic(goal, cx)))
+            .on_click(cx.listener(move |a, _, _, cx| {
+                if watch_live {
+                    a.watch_live_goal(goal, cx);
+                } else {
+                    a.approve_and_run_research_topic(goal, cx);
+                }
+            }))
+    }
+
+    /// True when the goal already has live server work, so the primary action
+    /// should open the live run instead of submitting another start command.
+    pub(crate) fn goal_watch_live(&self, goal: u64) -> bool {
+        if !self.server_research_mode() {
+            return false;
+        }
+        if self.goal_busy(goal) {
+            return true;
+        }
+        !self.store.goal_is_active_topic_head(goal)
+            && matches!(
+                self.store.goal_execution_state(goal),
+                crate::research::GoalExecutionState::Active { .. }
+            )
+    }
+
+    /// Select and reveal the newest live run for a goal. The primary action
+    /// stays useful while another device owns execution instead of being a dead
+    /// disabled button.
+    pub(crate) fn watch_live_goal(&mut self, goal: u64, cx: &mut Context<Self>) {
+        let run = self
+            .store
+            .runs()
+            .iter()
+            .rev()
+            .find(|run| {
+                run.project_plan.is_none()
+                    && (run.task_id == goal
+                        || self.store.owning_research_goal(run.task_id) == Some(goal))
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .map(|run| run.id);
+        self.show_run_result = true;
+        self.set_result_selection(Some(goal), run);
+        self.reveal_selected_run();
+        cx.notify();
+    }
+
+    pub(crate) fn watch_live_step(&mut self, task: u64, cx: &mut Context<Self>) {
+        let run = self
+            .store
+            .runs()
+            .iter()
+            .rev()
+            .find(|run| {
+                run.project_plan.is_none()
+                    && run.task_id == task
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .map(|run| run.id);
+        self.show_run_result = true;
+        self.set_result_selection(Some(task), run);
+        self.reveal_selected_run();
+        cx.notify();
     }
     pub(crate) fn step_run_button(
         &self,
@@ -154,6 +237,7 @@ impl TaskApp {
         let pending = self.store.research_pending_approval(id);
         let checking = self.recovery_blocks_task(id);
         let active = self.task_running(id);
+        let watch_live = active && self.server_research_mode();
         let cancelled = task.stage == Stage::Cancelled;
         let mut missing_dependencies = Vec::new();
         let mut pending_body_runs = Vec::new();
@@ -190,12 +274,14 @@ impl TaskApp {
         let disabled = archived
             || pending
             || checking
-            || active
+            || (active && !watch_live)
             || cancelled
             || !missing_dependencies.is_empty()
             || !pending_body_runs.is_empty()
             || !self.storage_error.is_empty();
-        let label = if state == ExecutionStatus::Done {
+        let label = if watch_live {
+            "Watch live run"
+        } else if state == ExecutionStatus::Done {
             "Run again"
         } else if latest.is_some() {
             "Retry step"
@@ -210,6 +296,8 @@ impl TaskApp {
             "Confirm the previous session before starting a duplicate run."
         } else if cancelled {
             "Reopen this step before running it again."
+        } else if watch_live {
+            "This step is running on the central server. Open the live run output."
         } else if active {
             "This step is already running or queued."
         } else if !missing_dependencies.is_empty() {
@@ -227,7 +315,13 @@ impl TaskApp {
         action
             .disabled(disabled)
             .tooltip(crate::i18n::tr(tooltip))
-            .on_click(cx.listener(move |a, _, _, cx| a.start_run(id, cx)))
+            .on_click(cx.listener(move |a, _, _, cx| {
+                if watch_live {
+                    a.watch_live_step(id, cx);
+                } else {
+                    a.start_run(id, cx);
+                }
+            }))
     }
 
     pub(crate) fn step_recovery_actions(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {

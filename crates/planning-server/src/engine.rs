@@ -920,13 +920,25 @@ impl Engine {
                 .store
                 .ready_research_tasks(task_id)
                 .map_err(ApiError::invalid)?;
-            let step = ready
-                .into_iter()
-                .find(|step| !self.run_pending_for_task(*step))
-                .ok_or_else(|| {
-                    ApiError::conflict("No research step is ready. Finish its dependencies first.")
-                })?;
-            return self.dispatch_task_run(hub, step);
+            // Multi-device start: if a ready step is already queued or running,
+            // attach to that live attempt instead of rejecting the click.
+            if let Some(step) = ready
+                .iter()
+                .copied()
+                .find(|step| self.live_run_for_task(*step).is_none())
+            {
+                return self.dispatch_task_run(hub, step);
+            }
+            if let Some(run_id) = ready
+                .iter()
+                .find_map(|step| self.live_run_for_task(*step))
+                .or_else(|| self.live_run_for_goal(task_id))
+            {
+                return Ok(run_id);
+            }
+            return Err(ApiError::conflict(
+                "No research step is ready. Finish its dependencies first.",
+            ));
         }
         self.dispatch_task_run(hub, task_id)
     }
@@ -955,10 +967,11 @@ impl Engine {
     }
 
     pub fn retry_task(&mut self, hub: &EventsHub, task_id: u64) -> Result<u64, ApiError> {
-        if self.run_pending_for_task(task_id) {
-            return Err(ApiError::conflict(
-                "This task is already queued or running.",
-            ));
+        // A second device asking to retry a task that is already queued or
+        // running joins the live attempt. This makes Start/Retry idempotent
+        // across devices instead of surfacing a conflict toast.
+        if let Some(run_id) = self.live_run_for_task(task_id) {
+            return Ok(run_id);
         }
         let latest = self
             .store
@@ -1138,6 +1151,15 @@ impl Engine {
         self.store
             .ready_research_tasks(goal_id)
             .map_err(ApiError::invalid)?;
+        // Multi-device start: when this goal is already active with live work,
+        // attach to the running execution instead of resetting its queue slot.
+        if matches!(
+            self.store.goal_execution_state(goal_id),
+            GoalExecutionState::Active { .. }
+        ) && self.goal_busy(goal_id)
+        {
+            return Ok(());
+        }
         if !self.store.has_research_plan(goal_id) {
             return self.dispatch_task_run(hub, goal_id).map(|_| ());
         }
@@ -1220,10 +1242,8 @@ impl Engine {
     }
 
     fn dispatch_task_run(&mut self, hub: &EventsHub, task_id: u64) -> Result<u64, ApiError> {
-        if self.run_pending_for_task(task_id) {
-            return Err(ApiError::conflict(
-                "This task is already queued or running.",
-            ));
+        if let Some(run_id) = self.live_run_for_task(task_id) {
+            return Ok(run_id);
         }
         let mut run = self.store.prepare_run(task_id).map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
@@ -1287,6 +1307,56 @@ impl Engine {
                         "Queued" | "Running" | "Cancelling" | "Recovering"
                     )
                 })
+    }
+
+    /// The newest live (queued or running) attempt for one task. Multi-device
+    /// commands use this to attach to an in-flight run instead of starting a
+    /// duplicate attempt.
+    pub fn live_run_for_task(&self, task_id: u64) -> Option<u64> {
+        let stored = self
+            .store
+            .runs()
+            .iter()
+            .filter(|run| {
+                run.task_id == task_id
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .max_by_key(|run| run.id)
+            .map(|run| run.id);
+        stored
+            .or_else(|| {
+                self.active_runs
+                    .iter()
+                    .rev()
+                    .find(|active| self.task_of(active.id) == task_id)
+                    .map(|active| active.id)
+            })
+            .or_else(|| {
+                self.queued_runs
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| self.task_of(*id) == task_id)
+                    .map(|(id, _)| *id)
+            })
+    }
+
+    /// The newest live attempt owned by a research goal, including its steps.
+    pub fn live_run_for_goal(&self, goal_id: u64) -> Option<u64> {
+        self.store
+            .runs()
+            .iter()
+            .filter(|run| {
+                self.belongs_to_goal(run.task_id, goal_id)
+                    && matches!(
+                        run.status.as_str(),
+                        "Queued" | "Running" | "Cancelling" | "Recovering"
+                    )
+            })
+            .max_by_key(|run| run.id)
+            .map(|run| run.id)
     }
 
     fn run_pending_for_task(&self, task_id: u64) -> bool {

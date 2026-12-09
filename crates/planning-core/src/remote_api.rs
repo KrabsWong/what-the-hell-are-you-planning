@@ -24,6 +24,10 @@ pub struct BootstrapWireRow {
     #[serde(default)]
     pub key: String,
     #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub snapshot_hash: String,
+    #[serde(default)]
     pub has_body: Option<Value>,
 }
 
@@ -44,6 +48,8 @@ pub struct BootstrapWire {
     pub policies: Vec<BootstrapWireRow>,
     #[serde(default)]
     pub automations: Vec<BootstrapWireRow>,
+    #[serde(default)]
+    pub occurrence_snapshots: Vec<BootstrapWireRow>,
     #[serde(default)]
     pub automation_occurrences: Vec<BootstrapWireRow>,
     #[serde(default)]

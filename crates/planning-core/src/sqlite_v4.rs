@@ -1322,9 +1322,30 @@ pub fn store_from_bootstrap_wire(
         automations.push(serde_json::from_str(&row.payload).map_err(|e| e.to_string())?);
     }
 
+    let snapshots: std::collections::HashMap<&str, &str> = wire
+        .occurrence_snapshots
+        .iter()
+        .filter(|row| !row.hash.is_empty())
+        .map(|row| (row.hash.as_str(), row.payload.as_str()))
+        .collect();
+
     let mut occurrences = Vec::with_capacity(wire.automation_occurrences.len());
     for row in sorted_wire_rows(&wire.automation_occurrences) {
-        occurrences.push(serde_json::from_str(&row.payload).map_err(|e| e.to_string())?);
+        if let Ok(occ) = serde_json::from_str::<AutomationOccurrence>(&row.payload) {
+            occurrences.push(occ);
+        } else {
+            let mut value: Value =
+                serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+            if value.get("snapshot").is_none()
+                && !row.snapshot_hash.is_empty()
+                && let Some(snap_payload) = snapshots.get(row.snapshot_hash.as_str())
+            {
+                value["snapshot"] =
+                    serde_json::from_str(snap_payload).map_err(|e| e.to_string())?;
+            }
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            occurrences.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
     }
 
     let mut runs = Vec::with_capacity(wire.runs.len());
@@ -1575,13 +1596,38 @@ pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
         automations.push(serde_json::from_str(payload).map_err(|e| e.to_string())?);
     }
 
+    let mut snapshots = std::collections::HashMap::new();
+    if let Some(rows) = bootstrap.get("occurrence_snapshots").and_then(Value::as_array) {
+        for row in rows {
+            if let (Some(hash), Some(payload)) = (
+                row.get("hash").and_then(Value::as_str),
+                row.get("payload").and_then(Value::as_str),
+            ) {
+                snapshots.insert(hash, payload);
+            }
+        }
+    }
+
     let mut occurrences = Vec::new();
     for row in sorted_payloads(bootstrap, "automation_occurrences")? {
         let payload = row
             .get("payload")
             .and_then(Value::as_str)
             .ok_or("remote automation_occurrences row is missing payload")?;
-        occurrences.push(serde_json::from_str(payload).map_err(|e| e.to_string())?);
+        if let Ok(occ) = serde_json::from_str::<AutomationOccurrence>(payload) {
+            occurrences.push(occ);
+        } else {
+            let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+            if value.get("snapshot").is_none()
+                && let Some(snap_hash) = row.get("snapshot_hash").and_then(Value::as_str)
+                && let Some(snap_payload) = snapshots.get(snap_hash)
+            {
+                value["snapshot"] =
+                    serde_json::from_str(snap_payload).map_err(|e| e.to_string())?;
+            }
+            crate::domain::normalize_legacy_stage_value(&mut value);
+            occurrences.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+        }
     }
 
     let mut runs = Vec::new();

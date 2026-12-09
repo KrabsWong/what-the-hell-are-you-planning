@@ -4,17 +4,20 @@
 //! back through [`RemoteStorage`], so the server process is a stateless compute
 //! node with a bounded local attachment cache.
 
-use crate::config::ServerConfig;
+use crate::{bootstrap, config::ServerConfig};
 use planning_core::{
-    domain::{Store, REMOTE_ID_EPOCH_MS},
+    domain::{REMOTE_ID_EPOCH_MS, Store},
     persistence_journal::{CommitSink, StagedGroup},
     remote_api::RemoteApi,
     remote_config::{MODE_SERVER, RemoteConfig},
     remote_storage::{RemoteRuntime, RemoteStorage},
+    sqlite_v4::store_from_bootstrap_json,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,6 +27,64 @@ use std::{
 /// remote-sync Worker deduplicates by `(device_id, client_gen)`, so replaying
 /// the same group after an ambiguous network failure is safe.
 const CLOUDFLARE_COMMIT_ATTEMPTS: u32 = 3;
+
+/// Local warm snapshot written after hydration and every successful commit so a
+/// restarted server can replay incremental changes instead of refetching the
+/// whole workspace.
+const SNAPSHOT_FILE: &str = "server-snapshot.json";
+
+#[derive(Serialize, Deserialize)]
+struct ServerSnapshot {
+    server_rev: u64,
+    store: Store,
+}
+
+pub fn snapshot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("cache").join(SNAPSHOT_FILE)
+}
+
+/// Load the persisted warm snapshot, if it exists and deserializes cleanly.
+pub fn read_server_snapshot(data_dir: &Path) -> Option<(u64, Store)> {
+    let path = snapshot_path(data_dir);
+    let bytes = std::fs::read(&path).ok()?;
+    let snapshot: ServerSnapshot = serde_json::from_slice(&bytes).ok()?;
+    Some((snapshot.server_rev, snapshot.store))
+}
+
+/// Atomically persist the warm snapshot through a temporary file and rename.
+pub fn write_server_snapshot(
+    data_dir: &Path,
+    server_rev: u64,
+    store: &Store,
+) -> Result<(), String> {
+    let cache = data_dir.join("cache");
+    std::fs::create_dir_all(&cache)
+        .map_err(|error| format!("Cannot create snapshot directory: {error}"))?;
+    let target = snapshot_path(data_dir);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(1);
+    let temporary = cache.join(format!(
+        ".{SNAPSHOT_FILE}.{}.{nonce}.tmp",
+        std::process::id()
+    ));
+    let snapshot = ServerSnapshot {
+        server_rev,
+        store: store.clone(),
+    };
+    let payload = serde_json::to_vec(&snapshot)
+        .map_err(|error| format!("Cannot encode server snapshot: {error}"))?;
+    if let Err(error) = std::fs::write(&temporary, &payload) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Cannot write server snapshot: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&temporary, &target) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Cannot install server snapshot: {error}"));
+    }
+    Ok(())
+}
 
 /// Run a blocking remote-sync call on a plain OS thread when the caller is
 /// inside a Tokio runtime. `reqwest::blocking` builds a temporary shell runtime
@@ -57,7 +118,7 @@ pub struct Persistence(CloudflarePersistence);
 enum WorkerTask {
     Commit {
         group: StagedGroup,
-        reply: mpsc::SyncSender<Result<(), String>>,
+        reply: mpsc::SyncSender<Result<u64, String>>,
     },
     Body {
         run_id: u64,
@@ -72,9 +133,9 @@ pub struct CloudflarePersistence {
 }
 
 impl Persistence {
-    /// Commit one atomic group. Returns the local journal generation only for
-    /// diagnostics; [`crate::engine::Engine`] owns the broadcast revision.
-    pub fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
+    /// Commit one atomic group and return the authoritative Cloudflare D1
+    /// revision assigned by the remote-sync Worker.
+    pub fn commit(&mut self, group: &StagedGroup) -> Result<u64, String> {
         self.0.commit(group)
     }
 
@@ -104,7 +165,9 @@ impl CloudflarePersistence {
                             let result = match api.run_body(run_id) {
                                 Ok(value) => Ok(run_body_value(&value)),
                                 Err(error) if error.status == Some(404) => Ok(None),
-                                Err(error) => Err(format!("Cannot read Cloudflare run body: {error}")),
+                                Err(error) => {
+                                    Err(format!("Cannot read Cloudflare run body: {error}"))
+                                }
                             };
                             let _ = reply.send(result);
                         }
@@ -119,7 +182,7 @@ impl CloudflarePersistence {
         }
     }
 
-    fn commit(&mut self, group: &StagedGroup) -> Result<(), String> {
+    fn commit(&mut self, group: &StagedGroup) -> Result<u64, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(WorkerTask::Commit {
@@ -130,8 +193,8 @@ impl CloudflarePersistence {
         let result = reply_rx
             .recv()
             .map_err(|_| "Cloudflare persistence worker dropped reply".to_string())?;
-        if result.is_ok() {
-            self.durable_rev = group.generation();
+        if let Ok(server_rev) = result {
+            self.durable_rev = server_rev;
         }
         result
     }
@@ -150,11 +213,11 @@ impl CloudflarePersistence {
     }
 }
 
-fn commit_with_retry(storage: &mut RemoteStorage, group: &StagedGroup) -> Result<(), String> {
+fn commit_with_retry(storage: &mut RemoteStorage, group: &StagedGroup) -> Result<u64, String> {
     let mut attempt = 1u32;
     loop {
         match storage.commit(group) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(storage.server_rev()),
             Err(error) if attempt < CLOUDFLARE_COMMIT_ATTEMPTS => {
                 tracing::warn!(
                     attempt,
@@ -193,10 +256,7 @@ fn boot_cloudflare(config: &ServerConfig, data_dir: &Path) -> Result<BootedStora
     run_blocking(|| boot_cloudflare_remote(config, data_dir))
 }
 
-fn boot_cloudflare_remote(
-    config: &ServerConfig,
-    data_dir: &Path,
-) -> Result<BootedStorage, String> {
+fn boot_cloudflare_remote(config: &ServerConfig, data_dir: &Path) -> Result<BootedStorage, String> {
     let remote_config = RemoteConfig {
         api_base_url: config.cloudflare.api_base_url.clone(),
         auth_token: config.cloudflare.auth_token()?,
@@ -215,11 +275,22 @@ fn boot_cloudflare_remote(
         data_dir.to_path_buf(),
         random_incarnation(),
     );
-    let (rev, store, meta_cache) = runtime
-        .hydrate_from_server()
-        .map_err(|error| format!("Cannot hydrate Cloudflare workspace: {error}"))?;
+    let (rev, store, meta_cache) = match hydrate_warm_snapshot(
+        data_dir,
+        &api,
+        config.cloudflare.device_id,
+        REMOTE_ID_EPOCH_MS,
+    ) {
+        Some(hydrated) => hydrated,
+        None => runtime
+            .hydrate_from_server()
+            .map_err(|error| format!("Cannot hydrate Cloudflare workspace: {error}"))?,
+    };
     runtime.meta_cache = meta_cache;
     runtime.set_rev(rev);
+    if let Err(error) = write_server_snapshot(data_dir, rev, &store) {
+        tracing::warn!(%error, "cannot write warm server snapshot");
+    }
     let workspace = runtime.workspace;
     let storage = RemoteStorage::new(&runtime);
     Ok(BootedStorage {
@@ -230,18 +301,248 @@ fn boot_cloudflare_remote(
     })
 }
 
+/// Reuse the warm snapshot and replay `/v1/changes` from its revision. Returns
+/// `None` whenever the cache is missing, unreadable, or the Worker asks for a
+/// full refresh, so the caller falls back to a complete bootstrap.
+fn hydrate_warm_snapshot(
+    data_dir: &Path,
+    api: &RemoteApi,
+    device_id: u32,
+    id_epoch_ms: u64,
+) -> Option<(u64, Store, BTreeMap<String, Value>)> {
+    let (cached_rev, store) = read_server_snapshot(data_dir)?;
+    let changes = match api.changes(cached_rev) {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::warn!(cached_rev, %error, "warm snapshot changes request failed; refreshing");
+            return None;
+        }
+    };
+    if changes
+        .get("full_refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let server_rev = changes.get("server_rev").and_then(Value::as_u64)?;
+    if server_rev < cached_rev {
+        return None;
+    }
+    match apply_incremental_changes(&store, &changes, device_id, id_epoch_ms) {
+        Ok((store, meta_cache)) => Some((server_rev, store, meta_cache)),
+        Err(error) => {
+            tracing::warn!(%error, "cannot apply incremental changes; refreshing");
+            None
+        }
+    }
+}
+
+/// Merge `/v1/changes` entities and deletions into the cached store projection.
+/// The projection is decoded through the same bootstrap decoder used by a full
+/// hydrate, so both paths produce identical domain state.
+fn apply_incremental_changes(
+    store: &Store,
+    changes: &Value,
+    device_id: u32,
+    id_epoch_ms: u64,
+) -> Result<(Store, BTreeMap<String, Value>), String> {
+    let mut snapshot = bootstrap::snapshot_json(store);
+    let mut bodies = Vec::new();
+    for entity in changes
+        .get("entities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let table = entity
+            .get("table")
+            .and_then(Value::as_str)
+            .ok_or("remote change entity is missing a table")?;
+        let row = entity
+            .get("row")
+            .cloned()
+            .ok_or("remote change entity is missing a row")?;
+        match table {
+            "run_bodies" => bodies.push(row),
+            "automations" | "occurrence_snapshots" | "automation_occurrences" => {}
+            _ => merge_snapshot_row(&mut snapshot, table, row)?,
+        }
+    }
+    for deletion in changes
+        .get("deleted_keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let table = deletion
+            .get("table")
+            .and_then(Value::as_str)
+            .ok_or("remote change deletion is missing a table")?;
+        let key = deletion
+            .get("key")
+            .ok_or("remote change deletion is missing a key")?;
+        remove_snapshot_row(&mut snapshot, table, key)?;
+    }
+
+    let preserved_outputs: BTreeMap<u64, String> = store
+        .runs()
+        .iter()
+        .filter(|run| !run.output.is_empty())
+        .map(|run| (run.id, run.output.clone()))
+        .collect();
+
+    let mut store = store_from_bootstrap_json(&snapshot)?;
+    store.strip_automation_data();
+    planning_core::persistence_live::normalize_loaded(&mut store)?;
+    let mut store = store.into_durably_saved();
+    store.set_remote_device_id(device_id, id_epoch_ms);
+    for (run_id, output) in preserved_outputs {
+        if let Some(run) = store.run_mut(run_id) {
+            run.output = output;
+        }
+    }
+    for row in bodies {
+        let Some(run_id) = row.get("run_id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(body) = row.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(run) = store.run_mut(run_id) {
+            run.output = body.to_owned();
+        }
+    }
+    let meta_cache = meta_cache_from_snapshot(&snapshot);
+    Ok((store, meta_cache))
+}
+
+fn snapshot_rows_mut<'a>(
+    snapshot: &'a mut Value,
+    table: &str,
+) -> Result<&'a mut Vec<Value>, String> {
+    let object = snapshot
+        .as_object_mut()
+        .ok_or("cached server snapshot is not an object")?;
+    let entry = object
+        .entry(table.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    entry
+        .as_array_mut()
+        .ok_or_else(|| format!("cached server snapshot table {table} is not an array"))
+}
+
+fn row_token(table: &str, row: &Value) -> Option<String> {
+    match table {
+        "meta" => row.get("key").and_then(Value::as_str).map(str::to_owned),
+        "policies" => row
+            .get("stage")
+            .and_then(Value::as_u64)
+            .map(|v| v.to_string()),
+        "publications" => row.get("id").and_then(Value::as_str).map(str::to_owned),
+        "notification_jobs" => row.get("id").and_then(Value::as_str).map(str::to_owned),
+        _ => row.get("id").and_then(Value::as_u64).map(|v| v.to_string()),
+    }
+}
+
+fn deletion_token(table: &str, key: &Value) -> Option<String> {
+    match table {
+        "meta" | "publications" | "notification_jobs" => key.as_str().map(str::to_owned),
+        _ => key.as_u64().map(|v| v.to_string()),
+    }
+}
+
+fn merge_snapshot_row(snapshot: &mut Value, table: &str, mut row: Value) -> Result<(), String> {
+    let token =
+        row_token(table, &row).ok_or_else(|| format!("{table} change has no primary key"))?;
+    let rows = snapshot_rows_mut(snapshot, table)?;
+    if let Some(existing) = rows
+        .iter_mut()
+        .find(|candidate| row_token(table, candidate).as_deref() == Some(token.as_str()))
+    {
+        if row.get("position").is_none()
+            && let Some(position) = existing.get("position")
+        {
+            row["position"] = position.clone();
+        }
+        *existing = row;
+        return Ok(());
+    }
+    if row.get("position").is_none() {
+        let next = rows
+            .iter()
+            .filter_map(|candidate| candidate.get("position").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        row["position"] = Value::from(next);
+    }
+    rows.push(row);
+    Ok(())
+}
+
+fn remove_snapshot_row(snapshot: &mut Value, table: &str, key: &Value) -> Result<(), String> {
+    if matches!(
+        table,
+        "automations"
+            | "occurrence_snapshots"
+            | "automation_occurrences"
+            | "run_bodies"
+            | "server_meta"
+    ) {
+        return Ok(());
+    }
+    let Some(token) = deletion_token(table, key) else {
+        return Ok(());
+    };
+    let rows = snapshot_rows_mut(snapshot, table)?;
+    rows.retain(|candidate| row_token(table, candidate).as_deref() != Some(token.as_str()));
+    Ok(())
+}
+
+fn meta_cache_from_snapshot(snapshot: &Value) -> BTreeMap<String, Value> {
+    let mut cache = BTreeMap::new();
+    let Some(rows) = snapshot.get("meta").and_then(Value::as_array) else {
+        return cache;
+    };
+    for row in rows {
+        let Some(key) = row.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            key,
+            "topics"
+                | "research_requests"
+                | "publications"
+                | "appearance"
+                | "liquid_glass"
+                | "interface_language"
+                | "last_active_project"
+        ) {
+            continue;
+        }
+        let Some(payload) = row.get("payload").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str(payload) {
+            cache.insert(key.to_owned(), value);
+        }
+    }
+    cache
+}
+
 fn random_incarnation() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(1);
-    ((nanos ^ (u64::from(std::process::id()) << 32) ^ 0x43_4C_4F_55_44) & (i64::MAX as u64))
-        .max(1)
+    ((nanos ^ (u64::from(std::process::id()) << 32) ^ 0x43_4C_4F_55_44) & (i64::MAX as u64)).max(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use planning_core::domain::{Project, ProjectKind};
     use serde_json::json;
 
     #[test]
@@ -260,5 +561,62 @@ mod tests {
     #[test]
     fn random_incarnation_is_never_zero() {
         assert_ne!(random_incarnation(), 0);
+    }
+
+    #[test]
+    fn warm_snapshot_round_trips_revision_and_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::empty();
+        store.set_default_model("fixture/model".into());
+        write_server_snapshot(directory.path(), 42, &store).unwrap();
+
+        let (rev, loaded) = read_server_snapshot(directory.path()).expect("warm snapshot");
+        assert_eq!(rev, 42);
+        assert_eq!(loaded.default_model(), "fixture/model");
+        assert!(!loaded.has_tracked_changes());
+    }
+
+    fn project_row(id: u64) -> Value {
+        let project = Project {
+            id,
+            name: format!("Project {id}"),
+            key: "RESEARCH".into(),
+            directory: format!("/tmp/project-{id}"),
+            research_brief: String::new(),
+            kind: ProjectKind::User,
+        };
+        json!({
+            "position": id,
+            "id": id,
+            "kind": "user",
+            "payload": serde_json::to_string(&project).unwrap(),
+        })
+    }
+
+    #[test]
+    fn incremental_changes_merge_and_delete_entities() {
+        let store = Store::empty();
+        let changes = json!({
+            "server_rev": 9,
+            "full_refresh": false,
+            "entities": [{
+                "table": "projects",
+                "row": project_row(7),
+            }],
+            "deleted_keys": [],
+        });
+        let (loaded, _) =
+            apply_incremental_changes(&store, &changes, 1, REMOTE_ID_EPOCH_MS).unwrap();
+        assert!(loaded.project(7).is_some());
+
+        let deletion = json!({
+            "server_rev": 10,
+            "full_refresh": false,
+            "entities": [],
+            "deleted_keys": [{ "table": "projects", "key": 7 }],
+        });
+        let (loaded, _) =
+            apply_incremental_changes(&loaded, &deletion, 1, REMOTE_ID_EPOCH_MS).unwrap();
+        assert!(loaded.project(7).is_none());
     }
 }

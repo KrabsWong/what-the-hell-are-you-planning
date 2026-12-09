@@ -164,13 +164,19 @@ impl EventsHub {
         }
     }
 
+    /// Drop buffered state only after a run has finished so its sequence
+    /// numbers stay monotonic across intermediate flushes.
+    pub fn finish_run_text(&self, run_id: u64) {
+        let mut pending = self.text.lock().expect("text throttle poisoned");
+        pending.remove(&run_id);
+    }
+
     pub fn flush_text(&self) {
         let mut pending = self.text.lock().expect("text throttle poisoned");
         let now = Instant::now();
         for (run_id, entry) in pending.iter_mut() {
             Self::flush_entry(&self.tx, *run_id, entry, now);
         }
-        pending.retain(|_, entry| !entry.buffer.is_empty());
     }
 
     pub fn diagnostic(&self, run_id: u64, line: &str) {
@@ -193,5 +199,44 @@ impl EventsHub {
 
     pub fn agent_discovery(&self, discovery: AgentDiscovery) {
         let _ = self.tx.send(ServerEvent::AgentDiscoveryUpdated(discovery));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use planning_core::server_protocol::ServerEvent;
+
+    fn text_sequences(receiver: &mut broadcast::Receiver<ServerEvent>) -> Vec<u64> {
+        let mut sequences = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(ServerEvent::RunTextDelta(delta)) => sequences.push(delta.seq),
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            }
+        }
+        sequences
+    }
+
+    #[test]
+    fn text_sequence_survives_intermediate_flushes() {
+        let hub = EventsHub::new();
+        let mut receiver = hub.subscribe();
+
+        hub.stream_text(7, 3, "first");
+        // Flushing an empty buffer must not drop the run's sequence state.
+        hub.flush_text();
+        hub.stream_text(7, 3, "second");
+        hub.flush_run_text(7);
+
+        assert_eq!(text_sequences(&mut receiver), vec![1, 2]);
+
+        // Only finishing the run resets the sequence.
+        hub.finish_run_text(7);
+        hub.stream_text(7, 3, "next run");
+        assert_eq!(text_sequences(&mut receiver), vec![1]);
     }
 }

@@ -475,6 +475,11 @@ impl RemoteStorage {
         }
     }
 
+    /// The authoritative remote revision last accepted by the Worker.
+    pub fn server_rev(&self) -> u64 {
+        self.rev.load(Ordering::Relaxed)
+    }
+
     pub fn attach_local_automations(
         &mut self,
         database: crate::sqlite_v4::SqliteV4,

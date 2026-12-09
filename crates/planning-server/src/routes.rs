@@ -43,6 +43,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/runs/{id}/body", get(run_body))
+        .route("/v1/runs/{id}/cancel", post(cancel_run))
         .route(
             "/v1/attachments/{sha256}",
             get(download_attachment)
@@ -61,12 +62,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/topics/{id}/refine", post(refine_topic))
         .route("/v1/topics/{id}/confirm-plan", post(confirm_plan))
         .route("/v1/topics/{id}/approve-goals", post(approve_goals))
+        .route("/v1/topics/{id}/publish", post(publish_topic))
         .route("/v1/tasks/{id}/start", post(start_task))
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/v1/tasks/{id}/retry", post(retry_task))
         .route("/v1/tasks/{id}/regenerate-report", post(regenerate_report))
         .route("/v1/tasks/{id}/materials/add", post(add_task_materials))
-        .route("/v1/tasks/{id}/materials/remove", post(remove_task_material))
+        .route(
+            "/v1/tasks/{id}/materials/remove",
+            post(remove_task_material),
+        )
         .route("/v1/goals/{id}/start", post(start_goal))
         .route("/v1/goals/{id}/pause", post(pause_goal))
         .route("/v1/goals/{id}/stop", post(stop_goal))
@@ -189,6 +194,15 @@ async fn run_body(
     Ok(Json(
         serde_json::to_value(response).map_err(|error| ApiError::internal(error.to_string()))?,
     ))
+}
+
+async fn cancel_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let mut engine = state.engine()?;
+    engine.cancel_run(&state.hub, id)?;
+    Ok(Json(engine.command_response(json!({ "run_id": id }))))
 }
 
 async fn head_attachment(
@@ -528,14 +542,43 @@ async fn publish(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandResponse>, ApiError> {
-    let mut engine = state.engine()?;
-    let publication = engine.publication_for_retry(&state.hub, &id)?;
-    drop(engine);
+    let publication = {
+        let mut engine = state.engine()?;
+        engine.publication_for_retry(&state.hub, &id)?
+    };
+    spawn_publisher(&state, publication)?;
+    let engine = state.engine()?;
+    Ok(Json(
+        engine.command_response(json!({ "publication_id": id })),
+    ))
+}
+
+async fn publish_topic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let publication = {
+        let mut engine = state.engine()?;
+        engine.publish_topic(&state.hub, id)?
+    };
+    let publication_id = publication.id.clone();
+    spawn_publisher(&state, publication)?;
+    let engine = state.engine()?;
+    Ok(Json(engine.command_response(json!({
+        "topic_id": id,
+        "publication_id": publication_id,
+    }))))
+}
+
+fn spawn_publisher(
+    state: &Arc<AppState>,
+    publication: planning_core::report_publish::Publication,
+) -> Result<(), ApiError> {
+    let publication_id = publication.id.clone();
     let state_for_thread = state.clone();
     let hub = state.hub.clone();
-    let publication_id = id.clone();
     std::thread::Builder::new()
-        .name(format!("publish-{id}"))
+        .name(format!("publish-{publication_id}"))
         .spawn(move || {
             let (tx, _rx) = std::sync::mpsc::channel();
             let outcome = agent_runtime::report_publish::publish(
@@ -548,10 +591,7 @@ async fn publish(
             }
         })
         .map_err(|error| ApiError::internal(format!("Cannot start publisher: {error}")))?;
-    let engine = state.engine()?;
-    Ok(Json(
-        engine.command_response(json!({ "publication_id": id })),
-    ))
+    Ok(())
 }
 
 async fn retry_notification(
@@ -643,7 +683,8 @@ async fn events(
         {
             let live = state.hub.subscribe();
             let replay = state.hub.replay_since(query.since_rev);
-            return ws.on_upgrade(move |socket| websocket_loop(socket, replay, live));
+            let hub = state.hub.clone();
+            return ws.on_upgrade(move |socket| websocket_loop(socket, replay, live, hub));
         }
     }
     sse_response(&state.hub, query.since_rev)
@@ -653,6 +694,7 @@ async fn websocket_loop(
     socket: WebSocket,
     replay: Vec<planning_core::server_protocol::ServerEvent>,
     mut live: tokio::sync::broadcast::Receiver<planning_core::server_protocol::ServerEvent>,
+    hub: Arc<EventsHub>,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let mut last_rev = replay
@@ -676,18 +718,37 @@ async fn websocket_loop(
     loop {
         tokio::select! {
             event = live.recv() => {
-                let Ok(event) = event else { break };
-                if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event
-                    && patch.server_rev <= last_rev
-                {
-                    continue;
-                }
-                if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event {
-                    last_rev = patch.server_rev;
-                }
-                let Ok(text) = serde_json::to_string(&event) else { continue };
-                if sender.send(Message::Text(text.into())).await.is_err() {
-                    break;
+                match event {
+                    Ok(event) => {
+                        if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event
+                            && patch.server_rev <= last_rev
+                        {
+                            continue;
+                        }
+                        if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event {
+                            last_rev = patch.server_rev;
+                        }
+                        let Ok(text) = serde_json::to_string(&event) else { continue };
+                        if sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let server_rev = hub.current_rev();
+                        if server_rev <= last_rev {
+                            continue;
+                        }
+                        last_rev = server_rev;
+                        let snapshot = planning_core::server_protocol::ServerEvent::SnapshotRequired {
+                            server_rev,
+                            reason: "Live events were dropped; reload the snapshot.".into(),
+                        };
+                        let Ok(text) = serde_json::to_string(&snapshot) else { continue };
+                        if sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             incoming = receiver.next() => {
@@ -707,8 +768,19 @@ async fn websocket_loop(
 fn sse_response(hub: &Arc<EventsHub>, since_rev: u64) -> Response {
     let live = hub.subscribe();
     let replay = hub.replay_since(since_rev);
+    let hub = hub.clone();
     let (tx, rx) = mpsc::channel::<planning_core::server_protocol::ServerEvent>(256);
     tokio::spawn(async move {
+        let mut last_rev = replay
+            .iter()
+            .filter_map(|event| match event {
+                planning_core::server_protocol::ServerEvent::StorePatched(patch) => {
+                    Some(patch.server_rev)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         for event in replay {
             if tx.send(event).await.is_err() {
                 return;
@@ -718,11 +790,31 @@ fn sse_response(hub: &Arc<EventsHub>, since_rev: u64) -> Response {
         loop {
             match live.recv().await {
                 Ok(event) => {
+                    if let planning_core::server_protocol::ServerEvent::StorePatched(patch) = &event
+                    {
+                        if patch.server_rev <= last_rev {
+                            continue;
+                        }
+                        last_rev = patch.server_rev;
+                    }
                     if tx.send(event).await.is_err() {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let server_rev = hub.current_rev();
+                    if server_rev <= last_rev {
+                        continue;
+                    }
+                    last_rev = server_rev;
+                    let snapshot = planning_core::server_protocol::ServerEvent::SnapshotRequired {
+                        server_rev,
+                        reason: "Live events were dropped; reload the snapshot.".into(),
+                    };
+                    if tx.send(snapshot).await.is_err() {
+                        break;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

@@ -182,8 +182,13 @@ impl CloudflareAttachments {
 
     fn fetch_remote(&self, sha: &str) -> Result<Vec<u8>, ApiError> {
         let api = &self.api;
-        let bytes = run_blocking(move || api.attachment_get(sha))
-            .map_err(|error| ApiError::internal(format!("Cannot download attachment: {error}")))?;
+        let bytes = run_blocking(move || api.attachment_get(sha)).map_err(|error| {
+            if error.status == Some(404) {
+                ApiError::not_found("Attachment not found.")
+            } else {
+                ApiError::internal(format!("Cannot download attachment: {error}"))
+            }
+        })?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(ApiError::conflict("Attachment exceeds the size limit."));
         }

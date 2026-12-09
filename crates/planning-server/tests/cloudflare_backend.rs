@@ -15,10 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use planning_server::{
-    ServerConfig, ServerRuntime,
-    config::CloudflareConfig,
-};
+use planning_server::{ServerConfig, ServerRuntime, config::CloudflareConfig};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -120,6 +117,8 @@ struct Inner {
     meta: BTreeMap<String, String>,
     attachments: HashMap<String, Vec<u8>>,
     run_bodies: BTreeMap<u64, String>,
+    bootstrap_calls: u64,
+    changes_calls: u64,
 }
 
 #[derive(Clone)]
@@ -196,6 +195,7 @@ impl Drop for MockCloudflare {
 fn mock_router(state: MockState) -> Router {
     Router::new()
         .route("/v1/bootstrap", get(mock_bootstrap))
+        .route("/v1/changes", get(mock_changes))
         .route("/v1/commit", post(mock_commit))
         .route("/v1/runs/{id}/body", get(mock_run_body))
         .route(
@@ -226,7 +226,8 @@ async fn mock_auth(
 }
 
 async fn mock_bootstrap(State(state): State<MockState>) -> Json<Value> {
-    let inner = state.lock();
+    let mut inner = state.lock();
+    inner.bootstrap_calls += 1;
     let mut body = serde_json::Map::new();
     body.insert("server_rev".into(), json!(inner.rev));
     let meta: Vec<Value> = inner
@@ -247,10 +248,44 @@ async fn mock_bootstrap(State(state): State<MockState>) -> Json<Value> {
     Json(Value::Object(body))
 }
 
-async fn mock_commit(
-    State(state): State<MockState>,
-    Json(body): Json<Value>,
-) -> Response {
+/// Return every stored row as an upsert. Idempotent enough for a warm cache
+/// replay, and it exercises the same merge path as a real incremental feed.
+async fn mock_changes(State(state): State<MockState>) -> Json<Value> {
+    let mut inner = state.lock();
+    inner.changes_calls += 1;
+    let mut entities: Vec<Value> = inner
+        .meta
+        .iter()
+        .map(|(key, payload)| {
+            json!({
+                "table": "meta",
+                "row": { "key": key, "payload": payload, "rev": 0 },
+            })
+        })
+        .collect();
+    for table in TABLES {
+        if let Some(rows) = inner.tables.get(table) {
+            for row in rows.values() {
+                entities.push(json!({ "table": table, "row": row }));
+            }
+        }
+    }
+    for (run_id, body) in &inner.run_bodies {
+        entities.push(json!({
+            "table": "run_bodies",
+            "row": { "run_id": run_id, "body": body },
+        }));
+    }
+    Json(json!({
+        "server_rev": inner.rev,
+        "full_refresh": false,
+        "commits": [],
+        "entities": entities,
+        "deleted_keys": [],
+    }))
+}
+
+async fn mock_commit(State(state): State<MockState>, Json(body): Json<Value>) -> Response {
     let device_id = body
         .get("device_id")
         .and_then(Value::as_u64)
@@ -261,7 +296,11 @@ async fn mock_commit(
     let (Some(device_id), Some(client_gen), Some(expected_rev)) =
         (device_id, client_gen, expected_rev)
     else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid commit" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid commit" })),
+        )
+            .into_response();
     };
     let mut inner = state.lock();
     if let Some(rev) = inner.commits.get(&(device_id, client_gen)) {
@@ -285,9 +324,15 @@ async fn mock_commit(
         .cloned()
         .unwrap_or_default()
     {
-        let table = change.get("table").and_then(Value::as_str).unwrap_or_default();
+        let table = change
+            .get("table")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(row) = change.get("row").cloned() else {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing row" })))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "missing row" })),
+            )
                 .into_response();
         };
         let Some(key) = primary_key(table, &row) else {
@@ -299,7 +344,11 @@ async fn mock_commit(
         };
         if table == "run_bodies" {
             let run_id = row.get("run_id").and_then(Value::as_u64).unwrap_or(0);
-            let text = row.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+            let text = row
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             inner.run_bodies.insert(run_id, text);
             continue;
         }
@@ -337,7 +386,10 @@ async fn mock_commit(
         .unwrap_or_default()
     {
         let key = entry.get("key").and_then(Value::as_str).unwrap_or_default();
-        let payload = entry.get("payload").and_then(Value::as_str).unwrap_or_default();
+        let payload = entry
+            .get("payload")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if key.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
@@ -358,10 +410,7 @@ fn primary_key(table: &str, row: &Value) -> Option<String> {
             .get("stage")
             .and_then(Value::as_u64)
             .map(|value| value.to_string()),
-        "occurrence_snapshots" => row
-            .get("hash")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        "occurrence_snapshots" => row.get("hash").and_then(Value::as_str).map(str::to_owned),
         "run_bodies" => row
             .get("run_id")
             .and_then(Value::as_u64)
@@ -382,10 +431,7 @@ fn deletion_key(value: &Value) -> String {
     }
 }
 
-async fn mock_run_body(
-    State(state): State<MockState>,
-    Path(id): Path<u64>,
-) -> Response {
+async fn mock_run_body(State(state): State<MockState>, Path(id): Path<u64>) -> Response {
     let inner = state.lock();
     match inner.run_bodies.get(&id) {
         Some(body) => Json(json!({ "run_id": id, "body": body, "rev": inner.rev })).into_response(),
@@ -417,10 +463,7 @@ async fn mock_attachment_put(
     Json(json!({ "sha256": sha, "size": body.len() }))
 }
 
-async fn mock_attachment_get(
-    State(state): State<MockState>,
-    Path(sha): Path<String>,
-) -> Response {
+async fn mock_attachment_get(State(state): State<MockState>, Path(sha): Path<String>) -> Response {
     match state.lock().attachments.get(&sha).cloned() {
         Some(bytes) => {
             let mut response = Response::new(axum::body::Body::from(bytes));
@@ -518,6 +561,19 @@ impl Harness {
         self.stop().await;
         std::fs::remove_dir_all(&self.data_dir).unwrap();
         self.start().await;
+    }
+
+    /// Stop and boot again while keeping the local warm snapshot.
+    async fn restart(&mut self) {
+        self.stop().await;
+        self.start().await;
+    }
+
+    fn snapshot_path(&self) -> PathBuf {
+        self.data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.data_dir.clone())
+            .join("cache/server-snapshot.json")
     }
 
     fn cache_dir(&self) -> PathBuf {
@@ -798,6 +854,58 @@ async fn cloudflare_backend_survives_a_total_local_wipe() {
 }
 
 #[tokio::test]
+async fn warm_snapshot_restart_replays_changes_without_full_bootstrap() {
+    let worker = MockCloudflare::start();
+    let mut harness = Harness::new(&worker.url(), None);
+    harness.start().await;
+
+    let project = harness
+        .post_json("/v1/projects", json!({ "name": "Warm project" }))
+        .await;
+    let project_id = project["result"]["project_id"].as_u64().unwrap();
+    let topic = harness
+        .post_json(
+            "/v1/topics",
+            json!({ "project_id": project_id, "name": "Warm topic" }),
+        )
+        .await;
+    let topic_id = topic["result"]["topic_id"].as_u64().unwrap();
+    assert!(harness.snapshot_path().is_file(), "warm snapshot missing");
+
+    let (bootstrap_before, changes_before) = {
+        let inner = worker.state.lock();
+        (inner.bootstrap_calls, inner.changes_calls)
+    };
+
+    harness.restart().await;
+
+    let inner = worker.state.lock();
+    assert!(
+        inner.changes_calls > changes_before,
+        "warm restart did not replay /v1/changes"
+    );
+    assert_eq!(
+        inner.bootstrap_calls, bootstrap_before,
+        "warm restart fell back to a full bootstrap"
+    );
+    drop(inner);
+
+    let restored = harness.bootstrap().await;
+    assert!(
+        rows(&restored, "projects")
+            .iter()
+            .any(|row| row["id"].as_u64() == Some(project_id)),
+        "warm-restored project missing"
+    );
+    assert!(
+        rows(&restored, "topics")
+            .iter()
+            .any(|row| row["id"].as_u64() == Some(topic_id)),
+        "warm-restored topic missing"
+    );
+}
+
+#[tokio::test]
 async fn attachment_cache_evicts_oldest_files_under_the_byte_cap() {
     const CAP: u64 = 64;
     let worker = MockCloudflare::start();
@@ -809,10 +917,7 @@ async fn attachment_cache_evicts_oldest_files_under_the_byte_cap() {
         let mut bytes = vec![b'x'; 40];
         bytes[0] = index;
         let sha = format!("{:x}", Sha256::digest(&bytes));
-        assert_eq!(
-            harness.put_attachment(&sha, &bytes).await,
-            StatusCode::OK
-        );
+        assert_eq!(harness.put_attachment(&sha, &bytes).await, StatusCode::OK);
         shas.push(sha);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

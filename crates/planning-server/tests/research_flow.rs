@@ -840,3 +840,66 @@ async fn launching_a_queued_run_reports_running_before_completion() {
     harness.stop().await;
     let _ = std::fs::remove_file(harness.slow_marker());
 }
+
+#[tokio::test]
+async fn cancelling_a_planning_run_by_id_and_manual_publish_contract() {
+    let mut harness = Harness::new();
+    harness.start().await;
+    let project = harness
+        .post_json("/v1/projects", json!({"name": "Cancel project"}))
+        .await;
+    let project_id = project["result"]["project_id"].as_u64().unwrap();
+    let topic = harness
+        .post_json(
+            "/v1/topics",
+            json!({"project_id": project_id, "name": "Cancel topic"}),
+        )
+        .await;
+    let topic_id = topic["result"]["topic_id"].as_u64().unwrap();
+
+    // A planning run has task_id 0, so cancellation must target the run id.
+    std::fs::write(harness.slow_marker(), b"slow").unwrap();
+    let started = harness
+        .post_json(
+            &format!("/v1/topics/{topic_id}/understand"),
+            json!({"input": "Which fixture evidence can be cancelled?"}),
+        )
+        .await;
+    let run_id = started["result"]["run_id"].as_u64().unwrap();
+    harness
+        .wait_for("planning run", |snapshot| {
+            table_rows(snapshot, "runs")
+                .iter()
+                .any(|row| row["id"].as_u64() == Some(run_id) && row["status"] == "Running")
+        })
+        .await;
+
+    let cancelled = harness
+        .post_json(&format!("/v1/runs/{run_id}/cancel"), json!({}))
+        .await;
+    assert_eq!(cancelled["result"]["run_id"].as_u64(), Some(run_id));
+    harness
+        .wait_for("cancelled planning run", |snapshot| {
+            table_rows(snapshot, "runs").iter().any(|row| {
+                row["id"].as_u64() == Some(run_id)
+                    && matches!(row["status"].as_str(), Some("Cancelling" | "Cancelled"))
+            })
+        })
+        .await;
+
+    // Manual topic publication is wired but rejects unconfigured publishing.
+    let publish = harness
+        .client
+        .post(harness.url(&format!("/v1/topics/{topic_id}/publish")))
+        .bearer_auth(&harness.token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(publish.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = publish.json().await.unwrap();
+    assert_eq!(body["code"], "validation_failed");
+
+    harness.stop().await;
+    let _ = std::fs::remove_file(harness.slow_marker());
+}

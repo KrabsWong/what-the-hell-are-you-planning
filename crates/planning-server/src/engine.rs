@@ -162,6 +162,13 @@ impl Engine {
             bootstrap_cache: None,
         };
         engine.commit(hub)?;
+        if let Err(error) = storage::write_server_snapshot(
+            &engine.config.data_dir,
+            engine.server_rev,
+            &engine.store,
+        ) {
+            tracing::warn!(%error, "cannot write startup server snapshot");
+        }
         hub.set_revision(engine.server_rev);
         Ok(engine)
     }
@@ -287,16 +294,22 @@ impl Engine {
             }
         };
         let revision = group.generation();
-        if let Err(error) = self.persistence.commit(&group) {
-            let durable = self.persistence.durable_rev();
-            self.journal = ChangeJournal::resume(self.workspace, durable);
-            self.server_rev = durable;
-            return Err(ApiError::internal(format!(
-                "Cannot commit workspace revision {revision}: {error}"
-            )));
-        }
+        let server_rev = match self.persistence.commit(&group) {
+            Ok(server_rev) => server_rev,
+            Err(error) => {
+                let durable = self.persistence.durable_rev();
+                self.journal = ChangeJournal::resume(self.workspace, durable);
+                self.server_rev = durable;
+                return Err(ApiError::internal(format!(
+                    "Cannot commit workspace revision {revision}: {error}"
+                )));
+            }
+        };
         self.store.retire_store_delta(&delta);
-        self.server_rev = revision;
+        // D1 assigns the authoritative revision. Adopt it so Engine, the
+        // event ring, and bootstrap never trail the durable Cloudflare state.
+        self.server_rev = server_rev;
+        self.journal = ChangeJournal::resume(self.workspace, server_rev);
 
         let mut upserts = Vec::new();
         let mut deletions = Vec::new();
@@ -319,13 +332,18 @@ impl Engine {
                 }
             }
         }
+        if let Err(error) =
+            storage::write_server_snapshot(&self.config.data_dir, self.server_rev, &self.store)
+        {
+            tracing::warn!(%error, "cannot refresh warm server snapshot");
+        }
         hub.publish_patch(StorePatched {
-            server_rev: revision,
+            server_rev: self.server_rev,
             upserts,
             deletions,
             meta: delta.metadata,
         });
-        Ok(revision)
+        Ok(self.server_rev)
     }
 
     fn transactional<T>(
@@ -338,6 +356,7 @@ impl Engine {
             Ok(value) => value,
             Err(error) => {
                 self.store = backup;
+                self.bootstrap_cache = None;
                 return Err(error);
             }
         };
@@ -345,6 +364,7 @@ impl Engine {
             Ok(_) => Ok(value),
             Err(error) => {
                 self.store = backup;
+                self.bootstrap_cache = None;
                 Err(error)
             }
         }
@@ -364,6 +384,7 @@ impl Engine {
             Ok(_) => Ok(run_id),
             Err(error) => {
                 self.store = backup;
+                self.bootstrap_cache = None;
                 Err(error)
             }
         }
@@ -561,10 +582,16 @@ impl Engine {
         id: u64,
         change: TopicMutation,
     ) -> Result<(), ApiError> {
+        let stop_runs = change.archived == Some(true);
+        if self.store.topic(id).is_none() {
+            return Err(ApiError::not_found("Topic not found."));
+        }
+        let run_ids = if stop_runs {
+            self.topic_live_run_ids(id)
+        } else {
+            Vec::new()
+        };
         self.transactional(hub, |store| {
-            if store.topic(id).is_none() {
-                return Err(ApiError::not_found("Topic not found."));
-            }
             if let Some(name) = change.name {
                 store.rename_topic(id, name).map_err(ApiError::invalid)?;
             }
@@ -574,7 +601,72 @@ impl Engine {
                     .map_err(ApiError::invalid)?;
             }
             Ok(())
-        })
+        })?;
+        if !run_ids.is_empty() {
+            for run_id in run_ids {
+                let _ = self.cancel_run_id(run_id);
+            }
+            self.commit(hub)?;
+        }
+        Ok(())
+    }
+
+    /// Live attempts owned by a topic, including planning runs whose legacy
+    /// `task_id` is zero and only carry a planning owner.
+    fn topic_live_run_ids(&self, topic_id: u64) -> Vec<u64> {
+        let task_ids: HashSet<u64> = self
+            .store
+            .tasks()
+            .iter()
+            .filter(|task| {
+                self.store
+                    .task_topic(task.id)
+                    .is_some_and(|topic| topic.id == topic_id)
+            })
+            .map(|task| task.id)
+            .collect();
+        let request_ids: HashSet<u64> = self
+            .store
+            .research_requests()
+            .iter()
+            .filter(|request| request.topic_id == Some(topic_id))
+            .map(|request| request.id)
+            .collect();
+        let mut ids: Vec<u64> = self
+            .store
+            .runs()
+            .iter()
+            .filter(|run| {
+                task_ids.contains(&run.task_id)
+                    || run.planning_owner.as_ref().is_some_and(|owner| {
+                        request_ids.contains(&owner.request_id)
+                            || self
+                                .store
+                                .request_for_run(run.id)
+                                .is_some_and(|request| request.topic_id == Some(topic_id))
+                    })
+            })
+            .filter(|run| {
+                matches!(
+                    run.status.as_str(),
+                    "Queued" | "Running" | "Cancelling" | "Recovering"
+                )
+            })
+            .map(|run| run.id)
+            .collect();
+        ids.extend(self.active_runs.iter().filter_map(|active| {
+            task_ids
+                .contains(&self.task_of(active.id))
+                .then_some(active.id)
+        }));
+        ids.extend(
+            self.queued_runs
+                .iter()
+                .filter_map(|(id, _)| task_ids.contains(&self.task_of(*id)).then_some(*id)),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     pub fn copy_topic(
@@ -805,6 +897,24 @@ impl Engine {
             .map(|task| task.id)
             .collect();
         if goals.is_empty() {
+            let already_approved: Vec<u64> = self
+                .store
+                .tasks()
+                .iter()
+                .filter(|task| {
+                    task.topic_id == Some(topic_id)
+                        && !task.archived
+                        && task.approved_plan.is_some()
+                        && task
+                            .research
+                            .as_ref()
+                            .is_some_and(|research| research.kind == ResearchKind::Goal)
+                })
+                .map(|task| task.id)
+                .collect();
+            if !already_approved.is_empty() {
+                return Ok(already_approved);
+            }
             return Err(ApiError::conflict(
                 "There are no generated goals awaiting approval in this topic.",
             ));
@@ -874,11 +984,7 @@ impl Engine {
             .prepare_request_plan(request_id)
             .map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_planning_dispatch(
-            &self.store,
-            Path::new(&self.config.opencode_path),
-            &mut run,
-        )?;
+        prepare_planning_dispatch(&self.store, Path::new(&self.config.opencode_path), &mut run)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |store| {
             if let Some(request) = store.request_mut(request_id) {
@@ -959,10 +1065,36 @@ impl Engine {
                 "This task has no queued or running work.",
             ));
         }
+        let backup = self.store.clone();
         for id in ids {
-            self.cancel_run_id(id)?;
+            if let Err(error) = self.cancel_run_id(id) {
+                self.store = backup;
+                self.bootstrap_cache = None;
+                return Err(error);
+            }
         }
-        self.commit(hub)?;
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Cancel a single run by id, including planning and understanding attempts
+    /// whose legacy `task_id` is zero.
+    pub fn cancel_run(&mut self, hub: &EventsHub, run_id: u64) -> Result<(), ApiError> {
+        let backup = self.store.clone();
+        if let Err(error) = self.cancel_run_id(run_id) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1042,11 +1174,7 @@ impl Engine {
         )
         .map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_execution_dispatch(
-            &self.store,
-            Path::new(&self.config.opencode_path),
-            &mut run,
-        )?;
+        prepare_execution_dispatch(&self.store, Path::new(&self.config.opencode_path), &mut run)?;
         let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
@@ -1191,6 +1319,7 @@ impl Engine {
 
     pub fn stop_goal(&mut self, hub: &EventsHub, goal_id: u64) -> Result<(), ApiError> {
         self.require_goal(goal_id)?;
+        let backup = self.store.clone();
         let mut ids: Vec<u64> = self
             .store
             .runs()
@@ -1211,10 +1340,15 @@ impl Engine {
         for id in ids {
             let _ = self.cancel_run_id(id);
         }
-        self.transactional(hub, |store| {
+        if let Err(error) = self.transactional(hub, |store| {
             store.set_goal_execution_state(goal_id, GoalExecutionState::Idle);
             Ok(())
-        })
+        }) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn archive_goal(&mut self, hub: &EventsHub, goal_id: u64) -> Result<(), ApiError> {
@@ -1247,11 +1381,7 @@ impl Engine {
         }
         let mut run = self.store.prepare_run(task_id).map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_execution_dispatch(
-            &self.store,
-            Path::new(&self.config.opencode_path),
-            &mut run,
-        )?;
+        prepare_execution_dispatch(&self.store, Path::new(&self.config.opencode_path), &mut run)?;
         let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
@@ -1279,11 +1409,12 @@ impl Engine {
             self.store.restore_research_stage(run_id);
             return Ok(());
         }
-        if let Some(run) = self
-            .store
-            .run_mut(run_id)
-            .filter(|run| matches!(run.status.as_str(), "Queued" | "Recovering"))
-        {
+        if let Some(run) = self.store.run_mut(run_id).filter(|run| {
+            matches!(
+                run.status.as_str(),
+                "Queued" | "Running" | "Cancelling" | "Recovering"
+            )
+        }) {
             run.status = "Cancelled".into();
             run.ended_at = Some(opencode::timestamp());
             run.logs.push("[run] Cancelled".into());
@@ -1413,6 +1544,7 @@ impl Engine {
 
     pub fn tick(&mut self, hub: &EventsHub) -> Result<Vec<SideEffect>, ApiError> {
         let now = chrono::Utc::now().timestamp();
+        self.expire_deadlines(hub, now)?;
         let tasks = self.run_tasks.clone();
         let outcome = {
             let mut sink = ServerSink { hub, tasks: &tasks };
@@ -1423,18 +1555,58 @@ impl Engine {
             self.run_tasks.remove(&id);
             hub.flush_run_text(id);
             self.complete_run(hub, id, now)?;
+            hub.finish_run_text(id);
         }
         hub.flush_text();
         self.advance_goals(hub, now)?;
         self.fill_slots(hub, now)?;
         let mut effects = self.pending_publications(hub)?;
         effects.extend(self.pending_notifications(hub)?);
-        self.commit(hub)?;
+        let backup = self.store.clone();
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(effects)
+    }
+
+    /// Cancel and fail active attempts whose deadline has elapsed.
+    fn expire_deadlines(&mut self, hub: &EventsHub, now: i64) -> Result<(), ApiError> {
+        let expired: Vec<u64> = self
+            .active_runs
+            .iter()
+            .filter(|active| {
+                self.store
+                    .runs()
+                    .iter()
+                    .find(|run| run.id == active.id)
+                    .and_then(|run| run.deadline_at)
+                    .is_some_and(|deadline| deadline <= now)
+            })
+            .map(|active| active.id)
+            .collect();
+        for run_id in expired {
+            if let Some(active) = self.active_runs.iter().find(|active| active.id == run_id) {
+                active.handle.cancel();
+            }
+            self.active_runs.retain(|active| active.id != run_id);
+            if let Some(run) = self.store.run_mut(run_id) {
+                run.status = "Failed".into();
+                run.ended_at = Some(opencode::timestamp());
+                run.logs
+                    .push("[run] Deadline exceeded; the attempt was cancelled.".into());
+            }
+            self.run_tasks.remove(&run_id);
+            self.complete_run(hub, run_id, now)?;
+            hub.finish_run_text(run_id);
+        }
+        Ok(())
     }
 
     fn advance_goals(&mut self, hub: &EventsHub, now: i64) -> Result<(), ApiError> {
         let _ = now;
+        let backup = self.store.clone();
         let heads = self.store.active_goal_topic_heads();
         for goal in heads {
             if self.store.goal_tasks_complete(goal) {
@@ -1477,7 +1649,11 @@ impl Engine {
                 }
             }
         }
-        self.commit(hub)?;
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1485,6 +1661,7 @@ impl Engine {
         if self.goal_busy(goal) {
             return Ok(());
         }
+        let backup = self.store.clone();
         let ready = match self.store.ready_research_tasks(goal) {
             Ok(ready) => ready,
             Err(_) => return Ok(()),
@@ -1503,12 +1680,17 @@ impl Engine {
                 break;
             }
         }
-        self.commit(hub)?;
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(())
     }
 
     fn fill_slots(&mut self, hub: &EventsHub, now: i64) -> Result<(), ApiError> {
         let limit = self.store.concurrency_limit().clamp(1, MAX_CONCURRENT_RUNS);
+        let backup = self.store.clone();
         loop {
             let used = ResearchRuntime::new(&mut self.active_runs, &mut self.queued_runs)
                 .research_slots_used(&self.store);
@@ -1548,8 +1730,15 @@ impl Engine {
                 )
             };
             let started = match run.agent.as_str() {
-                "Codex" => agent_runtime::codex::start_with_runtime(request, None),
-                "OpenCode" => opencode::start_with_runtime(request, false, None),
+                "Codex" => agent_runtime::codex::start_with_runtime(
+                    request,
+                    Some(run_runtime_paths(&self.config.data_dir, run_id)),
+                ),
+                "OpenCode" => opencode::start_with_runtime(
+                    request,
+                    false,
+                    Some(run_runtime_paths(&self.config.data_dir, run_id)),
+                ),
                 other => Err(format!("Unsupported agent: {other}")),
             };
             match started {
@@ -1581,11 +1770,17 @@ impl Engine {
                 }
             }
         }
-        self.commit(hub)?;
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(())
     }
 
     fn complete_run(&mut self, hub: &EventsHub, run_id: u64, now: i64) -> Result<(), ApiError> {
+        opencode::cleanup_run_event_files(&self.config.data_dir.join("run-events"), run_id);
+        let backup = self.store.clone();
         let run = match self
             .store
             .runs()
@@ -1616,7 +1811,8 @@ impl Engine {
             .map(|run| run.status.clone())
             .unwrap_or_default();
         if status == "Failed" && run.planning_owner.is_none() {
-            if let Some(retry) = self.store.prepare_auto_retry(run_id, now) {
+            if let Some(mut retry) = self.store.prepare_auto_retry(run_id, now) {
+                assign_run_id(&mut self.store, &mut retry)?;
                 let files = retry
                     .attachments
                     .iter()
@@ -1642,7 +1838,11 @@ impl Engine {
             self.enqueue_completion(topic, now);
             self.publication_scan = true;
         }
-        self.commit(hub)?;
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1819,6 +2019,7 @@ impl Engine {
         if !self.publication_scan {
             return Ok(vec![]);
         }
+        let backup = self.store.clone();
         let config = self.store.report_publishing().clone();
         if !config.automatic || config.repository.trim().is_empty() {
             self.publication_scan = false;
@@ -1871,11 +2072,91 @@ impl Engine {
                 publication.message.clear();
                 publication.clone()
             };
-            self.commit(hub)?;
+            if let Err(error) = self.commit(hub) {
+                self.store = backup;
+                self.bootstrap_cache = None;
+                return Err(error);
+            }
             return Ok(vec![SideEffect::Publish(publication)]);
         }
         self.publication_scan = false;
         Ok(vec![])
+    }
+
+    /// Manually claim a topic publication even when no `Publication` record
+    /// exists yet, then let the route run the publisher off the engine lock.
+    pub fn publish_topic(
+        &mut self,
+        hub: &EventsHub,
+        topic_id: u64,
+    ) -> Result<Publication, ApiError> {
+        let topic = self
+            .store
+            .topic(topic_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("Topic not found."))?;
+        if topic.archived {
+            return Err(ApiError::conflict(
+                "Restore the archived topic before publishing.",
+            ));
+        }
+        let config = self.store.report_publishing().clone();
+        if config.repository.trim().is_empty() {
+            return Err(ApiError::invalid("Publishing is not configured."));
+        }
+        publish_runtime::validate_config(&config)
+            .map_err(|error| ApiError::invalid(format!("Publishing is not configured: {error}")))?;
+        if let Some(current) =
+            publish_runtime::current_publication_index(self.store.publications(), topic_id)
+        {
+            let status = self.store.publications()[current].status.clone();
+            if PUBLISHING_STATES.contains(&status.as_str()) {
+                return Err(ApiError::conflict("This publication is already running."));
+            }
+        }
+        if let Some(reason) = self
+            .store
+            .topic_publication_blocker_with_mode(topic_id, false)
+        {
+            return Err(ApiError::conflict(reason));
+        }
+        let (title, markdown) = self
+            .store
+            .topic_share_content_with_mode(topic_id, false)
+            .ok_or_else(|| ApiError::invalid("This topic has no report to publish."))?;
+        let fingerprint = publish_runtime::fingerprint(&config, &title, &markdown);
+        let backup = self.store.clone();
+        let id = match publish_runtime::claim_publication(
+            &mut self.store,
+            topic_id,
+            config,
+            title,
+            markdown,
+            fingerprint,
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                self.store = backup;
+                self.bootstrap_cache = None;
+                return Err(ApiError::internal(error));
+            }
+        };
+        let publication = {
+            let publication = self
+                .store
+                .publication_mut(&id)
+                .ok_or_else(|| ApiError::internal("Publication claim disappeared."))?;
+            publication.status = "Publishing".into();
+            publication.message.clear();
+            publication.clone()
+        };
+        if let Err(error) = self.commit(hub) {
+            self.store = backup;
+            self.bootstrap_cache = None;
+            return Err(error);
+        }
+        self.publication_scan = true;
+        Ok(publication)
     }
 
     pub fn publication_for_retry(
@@ -2010,6 +2291,7 @@ impl Engine {
         self.transactional(hub, |store| {
             if let Some(job) = store.notification_job_mut(id) {
                 job.status = planning_core::notification::JOB_PENDING.into();
+                job.attempts = 0;
                 job.last_error.clear();
             }
             Ok(())
@@ -2129,6 +2411,14 @@ impl Engine {
             server_rev: self.server_rev,
             result,
         }
+    }
+}
+
+fn run_runtime_paths(data_dir: &Path, run_id: u64) -> opencode::RunRuntimePaths {
+    opencode::RunRuntimePaths {
+        run_id,
+        lease_dir: data_dir.join("session-leases"),
+        event_dir: data_dir.join("run-events"),
     }
 }
 

@@ -766,3 +766,77 @@ async fn restart_marks_interrupted_runs_and_requests_a_snapshot() {
         "expected snapshot_required SSE event, got {text:?}"
     );
 }
+
+#[tokio::test]
+async fn launching_a_queued_run_reports_running_before_completion() {
+    let mut harness = Harness::new();
+    harness.start().await;
+    let project = harness
+        .post_json("/v1/projects", json!({"name": "Running state project"}))
+        .await;
+    let project_id = project["result"]["project_id"].as_u64().unwrap();
+    let topic = harness
+        .post_json(
+            "/v1/topics",
+            json!({"project_id": project_id, "name": "Running state topic"}),
+        )
+        .await;
+    let topic_id = topic["result"]["topic_id"].as_u64().unwrap();
+    harness
+        .post_json(
+            &format!("/v1/topics/{topic_id}/understand"),
+            json!({"input": "Which fixture evidence marks a running attempt?"}),
+        )
+        .await;
+    harness
+        .wait_for("understanding", |snapshot| {
+            find_request(snapshot)
+                .and_then(|request| request.get("understanding").cloned())
+                .is_some_and(|understanding| !understanding.is_null())
+        })
+        .await;
+    harness
+        .post_json(&format!("/v1/topics/{topic_id}/confirm-plan"), json!({}))
+        .await;
+    let planned = harness
+        .wait_for("planned goal", |snapshot| {
+            find_goal(snapshot).is_some() && find_step(snapshot, "collect").is_some()
+        })
+        .await;
+    let collect = find_step(&planned, "collect").unwrap();
+    let collect_id = collect["id"].as_u64().unwrap();
+    harness
+        .post_json(&format!("/v1/topics/{topic_id}/approve-goals"), json!({}))
+        .await;
+
+    // The fixture agent stalls while the marker exists, so the attempt stays
+    // running long enough to observe the scheduler's own transition.
+    std::fs::write(harness.slow_marker(), b"slow").unwrap();
+    harness
+        .post_json(&format!("/v1/tasks/{collect_id}/start"), json!({}))
+        .await;
+    let running = harness
+        .wait_for("running attempt", |snapshot| {
+            table_rows(snapshot, "runs").iter().any(|row| {
+                row["task_id"].as_u64() == Some(collect_id) && row["status"] == "Running"
+            })
+        })
+        .await;
+    let run = table_rows(&running, "runs")
+        .iter()
+        .find(|row| row["task_id"].as_u64() == Some(collect_id))
+        .cloned()
+        .expect("running attempt row");
+    let payload = payload(&run);
+    assert_eq!(payload["status"], "Running");
+    assert_eq!(payload["ended_at"], Value::Null);
+    assert!(
+        payload["started_at"]
+            .as_str()
+            .is_some_and(|started_at| !started_at.trim().is_empty()),
+        "expected a start timestamp while the process is alive: {payload}"
+    );
+
+    harness.stop().await;
+    let _ = std::fs::remove_file(harness.slow_marker());
+}

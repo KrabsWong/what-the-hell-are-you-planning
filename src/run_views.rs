@@ -94,6 +94,31 @@ fn activity_label(run: &AgentRun) -> &'static str {
     }
 }
 
+/// Elapsed time since a run's start timestamp, using the stored local offset.
+fn elapsed_since(started_at: &str) -> Option<String> {
+    let started = chrono::DateTime::parse_from_rfc3339(started_at)
+        .or_else(|_| chrono::DateTime::parse_from_str(started_at, "%Y-%m-%d %H:%M:%S %:z"))
+        .ok()?;
+    let seconds = chrono::Utc::now()
+        .signed_duration_since(started.with_timezone(&chrono::Utc))
+        .num_seconds();
+    if seconds < 0 {
+        return None;
+    }
+    Some(match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60),
+    })
+}
+
+/// Keep the newest characters of a stream so rendering stays bounded.
+fn tail(text: &str, limit: usize) -> String {
+    let mut tail: String = text.chars().rev().take(limit).collect();
+    tail = tail.chars().rev().collect();
+    tail
+}
+
 // Group by stable identities. A moved task follows its current project; missing tasks
 impl TaskApp {
     pub fn reveal_selected_run(&mut self) {
@@ -148,6 +173,95 @@ impl TaskApp {
         });
         // The result header only states when this report was produced.
         label(caption, cx).into_any_element()
+    }
+
+    /// Live activity for an attempt that is already running: elapsed time,
+    /// recent diagnostics, and unvalidated streamed text. The durable result
+    /// replaces this panel once the attempt finishes.
+    fn run_live_activity(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let mut logs = run.logs.clone();
+        if let Some(streamed) = self.server_run_logs.get(&run.id) {
+            for line in streamed {
+                if !logs.iter().any(|known| known == line) {
+                    logs.push(line.clone());
+                }
+            }
+        }
+        let recent: Vec<String> = logs
+            .into_iter()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let stream = self
+            .server_run_text
+            .get(&run.id)
+            .map(|text| tail(text, 600))
+            .filter(|text| !text.trim().is_empty());
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(elapsed) = elapsed_since(&run.started_at) {
+            meta.push(format!("Running for {elapsed}"));
+        }
+        if !run.started_at.trim().is_empty() {
+            meta.push(format!(
+                "Started {}",
+                crate::time_display::timestamp(&run.started_at)
+            ));
+        }
+        let meta = meta.join(" · ");
+        let mut panel = col()
+            .id("run-live-activity")
+            .w_full()
+            .gap_1()
+            .p_3()
+            .rounded(px(crate::appearance::GROUP_RADIUS))
+            .border_1()
+            .border_color(rgb(colors.line))
+            .child(
+                row()
+                    .gap_2()
+                    .child(running_indicator("run-live-indicator", colors.accent))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(selectable("Live activity")),
+                    )
+                    .when(!meta.is_empty(), |d| d.child(label(meta.clone(), cx))),
+            );
+        if recent.is_empty() && stream.is_none() {
+            panel = panel.child(label(
+                "Waiting for the first live output…".to_string(),
+                cx,
+            ));
+        }
+        for line in recent {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(colors.muted))
+                    .child(selectable_raw(line)),
+            );
+        }
+        if let Some(stream) = stream {
+            panel = panel.child(label(
+                "Live output · not a validated answer".to_string(),
+                cx,
+            ));
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(colors.text))
+                    .child(selectable_raw(stream)),
+            );
+        }
+        panel.into_any_element()
     }
 
     fn run_content(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {
@@ -989,6 +1103,9 @@ impl TaskApp {
                                     .child(selectable(headline)),
                             )
                             .child(label(queue_explanation.clone(), cx))
+                            .when(run.status == "Running", |d| {
+                                d.child(self.run_live_activity(run, cx))
+                            })
                             .when(run.status == "Checking", |d| {
                                 d.child(
                                     div()

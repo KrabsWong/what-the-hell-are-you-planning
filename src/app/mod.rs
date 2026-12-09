@@ -438,6 +438,9 @@ pub struct TaskApp {
     pub(crate) server_status_reason: Option<String>,
     pub(crate) server_applied_rev: u64,
     pub(crate) server_run_text: std::collections::BTreeMap<u64, String>,
+    /// Transient diagnostics streamed for a live server attempt. They stay out
+    /// of the workspace so a store patch remains the authoritative log source.
+    pub(crate) server_run_logs: std::collections::BTreeMap<u64, Vec<String>>,
     /// True while the app is configured for `storage_mode: "server"`, even
     /// before the first bootstrap finishes.
     pub(crate) server_mode: bool,
@@ -914,6 +917,7 @@ impl TaskApp {
             server_status_reason: None,
             server_applied_rev: 0,
             server_run_text: std::collections::BTreeMap::new(),
+            server_run_logs: std::collections::BTreeMap::new(),
             server_mode: false,
             remote_attachment_fetches: Default::default(),
             live_save_inflight_epoch: None,

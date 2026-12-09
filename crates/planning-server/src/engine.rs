@@ -1554,6 +1554,15 @@ impl Engine {
             };
             match started {
                 Ok(handle) => {
+                    // The process is live now. Publish `Running` with a start
+                    // timestamp in the same commit that registers the handle so
+                    // connected clients stop showing this attempt as queued.
+                    if let Some(stored) = self.store.run_mut(run_id) {
+                        stored.status = "Running".into();
+                        if stored.started_at.trim().is_empty() {
+                            stored.started_at = opencode::timestamp();
+                        }
+                    }
                     self.store.mark_research_running(run_id);
                     self.run_tasks.insert(run_id, run.task_id);
                     self.active_runs.push(ActiveRun {

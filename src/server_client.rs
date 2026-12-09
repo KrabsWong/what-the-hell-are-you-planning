@@ -33,6 +33,8 @@ use std::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Keep the transient stream bounded; the durable result replaces it on finish.
+const SERVER_RUN_TEXT_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ServerError {
@@ -1250,6 +1252,18 @@ pub fn apply_server_patch(store: &mut Store, patch: &planning_core::server_proto
     }
 }
 
+/// Drop leading bytes until the transient stream fits, keeping UTF-8 valid.
+fn trim_to_char_boundary(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let mut cut = text.len() - limit;
+    while cut < text.len() && !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+}
+
 fn synthetic_workspace() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1479,15 +1493,12 @@ impl crate::app::TaskApp {
                 ServerStreamEvent::Event(ServerEvent::RunTextDelta(delta)) => {
                     let entry = self.server_run_text.entry(delta.run_id).or_default();
                     entry.push_str(&delta.chunk);
+                    trim_to_char_boundary(entry, SERVER_RUN_TEXT_LIMIT);
                 }
                 ServerStreamEvent::Event(ServerEvent::RunDiagnostic(diagnostic)) => {
-                    if let Some(run) = self
-                        .store
-                        .runs()
-                        .iter()
-                        .find(|run| run.id == diagnostic.run_id)
-                    {
-                        let _ = run;
+                    let logs = self.server_run_logs.entry(diagnostic.run_id).or_default();
+                    if logs.last() != Some(&diagnostic.line) {
+                        crate::app::push_slim_run_log(logs, diagnostic.line);
                     }
                 }
                 ServerStreamEvent::Event(ServerEvent::AgentDiscoveryUpdated(discovery)) => {
@@ -1657,6 +1668,8 @@ impl crate::app::TaskApp {
             .map(|run| run.id)
             .collect();
         self.server_run_text
+            .retain(|run_id, _| live_runs.contains(run_id));
+        self.server_run_logs
             .retain(|run_id, _| live_runs.contains(run_id));
         if !had_unsaved {
             self.last_saved = self.store.clone();

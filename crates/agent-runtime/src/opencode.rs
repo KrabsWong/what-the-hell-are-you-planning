@@ -840,7 +840,7 @@ fn is_native_binary(path: &Path) -> bool {
 
 /// OpenCode v2+ requires `--standalone` to bypass its background service,
 /// whereas v1.x exits with `--help` when passed that unknown flag.
-fn supports_standalone(executable: &Path) -> bool {
+pub fn supports_standalone(executable: &Path) -> bool {
     if !is_native_binary(executable) {
         return true;
     }

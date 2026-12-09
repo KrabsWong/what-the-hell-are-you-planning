@@ -874,7 +874,11 @@ impl Engine {
             .prepare_request_plan(request_id)
             .map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_planning_dispatch(&self.store, &mut run)?;
+        prepare_planning_dispatch(
+            &self.store,
+            Path::new(&self.config.opencode_path),
+            &mut run,
+        )?;
         let id = run.id;
         self.push_run_transactional(hub, run, |store| {
             if let Some(request) = store.request_mut(request_id) {
@@ -1025,7 +1029,11 @@ impl Engine {
         )
         .map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_execution_dispatch(&self.store, &mut run)?;
+        prepare_execution_dispatch(
+            &self.store,
+            Path::new(&self.config.opencode_path),
+            &mut run,
+        )?;
         let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
@@ -1219,7 +1227,11 @@ impl Engine {
         }
         let mut run = self.store.prepare_run(task_id).map_err(ApiError::invalid)?;
         assign_run_id(&mut self.store, &mut run)?;
-        prepare_execution_dispatch(&self.store, &mut run)?;
+        prepare_execution_dispatch(
+            &self.store,
+            Path::new(&self.config.opencode_path),
+            &mut run,
+        )?;
         let files = prepare_materials(&self.store, &mut run, &self.attachments)?;
         let id = run.id;
         self.push_run_transactional(hub, run, |_| {})?;
@@ -2049,14 +2061,18 @@ fn assign_run_id(store: &mut Store, run: &mut AgentRun) -> Result<(), ApiError> 
     Ok(())
 }
 
-fn prepare_planning_dispatch(store: &Store, run: &mut AgentRun) -> Result<(), ApiError> {
+fn prepare_planning_dispatch(
+    store: &Store,
+    opencode_path: &Path,
+    run: &mut AgentRun,
+) -> Result<(), ApiError> {
     if let Some(previous) = store.resume_candidate(run) {
         run.session_id = previous.session_id.clone();
         run.prompt = format!(
             "Continue this planning attempt in the existing session. The previous attempt did not finish. Reuse verified context and return the complete required result.\n\n{}",
             run.prompt
         );
-    } else if run.agent == "OpenCode" {
+    } else if run.agent == "OpenCode" && opencode::supports_standalone(opencode_path) {
         run.session_id = Some(opencode::new_session_id());
     }
     run.queued_at = opencode::timestamp();
@@ -2065,7 +2081,11 @@ fn prepare_planning_dispatch(store: &Store, run: &mut AgentRun) -> Result<(), Ap
     Ok(())
 }
 
-fn prepare_execution_dispatch(store: &Store, run: &mut AgentRun) -> Result<(), ApiError> {
+fn prepare_execution_dispatch(
+    store: &Store,
+    opencode_path: &Path,
+    run: &mut AgentRun,
+) -> Result<(), ApiError> {
     if run.project_plan.is_none() && run.planning_owner.is_none() {
         let target = store
             .execution_directory(run.task_id)
@@ -2096,7 +2116,7 @@ fn prepare_execution_dispatch(store: &Store, run: &mut AgentRun) -> Result<(), A
             "Continue this task in the existing session. The previous attempt did not finish. Inspect existing work and reuse verified evidence; do not repeat completed external actions unnecessarily.\n\n{}",
             run.prompt
         );
-    } else if run.agent == "OpenCode" {
+    } else if run.agent == "OpenCode" && opencode::supports_standalone(opencode_path) {
         run.session_id = Some(opencode::new_session_id());
     }
     run.queued_at = opencode::timestamp();

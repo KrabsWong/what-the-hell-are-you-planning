@@ -3,29 +3,6 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn compact_identifier(identifier: &str) -> String {
-    let mut parts = identifier.split('-');
-    let Some(first) = parts.next() else {
-        return identifier.to_owned();
-    };
-    let mut out = String::from(first);
-    for seg in parts {
-        out.push('-');
-        let (prefix, digits) = match seg.as_bytes().first().copied() {
-            Some(b'G' | b'E' | b'A' | b'R') => (&seg[..1], &seg[1..]),
-            _ => ("", seg),
-        };
-        if digits.len() > 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
-            out.push_str(prefix);
-            out.push('…');
-            out.push_str(&digits[digits.len() - 5..]);
-        } else {
-            out.push_str(seg);
-        }
-    }
-    out
-}
-
 #[derive(Clone)]
 pub(crate) struct CachedTaskRow {
     id: u64,

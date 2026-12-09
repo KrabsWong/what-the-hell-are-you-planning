@@ -42,7 +42,11 @@ impl TaskApp {
                 .iter()
                 .filter(|id| self.store.research_result_available_or_pending(**id))
                 .count();
-            let title = format!("{} · {}", self.store.identifier(task), task.title);
+            let title = format!(
+                "{} · {}",
+                crate::views::compact_identifier(&self.store.identifier(task)),
+                task.title
+            );
             let hint = crate::views::wrapped_tooltip(&title);
             goals = goals.child(
                 row_button(format!("research-goal-{id}"), "")

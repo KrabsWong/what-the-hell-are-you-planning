@@ -287,7 +287,11 @@ impl TaskApp {
             let Some(task) = self.store.task(dep) else {
                 continue;
             };
-            let title = format!("{} · {}", self.store.identifier(task), task.title);
+            let title = format!(
+                "{} · {}",
+                crate::views::compact_identifier(&self.store.identifier(task)),
+                task.title
+            );
             actions = actions.child(
                 link_text(format!("step-prerequisite-{dep}"), title, cx).on_click(
                     cx.listener(move |a, _, w, cx| a.open_task(dep, w, cx)),

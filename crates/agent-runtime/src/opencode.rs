@@ -338,8 +338,10 @@ fn run_worker(
     if codex {
         crate::codex::configure_command(&mut cmd, &request);
     } else {
+        if supports_standalone(&request.executable, &request.directory) {
+            cmd.arg("--standalone");
+        }
         cmd.args([
-            "--standalone",
             "run",
             "--format",
             "json",
@@ -818,9 +820,55 @@ pub fn clip(text: &str, limit: usize) -> String {
     }
 }
 
+fn is_native_binary(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    use std::io::Read;
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == *b"\x7fELF"
+        || matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+                | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+        )
+}
+
+/// OpenCode v2+ requires `--standalone` to bypass its background service,
+/// whereas v1.x exits with `--help` when passed that unknown flag.
+fn supports_standalone(executable: &Path, directory: &Path) -> bool {
+    if !is_native_binary(executable) {
+        return true;
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(executable)
+    {
+        return cached;
+    }
+    let supported = match capture(executable, directory, &["--help"]) {
+        Ok(help) if !help.trim().is_empty() => help.contains("--standalone"),
+        _ => true,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(executable.to_path_buf(), supported);
+    }
+    supported
+}
+
 pub fn discover(executable: &Path, directory: &Path) -> Result<(String, Vec<String>), String> {
     let version = capture(executable, directory, &["--version"])?;
-    let raw = capture(executable, directory, &["models", "--standalone"])?;
+    let raw = if supports_standalone(executable, directory) {
+        capture(executable, directory, &["models", "--standalone"])?
+    } else {
+        capture(executable, directory, &["models"])?
+    };
     let mut models: Vec<_> = raw
         .lines()
         .map(str::trim)

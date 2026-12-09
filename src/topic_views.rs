@@ -788,7 +788,11 @@ impl TaskApp {
                     })
                     .copied()
             };
-            let title = format!("{} · {}", self.store.identifier(goal), goal.title);
+            let title = format!(
+                "{} · {}",
+                crate::views::compact_identifier(&self.store.identifier(goal)),
+                goal.title
+            );
             let hint = crate::views::wrapped_tooltip(&title);
             list = list.child(
                 row()

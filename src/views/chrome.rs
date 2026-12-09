@@ -3,7 +3,7 @@ use super::*;
 
 impl TaskApp {
     pub(super) fn task_location_label(&self, task: &Task) -> String {
-        let id = self.store.identifier(task);
+        let id = compact_identifier(&self.store.identifier(task));
         match task.research.as_ref().map(|r| r.kind) {
             Some(crate::research::ResearchKind::Goal) => format!("Research goal · {id}"),
             Some(crate::research::ResearchKind::Collect) => format!("Evidence · {id}"),
@@ -809,7 +809,7 @@ impl TaskApp {
                         let execution = status.execution;
                         let hint_heading = format!(
                             "{} · {}",
-                            self.store.identifier(task),
+                            compact_identifier(&self.store.identifier(task)),
                             crate::i18n::tr_string(status.label()),
                         );
                         let hint_title = task.title.clone();
@@ -881,15 +881,19 @@ impl TaskApp {
                                             format!("sidebar-task-title-{tid}"),
                                             format!(
                                                 "{} · {}",
-                                                if nested {
-                                                    self.store
-                                                        .identifier(task)
-                                                        .rsplit('-')
-                                                        .next()
-                                                        .unwrap_or("")
-                                                        .to_string()
-                                                } else {
-                                                    self.store.identifier(task)
+                                                {
+                                                    let short_id = compact_identifier(
+                                                        &self.store.identifier(task),
+                                                    );
+                                                    if nested {
+                                                        short_id
+                                                            .rsplit('-')
+                                                            .next()
+                                                            .unwrap_or(&short_id)
+                                                            .to_string()
+                                                    } else {
+                                                        short_id
+                                                    }
                                                 },
                                                 task.title
                                             ),

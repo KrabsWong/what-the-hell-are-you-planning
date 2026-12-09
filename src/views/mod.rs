@@ -76,6 +76,30 @@ pub(crate) fn label(text: impl Into<SharedString>, cx: &App) -> Div {
     muted(text, cx).text_xs()
 }
 
+/// Shortens long Snowflake-style numeric segments (`> 6` digits) inside a
+/// human-readable task identifier (`P10006-G30927030847488-E30927030847489` ->
+/// `P10006-G…47488-E…47489`) while keeping short legacy IDs intact.
+pub(crate) fn compact_identifier(identifier: &str) -> String {
+    let mut out = String::with_capacity(identifier.len());
+    for (idx, seg) in identifier.split('-').enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        let (prefix, digits) = match seg.as_bytes().first().copied() {
+            Some(b'P' | b'G' | b'E' | b'A' | b'R') => (&seg[..1], &seg[1..]),
+            _ => ("", seg),
+        };
+        if digits.len() > 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            out.push_str(prefix);
+            out.push('…');
+            out.push_str(&digits[digits.len() - 5..]);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
 /// Compact warning status shown at the end of result metadata. The full
 /// reader-facing explanation lives in the hover tooltip and accessible name.
 pub(crate) fn evidence_gap_tag(id: impl Into<ElementId>, summary: String, cx: &App) -> AnyElement {
@@ -1216,5 +1240,15 @@ mod tests {
             wrapped.contains("\nExecution blocked:"),
             "must preserve explicit newline before block reason: {wrapped}"
         );
+    }
+
+    #[test]
+    fn compact_identifier_shortens_long_snowflake_segments() {
+        assert_eq!(
+            super::compact_identifier("P10006-G30927030847488-E30927030847489"),
+            "P10006-G…47488-E…47489"
+        );
+        assert_eq!(super::compact_identifier("P10006-G10032"), "P10006-G10032");
+        assert_eq!(super::compact_identifier("E30927030847489"), "E…47489");
     }
 }

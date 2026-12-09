@@ -338,7 +338,7 @@ fn run_worker(
     if codex {
         crate::codex::configure_command(&mut cmd, &request);
     } else {
-        if supports_standalone(&request.executable, &request.directory) {
+        if supports_standalone(&request.executable) {
             cmd.arg("--standalone");
         }
         cmd.args([
@@ -840,7 +840,7 @@ fn is_native_binary(path: &Path) -> bool {
 
 /// OpenCode v2+ requires `--standalone` to bypass its background service,
 /// whereas v1.x exits with `--help` when passed that unknown flag.
-fn supports_standalone(executable: &Path, directory: &Path) -> bool {
+fn supports_standalone(executable: &Path) -> bool {
     if !is_native_binary(executable) {
         return true;
     }
@@ -852,9 +852,17 @@ fn supports_standalone(executable: &Path, directory: &Path) -> bool {
     {
         return cached;
     }
-    let supported = match capture(executable, directory, &["--help"]) {
-        Ok(help) if !help.trim().is_empty() => help.contains("--standalone"),
-        _ => true,
+    let supported = match std::process::Command::new(executable).arg("--help").output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stdout.trim().is_empty() && stderr.trim().is_empty() {
+                true
+            } else {
+                stdout.contains("--standalone") || stderr.contains("--standalone")
+            }
+        }
+        Err(_) => true,
     };
     if let Ok(mut guard) = cache.lock() {
         guard.insert(executable.to_path_buf(), supported);
@@ -864,7 +872,7 @@ fn supports_standalone(executable: &Path, directory: &Path) -> bool {
 
 pub fn discover(executable: &Path, directory: &Path) -> Result<(String, Vec<String>), String> {
     let version = capture(executable, directory, &["--version"])?;
-    let raw = if supports_standalone(executable, directory) {
+    let raw = if supports_standalone(executable) {
         capture(executable, directory, &["models", "--standalone"])?
     } else {
         capture(executable, directory, &["models"])?

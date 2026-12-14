@@ -1,15 +1,11 @@
-//! Sidebar navigation opens completed research results and preserves automation periods.
+//! Sidebar navigation opens completed research results and keeps step
+//! neighbors inside the goal.
 //!
 //! The existing `--qa-sidebar` entry calls this after its startup checks, so the
-//! suite exercises real Previous/Next/Overview/Back controls without adding a
-//! new dispatch flag.
+//! suite exercises real Previous/Next/Back controls without adding a new
+//! dispatch flag.
 use crate::{
     app::{Scope, TaskApp},
-    automation::{
-        AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-        OccurrenceStatus, TimeWindow, TriggerSource,
-    },
-    automation_schedule::{Schedule, ScheduleSpec},
     domain::{Stage, Store},
     persistence::Storage,
 };
@@ -25,12 +21,6 @@ struct Fixture {
     research_goal: u64,
     research_steps: Vec<u64>,
     research_runs: Vec<u64>,
-    first_automation: u64,
-    first_period: u64,
-    first_steps: Vec<u64>,
-    second_period: u64,
-    other_period: u64,
-    other_second_period: u64,
 }
 
 fn store() -> Store {
@@ -48,107 +38,8 @@ fn store() -> Store {
     store
 }
 
-fn template() -> crate::automation::AutomationTemplate {
-    crate::automation_execution::build_template("Track public filings", "A cited note").unwrap()
-}
-
-fn add_automation(store: &mut Store, name: &str) -> u64 {
-    store
-        .create_automation_draft(
-            1,
-            AutomationShape::Research,
-            name.into(),
-            "Track public filings".into(),
-            "A cited note".into(),
-            Schedule {
-                spec: ScheduleSpec::Daily {
-                    hour: 8,
-                    minute: 30,
-                },
-                timezone: "Asia/Shanghai".into(),
-            },
-            AutomationPolicy::default(),
-            Some(template()),
-            1_000,
-        )
-        .unwrap()
-}
-
-fn add_period(store: &mut Store, automation: u64, scheduled: i64) -> u64 {
-    let definition = store.automation(automation).unwrap().clone();
-    let occurrence = AutomationOccurrence {
-        id: store.next_occurrence_id().unwrap(),
-        automation_id: automation,
-        definition_version: definition.version,
-        source: TriggerSource::Scheduled,
-        trigger_key: crate::automation::scheduled_trigger_key(automation, scheduled),
-        scheduled_for: Some(scheduled),
-        requested_at: None,
-        actual_started_at: Some(scheduled + 60),
-        timezone: definition.schedule.timezone.clone(),
-        reference_time: scheduled,
-        data_window: TimeWindow::unresolved("navigation QA window"),
-        snapshot: AutomationOccurrenceSnapshot {
-            objective: definition.objective.clone(),
-            expected_result: definition.expected_result.clone(),
-            shape: Some(definition.shape),
-            template: definition.template.clone().unwrap(),
-            models: [
-                "fixture/plan",
-                "fixture/collect",
-                "fixture/analyze",
-                "fixture/advise",
-            ]
-            .map(String::from),
-            agents: Default::default(),
-            materials: vec![],
-            policy: definition.policy.clone(),
-            approval_version: definition.version,
-            approval_signature: "navigation QA approval".into(),
-        },
-        status: OccurrenceStatus::Running,
-        reason: None,
-        research_goal_id: None,
-        research_goal_ids: vec![],
-        research_topic_id: None,
-        run_ids: vec![],
-        final_run_id: None,
-        unread: false,
-        skipped_count: 0,
-        skipped_from: None,
-        skipped_to: None,
-        created_at: scheduled,
-        deadline_at: None,
-        retry_requested_at: None,
-    };
-    store.materialize_occurrence(occurrence).unwrap().id
-}
-
-fn finish_steps(store: &mut Store, occurrence: u64) -> Vec<u64> {
-    let steps = store.automation_period_steps(occurrence);
-    for step in &steps {
-        let mut run = store.prepare_run(*step).unwrap();
-        run.automation_occurrence_id = Some(occurrence);
-        run.status = "Succeeded".into();
-        run.output = format!("Completed navigation report for step {step}");
-        store.push_run(run);
-        store.set_stage(*step, Stage::Done).unwrap();
-    }
-    steps
-}
-
 fn fixture() -> (Store, Fixture) {
     let mut store = store();
-    let first_automation = add_automation(&mut store, "First automation");
-    let second_automation = add_automation(&mut store, "Second automation");
-    let first_period = add_period(&mut store, first_automation, 1_000);
-    let second_period = add_period(&mut store, first_automation, 3_000);
-    let other_period = add_period(&mut store, second_automation, 5_000);
-    let other_second_period = add_period(&mut store, second_automation, 7_000);
-    let _ = finish_steps(&mut store, second_period);
-    let _ = finish_steps(&mut store, other_period);
-    let _ = finish_steps(&mut store, other_second_period);
-    let first_steps = finish_steps(&mut store, first_period);
     let research_goal = store
         .create_research_goal(
             "Completed ordinary research".into(),
@@ -175,12 +66,6 @@ fn fixture() -> (Store, Fixture) {
             research_goal,
             research_steps,
             research_runs,
-            first_automation,
-            first_period,
-            first_steps,
-            second_period,
-            other_period,
-            other_second_period,
         },
     )
 }
@@ -189,80 +74,21 @@ fn verify_structural_paths(
     cx: &mut HeadlessAppContext,
     app: &Entity<TaskApp>,
     handle: AnyWindowHandle,
-    fixture: &Fixture,
 ) {
-    // Real workspace-menu Settings action captures the caller page.
+    // The workspace-menu Settings action preserves the calling list filter.
     cx.update_window(handle, |_, w, cx| {
         app.update(cx, |a, cx| {
-            // Make the Automations list genuinely scrollable so the Settings
-            // return frame proves scroll restoration rather than a clamped 0.
-            for index in 0..40u64 {
-                let _ = a.store.create_automation_draft(
-                    1,
-                    AutomationShape::Research,
-                    format!("Scroll fixture {index}"),
-                    "Track the scroll fixture".into(),
-                    "A short note".into(),
-                    Schedule {
-                        spec: ScheduleSpec::Daily {
-                            hour: 8,
-                            minute: 30,
-                        },
-                        timezone: "Asia/Shanghai".into(),
-                    },
-                    AutomationPolicy::default(),
-                    Some(template()),
-                    2_000 + index as i64,
-                );
-            }
             a.structural_navigation();
-            a.navigate(crate::app::Scope::Automations, w, cx);
+            a.navigate(crate::app::Scope::All, w, cx);
+            a.set_query("Row".into());
             cx.notify();
         });
     })
     .unwrap();
-    let mut captured_settings_scroll = 0.0f32;
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        w.render_frame(cx);
-        assert!(
-            app.read(cx).store.automations().len() >= 40,
-            "scroll fixture must be visible"
-        );
-        let max = app.read(cx).automation_ui.scroll.max_offset();
-        assert!(
-            max.y > px(70.),
-            "automation list rows must overflow the viewport; max_offset={max:?}"
-        );
-        app.update(cx, |a, _| {
-            a.automation_ui.scroll.scroll_to_item(40);
-        });
-        w.render_frame(cx);
-        assert!(
-            app.read(cx).automation_ui.scroll.offset().y <= px(-70.),
-            "automation list scroll offset must be set before Settings"
-        );
-        assert!(
-            app.read(cx).automation_ui.scroll.top_item() >= 30,
-            "last automation rows are reachable with real scrolling"
-        );
-        println!(
-            "automation scroll fixture: max_offset={:?} top_item={}",
-            max,
-            app.read(cx).automation_ui.scroll.top_item()
-        );
-    })
-    .unwrap();
-    cx.update_window(handle, |_, w, cx| {
         w.click("workspace-menu", cx);
         w.render_frame(cx);
-        assert!(
-            app.read(cx).automation_ui.scroll.offset().y <= px(-70.),
-            "opening the workspace menu must not reset caller scroll"
-        );
-    })
-    .unwrap();
-    cx.update_window(handle, |_, w, cx| {
         w.within("popup-menu").click(3usize, cx);
         w.render_frame(cx);
     })
@@ -277,59 +103,9 @@ fn verify_structural_paths(
             w.try_find("navigation-back").is_some(),
             "workspace-menu Settings captures its caller"
         );
-        assert_eq!(
-            w.focused(cx),
-            Some(app.read(cx).focus.clone()),
-            "closing the workspace menu restores page focus for keyboard Back"
-        );
-        let captured_scroll = a
-            .return_frames()
-            .last()
-            .and_then(|frame| {
-                frame
-                    .scroll
-                    .get(crate::navigation_route::ScrollKey::PeriodBody)
-            })
-            .map(|(_, y)| y)
-            .unwrap_or(0.0);
-        assert!(
-            captured_scroll <= -70.0,
-            "Settings return frame captures the caller scroll"
-        );
-        captured_settings_scroll = captured_scroll;
     })
     .unwrap();
     cx.update_window(handle, |_, w, cx| {
-        w.press("cmd-[", cx);
-        w.render_frame(cx);
-    })
-    .unwrap();
-    cx.update_window(handle, |_, _, cx| {
-        let a = app.read(cx);
-        assert_eq!(a.scope(), crate::app::Scope::Automations);
-        let restored = a.automation_ui.scroll.offset().y.as_f32();
-        assert!(
-            (restored - captured_settings_scroll).abs() <= 1.0,
-            "Cmd+[ restores the exact captured caller scroll: captured={captured_settings_scroll} restored={restored}"
-        );
-    })
-    .unwrap();
-
-    // The same action preserves a list filter.
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
-            a.structural_navigation();
-            a.navigate(crate::app::Scope::All, w, cx);
-            a.set_query("Row".into());
-            cx.notify();
-        });
-    })
-    .unwrap();
-    cx.update_window(handle, |_, w, cx| {
-        w.click("workspace-menu", cx);
-        w.render_frame(cx);
-        w.within("popup-menu").click(3usize, cx);
-        w.render_frame(cx);
         w.click("navigation-back", cx);
         w.render_frame(cx);
     })
@@ -338,34 +114,6 @@ fn verify_structural_paths(
         let a = app.read(cx);
         assert_eq!(a.scope(), crate::app::Scope::All);
         assert_eq!(a.query(), "Row", "Settings Back preserves the list filter");
-    })
-    .unwrap();
-
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
-            a.structural_navigation();
-            a.navigate(crate::app::Scope::AutomationRuns, w, cx);
-            let (links, current) = a.navigation_path();
-            assert_eq!(
-                links.first().map(|(_, title, _)| title.as_str()),
-                Some("Automations"),
-                "Automation results belong to Automations"
-            );
-            assert_eq!(current, "Automation results");
-
-            a.open_occurrence_result(fixture.first_period, w, cx);
-            assert_eq!(a.period_overlay(), Some(fixture.first_period));
-            a.close_occurrence_result(w, cx);
-            assert_eq!(a.scope(), crate::app::Scope::AutomationRuns);
-            a.go_back(w, cx);
-            assert_eq!(
-                a.scope(),
-                crate::app::Scope::Automations,
-                "Automation results fall back to Automations, never Research"
-            );
-            a.open_task(fixture.first_steps[0], w, cx);
-            cx.notify();
-        });
     })
     .unwrap();
 }
@@ -393,7 +141,7 @@ pub fn run() {
             view.update(cx, |a, cx| {
                 a.attach_storage(Storage::new(path.clone()), w, cx);
                 a.store = store.clone();
-                a.open_task(fixture.first_steps[0], w, cx);
+                a.open_task(fixture.research_steps[0], w, cx);
                 cx.notify();
             });
             app = Some(view.clone());
@@ -404,8 +152,7 @@ pub fn run() {
     let handle: AnyWindowHandle = window.into();
 
     exercise_completed_research(&mut cx, &app, handle, &fixture, "light");
-    exercise(&mut cx, &app, handle, &fixture, "light");
-    verify_structural_paths(&mut cx, &app, handle, &fixture);
+    verify_structural_paths(&mut cx, &app, handle);
     screenshot(&mut cx, handle, &root, "navigation-light.png");
     cx.update_window(handle, |_, w, cx| {
         Theme::change(ThemeMode::Dark, Some(w), cx);
@@ -413,8 +160,7 @@ pub fn run() {
     })
     .unwrap();
     exercise_completed_research(&mut cx, &app, handle, &fixture, "dark");
-    exercise(&mut cx, &app, handle, &fixture, "dark");
-    verify_structural_paths(&mut cx, &app, handle, &fixture);
+    verify_structural_paths(&mut cx, &app, handle);
     screenshot(&mut cx, handle, &root, "navigation-dark.png");
     println!("Sidebar navigation QA passed · {}", root.display());
 }
@@ -509,172 +255,6 @@ fn exercise_completed_research(
             .unwrap();
         }
     }
-}
-
-fn exercise(
-    cx: &mut HeadlessAppContext,
-    app: &Entity<TaskApp>,
-    handle: AnyWindowHandle,
-    fixture: &Fixture,
-    theme: &str,
-) {
-    let first = fixture.first_steps[0];
-    let middle = fixture.first_steps[1];
-    let last = fixture.first_steps[2];
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
-            // This case tests the structural-fallback API on purpose: no
-            // user drill-down origin is recorded before opening the step.
-            a.structural_navigation();
-            a.open_task(first, w, cx)
-        });
-        w.render_frame(cx);
-        assert!(
-            w.find("period-overview").visible(),
-            "{theme}: automation step detail needs a separate overview action"
-        );
-        assert_eq!(
-            w.find("previous-task").disabled(),
-            Some(true),
-            "{theme}: the first step must not wrap into another period"
-        );
-        assert_ne!(
-            w.find("next-task").disabled(),
-            Some(true),
-            "{theme}: the middle step must offer the next step"
-        );
-
-        w.click("next-task", cx);
-        assert_eq!(
-            app.read(cx).selected(),
-            Some(middle),
-            "{theme}: next stays inside the period"
-        );
-        w.render_frame(cx);
-        w.click("next-task", cx);
-        assert_eq!(
-            app.read(cx).selected(),
-            Some(last),
-            "{theme}: the last step remains inside the period"
-        );
-        w.render_frame(cx);
-        assert_eq!(
-            w.find("next-task").disabled(),
-            Some(true),
-            "{theme}: the last step must not wrap into another period"
-        );
-        w.click("previous-task", cx);
-        assert_eq!(
-            app.read(cx).selected(),
-            Some(middle),
-            "{theme}: previous returns to the preceding period step"
-        );
-
-        // The separate Overview action opens this exact period, not a step.
-        w.click("period-overview", cx);
-        let (overview_owner, overview_dialog) = {
-            let a = app.read(cx);
-            (a.automation_ui.selected, a.period_overlay())
-        };
-        assert_eq!(
-            overview_owner,
-            Some(fixture.first_automation),
-            "{theme}: Overview keeps the owning automation"
-        );
-        assert_eq!(
-            overview_dialog,
-            Some(fixture.first_period),
-            "{theme}: Overview opens the current period"
-        );
-        app.update(cx, |a, cx| a.close_occurrence_result(w, cx));
-
-        // Back from a step restores the same period dialog.
-        app.update(cx, |a, cx| {
-            a.structural_navigation();
-            a.open_task(last, w, cx);
-        });
-        w.render_frame(cx);
-        w.click("navigation-back", cx);
-        let (scope, automation, dialog) = {
-            let a = app.read(cx);
-            (a.scope(), a.automation_ui.selected, a.period_overlay())
-        };
-        assert_eq!(
-            scope,
-            Scope::Automations,
-            "{theme}: Back opens the owning automation"
-        );
-        assert_eq!(automation, Some(fixture.first_automation));
-        assert_eq!(
-            dialog,
-            Some(fixture.first_period),
-            "{theme}: Back must restore the same period"
-        );
-        app.update(cx, |a, cx| a.close_occurrence_result(w, cx));
-
-        // Reports keep the same period-scoped neighbor controls.
-        app.update(cx, |a, cx| a.open_sidebar_task(middle, w, cx));
-        w.render_frame(cx);
-        assert_eq!(
-            app.read(cx).task_result_context(),
-            Some(middle),
-            "{theme}: completed steps open their report"
-        );
-        assert!(w.find("previous-task").visible());
-        assert!(w.find("next-task").visible());
-        assert!(w.find("period-overview").visible());
-        w.click("next-task", cx);
-        assert_eq!(
-            app.read(cx).task_result_context(),
-            Some(last),
-            "{theme}: report navigation stays inside the period"
-        );
-        assert_eq!(app.read(cx).scope(), Scope::All);
-
-        assert!(w.try_find("open-tasks-menu").is_none());
-        let current_period_steps: std::collections::HashSet<_> = app
-            .read(cx)
-            .store
-            .automation_period_steps(fixture.first_period)
-            .into_iter()
-            .collect();
-        let foreign_steps: std::collections::HashSet<_> = app
-            .read(cx)
-            .store
-            .automation_period_steps(fixture.second_period)
-            .into_iter()
-            .chain(
-                app.read(cx)
-                    .store
-                    .automation_period_steps(fixture.other_period),
-            )
-            .chain(
-                app.read(cx)
-                    .store
-                    .automation_period_steps(fixture.other_second_period),
-            )
-            .collect();
-        assert!(
-            current_period_steps.contains(&last),
-            "{theme}: the viewed step belongs to the expected period"
-        );
-        assert!(
-            !foreign_steps.contains(&last),
-            "{theme}: navigation reached another automation period"
-        );
-    })
-    .unwrap();
-
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |a, cx| {
-            // This case tests the structural-fallback API on purpose: no
-            // user drill-down origin is recorded before opening the step.
-            a.structural_navigation();
-            a.open_task(first, w, cx)
-        });
-        w.render_frame(cx);
-    })
-    .unwrap();
 }
 
 fn screenshot(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, directory: &Path, name: &str) {

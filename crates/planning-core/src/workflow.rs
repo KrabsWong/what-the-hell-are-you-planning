@@ -38,8 +38,8 @@ pub struct TaskStatus {
     pub execution: ExecutionStatus,
     pub group: Option<ExecutionGroup>,
     pub reason: String,
-    /// Exact barrier/pool phrase for automation surfaces. `None` keeps the
-    /// ordinary phase/execution label.
+    /// Exact barrier phrase for status surfaces. `None` keeps the ordinary
+    /// phase/execution label.
     pub display_label: Option<String>,
 }
 impl TaskStatus {
@@ -97,8 +97,7 @@ impl Store {
                     .as_ref()
                     .is_some_and(|research| research.kind != ResearchKind::Goal)
             })
-            .and_then(|_| self.automation_execution_eligibility(id));
-        let automation_step = eligibility.is_some();
+            .map(|_| self.execution_eligibility(id));
         let ordinary_submitted = self.goal_execution_state(goal).is_active()
             || batch.is_some_and(|b| b.contains_pending(goal))
             || self.runs().iter().any(|r| {
@@ -110,20 +109,13 @@ impl Store {
                     && (r.task_id == id
                         || (goal == id && self.owning_research_goal(r.task_id) == Some(id)))
             });
-        // An automation period owns its own submitted/wait state. A paused
-        // definition does not pause an active period, and an empty ordinary
-        // batch must not turn a between-step automation state into Paused.
-        let submitted = eligibility
-            .as_ref()
-            .map(|value| value.period_is_active())
-            .unwrap_or(ordinary_submitted);
+        let submitted = ordinary_submitted;
         if task.is_some_and(|t| t.stage == crate::domain::Stage::Cancelled)
             && !matches!(execution, Running | Queued | Retrying)
         {
             execution = Stage(crate::domain::Stage::Cancelled);
         }
-        let stopped = !automation_step
-            && !submitted
+        let stopped = !submitted
             && task.is_some_and(|t| t.stage == crate::domain::Stage::InProgress)
             && matches!(execution, Stage(crate::domain::Stage::InProgress));
         if stopped {
@@ -136,12 +128,12 @@ impl Store {
                 crate::domain::Stage::Cancelled
             }
             Running => crate::domain::Stage::InProgress,
-            Queued | Retrying | Paused | Stopping if submitted => crate::domain::Stage::InProgress,
+            Queued | Retrying | Paused if submitted => crate::domain::Stage::InProgress,
             Waiting if submitted => crate::domain::Stage::InProgress,
             Blocked => task
                 .map(|t| t.stage)
                 .unwrap_or(crate::domain::Stage::Backlog),
-            Queued | Retrying | Paused | Stopping => task
+            Queued | Retrying | Paused => task
                 .map(|t| t.stage)
                 .unwrap_or(crate::domain::Stage::Backlog),
             Done => crate::domain::Stage::Done,
@@ -453,7 +445,6 @@ mod tests {
         assert_eq!(waiting.phase, Stage::InProgress);
         assert_eq!(waiting.group, Some(ExecutionGroup::Waiting));
         assert!(waiting.reason.contains("Collect"));
-        assert!(waiting.reason.contains("automatically"));
         assert!(AllStatus::Stage(Stage::InProgress).matches(&waiting));
         assert!(AllStatus::Execution(ExecutionGroup::Waiting).matches(&waiting));
         assert!(!AllStatus::Stage(Stage::Backlog).matches(&waiting));

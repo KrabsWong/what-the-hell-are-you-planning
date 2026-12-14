@@ -348,8 +348,7 @@ pub fn apply_material_add(
             })?;
         if &runtime_stamp(store, before.goal) != runtime {
             return Err(ScopedEditError::Conflict(
-                "A run or automation period changed for this goal after the material was prepared."
-                    .into(),
+                "A run changed for this goal after the material was prepared.".into(),
             ));
         }
     }
@@ -573,8 +572,7 @@ pub fn apply_material_remove(
             })?;
         if &runtime_stamp(store, before.goal) != runtime {
             return Err(ScopedEditError::Conflict(
-                "A run or automation period changed for this goal after the material was prepared."
-                    .into(),
+                "A run changed for this goal after the material was prepared.".into(),
             ));
         }
     }
@@ -894,30 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn frozen_period_material_add_is_rejected_before_attachment() {
-        let (mut store, directory, task, attachment, imported) = fixture();
-        store.task_mut(task).unwrap().automation_id = Some(1);
-        let before = store.clone();
-        assert!(matches!(
-            prepare_material_add(
-                &store,
-                &directory,
-                task,
-                vec![attachment.clone()],
-                vec![imported]
-            ),
-            Err(ScopedEditError::Rejected(_))
-        ));
-        assert_eq!(store, before);
-        assert!(
-            crate::attachments::resolve(&directory, &attachment)
-                .unwrap()
-                .exists()
-        );
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn add_inverse_restores_goal_approval_and_stage_for_research_material() {
         let directory = temp_dir();
         let mut store = Store::empty();
@@ -1048,7 +1022,6 @@ mod tests {
                 research_kind: None,
                 sources: vec![],
                 input_signature: String::new(),
-                automation_occurrence_id: None,
                 planning_owner: None,
                 deadline_at: None,
                 auto_retry_attempt: 0,

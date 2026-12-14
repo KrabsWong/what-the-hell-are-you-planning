@@ -103,34 +103,22 @@ impl TaskApp {
     ) {
         if self.server_research_mode() {
             match target {
-                ArchiveTarget::Task(id) => {
-                    let automation_owned = self
-                        .store
-                        .task(id)
-                        .is_some_and(|task| self.store.task_is_automation_owned(task));
-                    if !automation_owned {
-                        self.show_save_error(
-                            "Deleting an archived Research goal is managed by the central server.",
-                            cx,
-                        );
-                        return;
-                    }
+                ArchiveTarget::Task(_) => {
+                    self.show_save_error(
+                        "Deleting an archived Research goal is managed by the central server.",
+                        cx,
+                    );
+                    return;
                 }
                 ArchiveTarget::Topic(id) => {
-                    let automation_owned = self
-                        .store
-                        .topic(id)
-                        .is_some_and(|topic| self.store.topic_is_automation_owned(topic));
-                    if !automation_owned {
-                        if let Err(error) = self.submit_server_command(
-                            "Deleting the archived topic on the central server",
-                            crate::server_client::ServerCommand::DeleteTopic { id },
-                            cx,
-                        ) {
-                            self.show_save_error(error, cx);
-                        }
-                        return;
+                    if let Err(error) = self.submit_server_command(
+                        "Deleting the archived topic on the central server",
+                        crate::server_client::ServerCommand::DeleteTopic { id },
+                        cx,
+                    ) {
+                        self.show_save_error(error, cx);
                     }
+                    return;
                 }
             }
         }
@@ -189,18 +177,6 @@ impl TaskApp {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Automation periods and their steps are owned by the automation, not by
-        // Research. They are archived with their automation, never individually.
-        if let ArchiveTarget::Task(id) = target
-            && self
-                .store
-                .task(id)
-                .is_some_and(|task| task.automation_id.is_some())
-        {
-            self.toast = "Automation steps are archived with their automation.".into();
-            cx.notify();
-            return;
-        }
         let runs = target.runs(&self.store);
         if runs.is_empty() {
             self.confirm_archive(target, cx);
@@ -247,41 +223,29 @@ impl TaskApp {
         if self.server_research_mode() {
             match target {
                 ArchiveTarget::Task(goal) => {
-                    let automation_owned = self
-                        .store
-                        .task(goal)
-                        .is_some_and(|task| self.store.task_is_automation_owned(task));
-                    if !automation_owned {
-                        if let Err(error) = self.submit_server_command(
-                            "Archiving the research goal on the central server",
-                            crate::server_client::ServerCommand::GoalArchive { goal },
-                            cx,
-                        ) {
-                            self.error = error;
-                            cx.notify();
-                        }
-                        return;
+                    if let Err(error) = self.submit_server_command(
+                        "Archiving the research goal on the central server",
+                        crate::server_client::ServerCommand::GoalArchive { goal },
+                        cx,
+                    ) {
+                        self.error = error;
+                        cx.notify();
                     }
+                    return;
                 }
                 ArchiveTarget::Topic(topic) => {
-                    let automation_owned = self
-                        .store
-                        .topic(topic)
-                        .is_some_and(|topic| self.store.topic_is_automation_owned(topic));
-                    if !automation_owned {
-                        if let Err(error) = self.submit_server_command(
-                            "Archiving the topic on the central server",
-                            crate::server_client::ServerCommand::PatchTopic {
-                                id: topic,
-                                body: serde_json::json!({ "archived": true }),
-                            },
-                            cx,
-                        ) {
-                            self.error = error;
-                            cx.notify();
-                        }
-                        return;
+                    if let Err(error) = self.submit_server_command(
+                        "Archiving the topic on the central server",
+                        crate::server_client::ServerCommand::PatchTopic {
+                            id: topic,
+                            body: serde_json::json!({ "archived": true }),
+                        },
+                        cx,
+                    ) {
+                        self.error = error;
+                        cx.notify();
                     }
+                    return;
                 }
             }
         }

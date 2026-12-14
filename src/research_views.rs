@@ -29,7 +29,6 @@ impl TaskApp {
             .iter()
             .filter(|t| {
                 !self.store.task_is_archived(t.id)
-                    && t.automation_id.is_none()
                     && t.research
                         .as_ref()
                         .is_some_and(|r| r.kind == ResearchKind::Goal)
@@ -879,7 +878,6 @@ impl TaskApp {
                     crate::execution_status::ExecutionStatus::Running
                         | crate::execution_status::ExecutionStatus::Queued
                         | crate::execution_status::ExecutionStatus::Retrying
-                        | crate::execution_status::ExecutionStatus::Stopping
                 )
             });
         if let Some(run) = self

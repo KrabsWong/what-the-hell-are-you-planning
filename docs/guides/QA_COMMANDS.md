@@ -26,7 +26,7 @@ Build once and invoke the dispatch binary directly. Each entry uses an isolated 
 target/debug/what-the-hell-are-you-planning --qa-<entry>
 ```
 
-The original 49-entry standalone offline baseline is listed below: 45 in the table and 4 named after it. Additional entries are documented under Supplemental focused entries and in the [application scrolling](../qa/APPLICATION_SCROLL.md) and [automation dialog scrolling](../qa/AUTOMATION_DIALOG_SCROLL.md) guides. The two crash-child modes are excluded from this list. Three entries share one intake-acceptance implementation: `--qa`, `--qa-intake` and `--qa-projects`. `--qa-workspace` is the empty-workspace/theme suite; the onboarding/upgrade suite is `--qa-onboarding`.
+The standalone offline baseline is listed below. Additional entries are documented under Supplemental focused entries and in the [application scrolling](../qa/APPLICATION_SCROLL.md) guide. The crash-child mode is excluded from this list. Three entries share one intake-acceptance implementation: `--qa`, `--qa-intake` and `--qa-projects`. `--qa-workspace` is the empty-workspace/theme suite; the onboarding/upgrade suite is `--qa-onboarding`.
 
 | Entry | Runner / purpose |
 | --- | --- |
@@ -43,20 +43,15 @@ The original 49-entry standalone offline baseline is listed below: 45 in the tab
 | `--qa-retries` | Automatic retry and retry-wait behavior |
 | `--qa-render-perf` | Render benchmark; requires `PLANNING_PERF_WORKSPACE` |
 | `--qa-result-layout` | Result-first layout and status presentation |
-| `--qa-recovery-scroll` | Recovery list scrolling |
-| `--qa-recovery` | Interrupted-session inspection, recovery and resume |
 | `--qa-sidebar` | Sidebar navigation and selection |
 | `--qa-topic-migration` | Legacy topic migration |
 | `--qa-topic-actions` | Goal and topic actions |
 | `--qa-topics` | Topic navigation, editing, persistence and manual completion |
 | `--qa-calendar` | Hidden date controls and preserved dates |
 | `--qa-onboarding` | Workspace onboarding, upgrade/retry and lock transfer |
-| `--qa-concurrency` | Research and automation concurrency pools |
-| `--qa-execution-eligibility` | Shared automation phase/queue status labels at both window sizes and themes |
+| `--qa-concurrency` | Research concurrency pools |
+| `--qa-execution-eligibility` | Shared phase and queue status labels at both window sizes and themes |
 | `--qa-simplify` | Compact result-first interaction and toolbar alignment |
-| `--qa-automation` | Fake-clock automation creation, scheduling, queues and recovery |
-| `--qa-automation-perf` | Legacy attachment-latency diagnostic at 1,000 periods; correctness exit still gates |
-| `--qa-live-performance` | Required live-backend 500/1,000 p95 gate; 50 ms per-operation threshold |
 | `--qa-batch` | Approved goal batch execution |
 | `--qa-publishing` | Offline publishing settings, status labels and verification |
 | `--qa-settings` | Agent/model profiles, inheritance, paths and restart |
@@ -69,13 +64,11 @@ The original 49-entry standalone offline baseline is listed below: 45 in the tab
 | `--qa-global-search` | Global search overlay and navigation context |
 | `--qa-header-layout` | Header layout regression fixture |
 | `--qa-navigation-context` | Exit decisions, dirty drafts and preserved navigation context |
-| `--qa-planning` | Automation planning attempt fixture |
 | `--qa-research-inputs` | T21 impact confirmation and retained-version reader |
 | `--qa-result-presentation` | Typed result presentation and freshness labels |
-| `--qa-t11` | T11 interface regression fixture |
 | `--qa-task-edit` | T13 real task-editor save/confirm/retry and scoped Undo |
 
-Four standalone entries are not repeated in the table: `--qa-dispatch-admission`, `--qa-keyboard-visual`, `--qa-live-persistence` and `--qa-set-read`. They are part of the release ledger; `--qa-live-performance` is in the table as the required p95 gate.
+Three standalone entries are not repeated in the table: `--qa-dispatch-admission`, `--qa-keyboard-visual` and `--qa-live-persistence`. They are part of the release ledger.
 
 `--qa-render-perf` requires a closed, frozen, isolated workspace copy. It rejects WAL or journal sidecars; checkpoint and close the disposable source before copying it. Version 4 is loaded through a private temporary copy, leaving the supplied fixture unchanged:
 
@@ -84,7 +77,7 @@ PLANNING_PERF_WORKSPACE=/path/to/isolated/workspace.sqlite3 \
   target/debug/what-the-hell-are-you-planning --qa-render-perf
 ```
 
-Do not point `PLANNING_PERF_WORKSPACE` at the live workspace. `--qa-automation-perf` creates a 1,000-period disposable fixture under `.local/automation-perf/<pid>/` and records one legacy attachment save-block sample. That sample is a non-gating diagnostic; only its nonzero process exit gates correctness. Required responsiveness is `--qa-live-performance`, which runs the 500- and 1,000-occurrence live fixtures and fails on any per-operation p95 at or above 50 ms.
+Do not point `PLANNING_PERF_WORKSPACE` at the live workspace.
 
 ## Release gate runner
 
@@ -96,18 +89,16 @@ python3 script/run_review_gate.py \
   --output /path/to/new/gate \
   --source-root /path/to/frozen/source \
   --binary /path/to/reviewed/candidate \
-  --expected-sha256 <64-hex-digest> \
-  --fixture-db /path/to/closed-v4-fixture.sqlite3
+  --expected-sha256 <64-hex-digest>
 ```
 
 - `--self-test` runs in-memory classification checks only; it launches no QA entry.
-- `--qa-automation-perf` keeps every raw `ui_save_block_ms` and fixture-period count in `index.json`, classifies the sample as `diagnostic`, and does not gate on its latency.
-- `--qa-live-performance` is required. The runner checks the explicit 50,000 µs target, actual 500/1,000 fixture occurrence counts, every required operation, and each numeric, finite, nonnegative `p95_us` strictly below 50,000. Missing coverage, nonnumeric/boolean values or any failed gate fails the ledger closed; the final result list must also contain the live entry.
-- The final `GATE_SUMMARY` distinguishes `passed`, `passed_with_non_gating_diagnostics` and `failed`; a diagnostic is never reported as a pass. Any functional failure or required live-performance failure still exits nonzero.
+- The runner enumerates every `--qa*` entrypoint compiled into `src/main.rs`, records each log and exit code, and fails closed when a historical entrypoint disappears or any entry exits nonzero.
+- The final `GATE_SUMMARY` reports `passed` or `failed`; any nonzero exit or timeout exits the ledger nonzero.
 
 ## Live opt-ins
 
-These are not part of the offline 33-entry sweep:
+These are not part of the offline sweep:
 
 ```bash
 cargo run --features qa -- --materials-live
@@ -152,22 +143,20 @@ Keep assertions and the failing scenario. Do not raise a timeout to hide a fixtu
 rapid reversal, and reduced motion. It captures light/dark rotation frames at the
 compact window size in an isolated workspace.
 
-These are additional offline entries added during the current optimization work. They do not replace or renumber the original 33-entry baseline.
+These are additional offline entries added during the current optimization work. They do not replace or renumber the baseline.
 
 ```bash
 target/debug/what-the-hell-are-you-planning --qa-header-layout
 target/debug/what-the-hell-are-you-planning --qa-result-presentation
 target/debug/what-the-hell-are-you-planning --qa-execution-eligibility
-target/debug/what-the-hell-are-you-planning --qa-planning
 target/debug/what-the-hell-are-you-planning --qa-global-search
 ```
 
 - `--qa-header-layout`: deep-report breadcrumb containment at 1000 and 1440 widths in both themes, including sidebar resizing and a downsized window.
-- `--qa-result-presentation`: typed result presentation states across ordinary and automation runs.
-- `PLANNING_REFRESH_PREVIEW=1 target/debug/what-the-hell-are-you-planning --qa-result-presentation`: opens an interactive isolated app with a completed three-step goal loaded lazily from a synthetic SQLite fixture, for checking the absence of false **Needs refresh** labels. It does not open the user's workspace or start scheduled work.
+- `--qa-result-presentation`: typed result presentation states across ordinary runs.
+- `PLANNING_REFRESH_PREVIEW=1 target/debug/what-the-hell-are-you-planning --qa-result-presentation`: opens an interactive isolated app with a completed three-step goal loaded lazily from a synthetic SQLite fixture, for checking the absence of false **Needs refresh** labels. It does not open the user's workspace or start agent work.
 - `--qa-execution-eligibility`: eligibility reason consistency across dispatch and display.
-- `--qa-planning`: planning ownership/revision and stale-response boundaries.
-- `--qa-global-search`: footer/⌘K search from every origin, domain filter, exact research/automation/period selection, deleted targets, dirty-form preservation, and Escape/focus restoration at 1440×920 and 1000×680 in both themes.
+- `--qa-global-search`: footer/⌘K search from every origin, domain filter, exact research/task selection, deleted targets, dirty-form preservation, and Escape/focus restoration at 1440×920 and 1000×680 in both themes.
 
 ## Native Liquid Glass preview
 

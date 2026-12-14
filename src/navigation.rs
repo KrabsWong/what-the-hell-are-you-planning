@@ -4,17 +4,12 @@
 use crate::app::{Scope, TaskApp};
 use crate::domain::Store;
 use gpui_kit::*;
-pub use planning_core::navigation_state::{
-    NeighborTarget, TaskNavigation, TaskNavigationContext, TaskNeighbor,
-};
+pub use planning_core::navigation_state::{NeighborTarget, TaskNeighbor};
 
 #[derive(Clone)]
 pub(crate) enum CrumbTarget {
     View(Scope),
     Task(u64),
-    Automation(u64),
-    AutomationDetail(u64),
-    AutomationResult { automation: u64, occurrence: u64 },
 }
 pub(crate) struct PendingResultNavigation {
     pub run_id: u64,
@@ -33,7 +28,6 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         if self.history_reader.is_none() || !self.store.run_body_is_lazy(run_id) {
             return false;
         }
@@ -45,13 +39,7 @@ impl TaskApp {
         {
             return false;
         }
-        let is_local_automation = self
-            .store
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id)
-            .is_some_and(|run| self.store.run_is_automation_owned(run));
-        if self.remote_attach.is_some() && !is_local_automation {
+        if self.remote_attach.is_some() {
             // Remote body reads cross the network; switch to the task/result
             // immediately with a loading placeholder instead of freezing the UI.
             self.request_run_body(run_id);
@@ -85,7 +73,6 @@ impl TaskApp {
                 .is_some_and(|task| self.store.task(task).is_none())
         {
             self.pending_result_navigation = None;
-            self.automation_ui.pending_period = None;
             return;
         }
         let failed = matches!(
@@ -144,37 +131,19 @@ impl TaskApp {
         }
     }
 
-    /// Ordinary research neighbors prefer completed results from either surface.
-    /// Automation detail navigation retains its period-specific surface policy.
+    /// Ordinary research neighbors open the sidebar's completed result when one
+    /// exists and fall back to the task detail otherwise.
     pub(crate) fn open_navigation_target(
         &mut self,
         target: &NeighborTarget,
-        open_result: bool,
+        _open_result: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match target {
-            NeighborTarget::Task(id) => {
-                if open_result
-                    || self
-                        .store
-                        .task(*id)
-                        .is_some_and(|task| task.automation_id.is_none())
-                {
-                    self.open_sidebar_task(*id, window, cx);
-                } else {
-                    self.open_task(*id, window, cx);
-                }
-            }
-            NeighborTarget::AutomationOverview {
-                automation,
-                occurrence,
-            } => self.open_period_overview(*automation, *occurrence, window, cx),
-        }
+        let NeighborTarget::Task(id) = target;
+        self.open_sidebar_task(*id, window, cx);
     }
 
-    /// Resolve at activation time. A task that disappeared after rendering uses
-    /// the same period's overview, never another automation or a generic run.
     pub(crate) fn open_task_neighbor(
         &mut self,
         neighbor: &TaskNeighbor,
@@ -188,32 +157,8 @@ impl TaskApp {
         self.open_navigation_target(&target, open_result, window, cx);
     }
 
-    pub(crate) fn open_period_overview(
-        &mut self,
-        automation: u64,
-        occurrence: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.store.automation(automation).is_none()
-            || self
-                .store
-                .occurrence(occurrence)
-                .is_none_or(|value| value.automation_id != automation)
-        {
-            return;
-        }
-        self.open_automation(automation, window, cx);
-        self.open_occurrence_result(occurrence, window, cx);
-    }
-
     pub(crate) fn displayed_run_id(&self) -> Option<u64> {
-        resolved_result_run_id(
-            &self.store,
-            self.task_result_context(),
-            self.period_overlay(),
-            self.selected_run(),
-        )
+        resolved_result_run_id(&self.store, self.task_result_context(), self.selected_run())
     }
 
     pub(crate) fn clear_navigation_overlays(&mut self) {
@@ -239,19 +184,6 @@ impl TaskApp {
         self.directory_project = None;
         self.clear_typed_overlays();
         self.error.clear();
-    }
-
-    /// Return to an automation's detail page with the settings dialog that
-    /// launched Edit or Replan reopened, so the flow does not fall back to All.
-    pub(crate) fn reopen_automation_settings(
-        &mut self,
-        id: u64,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.automation_ui.editing = None;
-        self.open_automation(id, w, cx);
-        self.open_automation_settings(w, cx);
     }
 
     pub(crate) fn go_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -283,45 +215,26 @@ impl TaskApp {
                         self.open_task(*id, w, cx);
                     }
                 }
-                CrumbTarget::Automation(id) => self.reopen_automation_settings(*id, w, cx),
-                CrumbTarget::AutomationDetail(id) => self.open_automation(*id, w, cx),
-                CrumbTarget::AutomationResult {
-                    automation,
-                    occurrence,
-                } => {
-                    // A step belongs to one period; Back restores that period's
-                    // result over the automation detail instead of the list.
-                    self.open_automation(*automation, w, cx);
-                    self.open_occurrence_result(*occurrence, w, cx);
-                }
             }
         }
     }
 }
 
 /// One resolved result selection for the reader, breadcrumbs, history and typed
-/// routes. Task/period context may select only runs owned by that context; the
-/// global results page may select only ordinary, non-archived runs. A missing or
+/// routes. Task context may select only runs owned by that task; the global
+/// results page may select only ordinary, non-archived runs. A missing or
 /// cross-context selection never falls back to an arbitrary global run.
 pub(crate) fn resolved_result_run_id(
     store: &Store,
     context_task: Option<u64>,
-    period: Option<u64>,
     selected_run: Option<u64>,
 ) -> Option<u64> {
     if let Some(task_id) = context_task {
-        let task = store.task(task_id)?;
+        if store.task(task_id).is_none() {
+            return None;
+        }
         let belongs = |run: &crate::domain::AgentRun| {
-            if task.automation_id.is_some() {
-                run.task_id == task_id
-                    && store.run_is_automation_owned(run)
-                    && period
-                        .is_none_or(|occurrence| run.automation_occurrence_id == Some(occurrence))
-            } else {
-                !store.run_is_automation_owned(run)
-                    && (run.task_id == task_id
-                        || store.owning_research_goal(run.task_id) == Some(task_id))
-            }
+            run.task_id == task_id || store.owning_research_goal(run.task_id) == Some(task_id)
         };
         if let Some(id) = selected_run
             && let Some(run) = store.runs().iter().find(|run| run.id == id)
@@ -347,97 +260,9 @@ pub(crate) fn resolved_result_run_id(
 
 #[cfg(test)]
 mod tests {
-    use super::{NeighborTarget, TaskNavigationContext};
-    use crate::automation::{
-        AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
+    use super::NeighborTarget;
     use crate::domain::{Stage, Store};
-
-    fn automation_store() -> Store {
-        let mut store = Store::empty();
-        store.project_at_mut(0).unwrap().directory =
-            std::env::temp_dir().to_string_lossy().into_owned();
-        store.set_default_model("test/model".into());
-        store.research_config_mut().models =
-            ["test/plan", "test/collect", "test/analyze", "test/advise"].map(String::from);
-        store
-    }
-
-    fn automation(
-        store: &mut Store,
-        name: &str,
-        template: crate::automation::AutomationTemplate,
-    ) -> u64 {
-        store
-            .create_automation_draft(
-                1,
-                AutomationShape::Research,
-                name.into(),
-                "Track public filings".into(),
-                "A cited note".into(),
-                Schedule {
-                    spec: ScheduleSpec::Daily {
-                        hour: 8,
-                        minute: 30,
-                    },
-                    timezone: "Asia/Shanghai".into(),
-                },
-                AutomationPolicy::default(),
-                Some(template),
-                1_000,
-            )
-            .unwrap()
-    }
-
-    fn period(store: &mut Store, automation: u64, scheduled: i64) -> u64 {
-        let definition = store.automation(automation).unwrap().clone();
-        let occurrence = AutomationOccurrence {
-            id: store.next_occurrence_id().unwrap(),
-            automation_id: automation,
-            definition_version: definition.version,
-            source: crate::automation::TriggerSource::Scheduled,
-            trigger_key: crate::automation::scheduled_trigger_key(automation, scheduled),
-            scheduled_for: Some(scheduled),
-            requested_at: None,
-            actual_started_at: Some(scheduled + 60),
-            timezone: definition.schedule.timezone.clone(),
-            reference_time: scheduled,
-            data_window: crate::automation::TimeWindow::unresolved("test window"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: definition.objective.clone(),
-                expected_result: definition.expected_result.clone(),
-                shape: Some(definition.shape),
-                template: definition.template.clone().unwrap(),
-                models: ["test/plan", "test/collect", "test/analyze", "test/advise"]
-                    .map(String::from),
-                agents: Default::default(),
-                materials: vec![],
-                policy: definition.policy.clone(),
-                approval_version: definition.version,
-                approval_signature: "test approval".into(),
-            },
-            status: crate::automation::OccurrenceStatus::Queued,
-            reason: None,
-            research_goal_id: None,
-            research_goal_ids: vec![],
-            research_topic_id: None,
-            run_ids: vec![],
-            final_run_id: None,
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: scheduled,
-            deadline_at: None,
-            retry_requested_at: None,
-        };
-        store.materialize_occurrence(occurrence).unwrap().id
-    }
-
-    fn template() -> crate::automation::AutomationTemplate {
-        crate::automation_execution::build_template("Track public filings", "A cited note").unwrap()
-    }
+    use planning_core::navigation_state::TaskNavigationContext;
 
     #[test]
     fn completed_navigation_accepts_lazy_current_results_after_restart() {
@@ -588,262 +413,8 @@ mod tests {
         assert_eq!(store.detail_task_neighbors(id), (id, id));
     }
 
-    #[test]
-    fn automation_neighbors_stay_inside_one_period_across_definitions() {
-        let mut store = automation_store();
-        let first_automation = automation(&mut store, "First automation", template());
-        let second_automation = automation(&mut store, "Second automation", template());
-        let first_period = period(&mut store, first_automation, 1_000);
-        let second_period = period(&mut store, first_automation, 3_000);
-        let other_period = period(&mut store, second_automation, 5_000);
-        let other_second_period = period(&mut store, second_automation, 7_000);
-        let steps = store.automation_period_steps(first_period);
-        assert_eq!(steps.len(), 3);
-        assert_eq!(store.automation_period_steps(second_period).len(), 3);
-        assert_eq!(store.automation_period_steps(other_period).len(), 3);
-        assert_eq!(store.automation_period_steps(other_second_period).len(), 3);
-
-        let first = store.task_navigation(steps[0]);
-        assert_eq!(
-            first.context,
-            TaskNavigationContext::AutomationPeriod {
-                automation: first_automation,
-                occurrence: first_period,
-                step_index: Some(0),
-                step_count: 3,
-            }
-        );
-        assert!(first.previous.target.is_none());
-        assert!(first.previous.resolved(&store).is_none());
-        assert_eq!(first.next.target, Some(NeighborTarget::Task(steps[1])));
-        assert!(first.next.tooltip.contains("Next step"));
-        assert!(
-            first
-                .next
-                .tooltip
-                .contains(&format!("Period {first_period}"))
-        );
-        assert!(first.overview.is_some());
-
-        let middle = store.task_navigation(steps[1]);
-        assert_eq!(middle.previous.target, Some(NeighborTarget::Task(steps[0])));
-        assert_eq!(middle.next.target, Some(NeighborTarget::Task(steps[2])));
-        assert!(middle.previous.tooltip.contains("Previous step"));
-
-        let last = store.task_navigation(steps[2]);
-        assert_eq!(last.previous.target, Some(NeighborTarget::Task(steps[1])));
-        assert!(last.next.target.is_none());
-        assert!(last.next.resolved(&store).is_none());
-        assert!(
-            last.next
-                .tooltip
-                .contains(&format!("End of Period {first_period}"))
-        );
-
-        // Two definitions with two periods each: every owner context navigates
-        // only its own ordered steps and disables the first/last boundary.
-        let owners = [
-            (first_automation, first_period),
-            (first_automation, second_period),
-            (second_automation, other_period),
-            (second_automation, other_second_period),
-        ];
-        for (automation, occurrence) in owners {
-            let ordered = store.automation_period_steps(occurrence);
-            assert_eq!(ordered.len(), 3);
-            for (index, task) in ordered.iter().enumerate() {
-                let navigation = store.task_navigation(*task);
-                assert_eq!(
-                    navigation.context,
-                    TaskNavigationContext::AutomationPeriod {
-                        automation,
-                        occurrence,
-                        step_index: Some(index),
-                        step_count: ordered.len(),
-                    }
-                );
-                assert_eq!(
-                    navigation.previous.target,
-                    index
-                        .checked_sub(1)
-                        .map(|previous| NeighborTarget::Task(ordered[previous]))
-                );
-                assert_eq!(
-                    navigation.next.target,
-                    ordered.get(index + 1).copied().map(NeighborTarget::Task)
-                );
-                for neighbor in [&navigation.previous, &navigation.next] {
-                    if let Some(NeighborTarget::Task(target)) = neighbor.target {
-                        assert!(
-                            ordered.contains(&target),
-                            "Period {occurrence} reached another period"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn multi_goal_period_orders_all_steps_before_the_next_goal() {
-        let mut store = automation_store();
-        let mut template = template();
-        let second_goal = template.goals[0].clone();
-        template.goals.push(second_goal);
-        let automation = automation(&mut store, "Two goals", template);
-        let occurrence = period(&mut store, automation, 1_000);
-        let occurrence_value = store.occurrence(occurrence).unwrap();
-        assert_eq!(occurrence_value.research_goal_ids.len(), 2);
-        let goals = occurrence_value.research_goal_ids.clone();
-        let first_goal_steps = store.research_children(goals[0]);
-        let second_goal_steps = store.research_children(goals[1]);
-        let mut expected = first_goal_steps.clone();
-        expected.sort_by(|a, b| {
-            crate::display_order::siblings_in_display_order(
-                store.task(*a).unwrap(),
-                store.task(*b).unwrap(),
-            )
-        });
-        let mut second = second_goal_steps.clone();
-        second.sort_by(|a, b| {
-            crate::display_order::siblings_in_display_order(
-                store.task(*a).unwrap(),
-                store.task(*b).unwrap(),
-            )
-        });
-        expected.extend(second);
-        assert_eq!(store.automation_period_steps(occurrence), expected);
-        let last_of_first_goal = expected[first_goal_steps.len() - 1];
-        let first_of_second_goal = expected[first_goal_steps.len()];
-        assert_eq!(
-            store.task_navigation(last_of_first_goal).next.target,
-            Some(NeighborTarget::Task(first_of_second_goal))
-        );
-        // The first step of the second goal is still inside the same period.
-        assert_eq!(
-            store.task_navigation(first_of_second_goal).previous.target,
-            Some(NeighborTarget::Task(last_of_first_goal))
-        );
-        // Goal overviews are not part of the ordered step sequence.
-        let overview = store.task_navigation(goals[0]);
-        assert!(overview.previous.target.is_none());
-        assert!(overview.next.target.is_none());
-        assert!(overview.overview.is_some());
-    }
-
-    #[test]
-    fn missing_step_falls_back_to_the_same_period_overview() {
-        let mut store = automation_store();
-        let automation = automation(&mut store, "Fallback automation", template());
-        let occurrence = period(&mut store, automation, 1_000);
-        let steps = store.automation_period_steps(occurrence);
-        let navigation = store.task_navigation(steps[0]);
-        let next_task = steps[1];
-        store.retain_tasks(|task| task.id != next_task);
-        assert_eq!(
-            navigation.next.resolved(&store),
-            Some(NeighborTarget::AutomationOverview {
-                automation,
-                occurrence,
-            }),
-            "a deleted step must not open another period or a generic run"
-        );
-        assert!(
-            store
-                .task_navigation(steps[0])
-                .next
-                .resolved(&store)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn moved_step_does_not_activate_across_periods() {
-        let mut store = automation_store();
-        let automation = automation(&mut store, "Moved step", template());
-        let occurrence = period(&mut store, automation, 1_000);
-        let second_period = period(&mut store, automation, 3_000);
-        let steps = store.automation_period_steps(occurrence);
-        let navigation = store.task_navigation(steps[0]);
-        let next_task = steps[1];
-        let second_goal = store
-            .occurrence(second_period)
-            .unwrap()
-            .research_goal_id
-            .unwrap();
-        store
-            .task_mut(next_task)
-            .unwrap()
-            .research
-            .as_mut()
-            .unwrap()
-            .goal_id = second_goal;
-        assert_eq!(
-            navigation.next.resolved(&store),
-            Some(NeighborTarget::AutomationOverview {
-                automation,
-                occurrence,
-            }),
-            "a target moved to another period must not be activated"
-        );
-    }
-
-    #[test]
-    fn removed_period_disables_automation_navigation() {
-        let mut store = automation_store();
-        let automation = automation(&mut store, "Missing period", template());
-        let occurrence = period(&mut store, automation, 1_000);
-        let steps = store.automation_period_steps(occurrence);
-        store.retain_occurrences(|candidate| candidate.id != occurrence);
-        let navigation = store.task_navigation(steps[0]);
-        assert_eq!(
-            navigation.context,
-            TaskNavigationContext::AutomationUnavailable { automation }
-        );
-        assert!(navigation.previous.resolved(&store).is_none());
-        assert!(navigation.next.resolved(&store).is_none());
-        assert!(navigation.overview.is_none());
-    }
-
-    #[test]
-    fn completed_automation_step_keeps_report_and_period_context() {
-        let mut store = automation_store();
-        let automation = automation(&mut store, "Completed step", template());
-        let occurrence = period(&mut store, automation, 1_000);
-        let steps = store.automation_period_steps(occurrence);
-        let step = steps[0];
-        let mut run = store.prepare_run(step).unwrap();
-        run.automation_occurrence_id = Some(occurrence);
-        run.status = "Succeeded".into();
-        run.output = "Completed report".into();
-        let run_id = run.id;
-        store.push_run(run);
-        store.set_stage(step, Stage::Done).unwrap();
-        assert_eq!(store.research_result(step).map(|run| run.id), Some(run_id));
-        assert_eq!(store.completed_sidebar_result(step), Some(run_id));
-        let navigation = store.task_navigation(step);
-        assert!(matches!(
-            navigation.context,
-            TaskNavigationContext::AutomationPeriod {
-                automation: owner,
-                occurrence: owner_period,
-                step_index: Some(0),
-                ..
-            } if owner == automation && owner_period == occurrence
-        ));
-        let label = store.task_navigation_label(step);
-        assert!(label.contains("Completed step"), "{label}");
-        assert!(label.contains(&format!("Period {occurrence}")), "{label}");
-    }
-
-    fn run_for(
-        task: u64,
-        id: u64,
-        occurrence: Option<u64>,
-        status: &str,
-    ) -> crate::domain::AgentRun {
+    fn run_for(task: u64, id: u64, status: &str) -> crate::domain::AgentRun {
         crate::domain::AgentRun {
-            automation_occurrence_id: occurrence,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -876,62 +447,36 @@ mod tests {
     #[test]
     fn result_selection_stays_inside_the_task_context() {
         let mut store = Store::mock();
-        store.push_run(run_for(1, 10, None, "Succeeded"));
-        store.push_run(run_for(2, 11, None, "Succeeded"));
+        store.push_run(run_for(1, 10, "Succeeded"));
+        store.push_run(run_for(2, 11, "Succeeded"));
         // A selected run from another task must not win over the task context.
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, Some(11)),
+            super::resolved_result_run_id(&store, Some(1), Some(11)),
             Some(10)
         );
         // A deleted selection falls back to a run in the same task only.
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, Some(999)),
+            super::resolved_result_run_id(&store, Some(1), Some(999)),
             Some(10)
         );
         // No run for the context is an explicit empty selection, never a global run.
-        assert_eq!(
-            super::resolved_result_run_id(&store, Some(4), None, None),
-            None
-        );
-    }
-
-    #[test]
-    fn global_results_select_only_ordinary_runs() {
-        let mut store = Store::mock();
-        store.push_run(run_for(1, 10, None, "Succeeded"));
-        store.push_run(run_for(2, 11, Some(5), "Succeeded"));
-        // An automation-owned selected run is never used globally.
-        assert_eq!(
-            super::resolved_result_run_id(&store, None, None, Some(11)),
-            Some(10)
-        );
-        assert_eq!(
-            super::resolved_result_run_id(&store, None, None, Some(10)),
-            Some(10)
-        );
-        assert_eq!(
-            super::resolved_result_run_id(&store, None, None, Some(999)),
-            Some(10)
-        );
+        assert_eq!(super::resolved_result_run_id(&store, Some(4), None), None);
     }
 
     #[test]
     fn archived_task_context_keeps_its_history_readable() {
         let mut store = Store::mock();
-        store.push_run(run_for(1, 10, None, "Succeeded"));
+        store.push_run(run_for(1, 10, "Succeeded"));
         store.task_mut(1).unwrap().archived = true;
         // Global results exclude archived history...
-        assert_eq!(
-            super::resolved_result_run_id(&store, None, None, None),
-            None
-        );
+        assert_eq!(super::resolved_result_run_id(&store, None, None), None);
         // ...but an explicit archived task context still resolves its own run.
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, None),
+            super::resolved_result_run_id(&store, Some(1), None),
             Some(10)
         );
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, Some(10)),
+            super::resolved_result_run_id(&store, Some(1), Some(10)),
             Some(10)
         );
     }
@@ -940,8 +485,8 @@ mod tests {
     fn goal_context_includes_its_child_step_report() {
         let mut store = Store::mock();
         let child = 4;
-        store.push_run(run_for(child, 30, None, "Succeeded"));
-        store.push_run(run_for(2, 31, None, "Succeeded"));
+        store.push_run(run_for(child, 30, "Succeeded"));
+        store.push_run(run_for(2, 31, "Succeeded"));
         store.task_mut(child).unwrap().research = Some(crate::research::ResearchTask {
             requires_approval: false,
             kind: crate::research::ResearchKind::Advise,
@@ -952,49 +497,25 @@ mod tests {
         });
         // The goal context resolves its child step's report.
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, Some(30)),
+            super::resolved_result_run_id(&store, Some(1), Some(30)),
             Some(30)
         );
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, None),
+            super::resolved_result_run_id(&store, Some(1), None),
             Some(30)
         );
         // An unrelated goal's run never wins.
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, Some(31)),
+            super::resolved_result_run_id(&store, Some(1), Some(31)),
             Some(30)
         );
         // Archived goal keeps the same child report readable.
         store.task_mut(1).unwrap().archived = true;
         assert_eq!(
-            super::resolved_result_run_id(&store, Some(1), None, None),
+            super::resolved_result_run_id(&store, Some(1), None),
             Some(30)
         );
         // Global results exclude the archived goal and its child tree.
-        assert_eq!(
-            super::resolved_result_run_id(&store, None, None, None),
-            None
-        );
-    }
-
-    #[test]
-    fn period_context_selects_only_the_same_occurrence() {
-        let mut store = Store::mock();
-        let task = 1;
-        store.task_mut(task).unwrap().automation_id = Some(7);
-        store.push_run(run_for(task, 20, Some(5), "Succeeded"));
-        store.push_run(run_for(task, 21, Some(6), "Succeeded"));
-        assert_eq!(
-            super::resolved_result_run_id(&store, Some(task), Some(5), Some(21)),
-            Some(20)
-        );
-        assert_eq!(
-            super::resolved_result_run_id(&store, Some(task), Some(5), None),
-            Some(20)
-        );
-        assert_eq!(
-            super::resolved_result_run_id(&store, Some(task), Some(9), None),
-            None
-        );
+        assert_eq!(super::resolved_result_run_id(&store, None, None), None);
     }
 }

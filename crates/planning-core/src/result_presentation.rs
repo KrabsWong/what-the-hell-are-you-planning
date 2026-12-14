@@ -1,9 +1,8 @@
-//! Typed result presentation shared by Research, Automation and reader surfaces.
+//! Typed result presentation shared by Research and reader surfaces.
 //!
 //! This module chooses what a result surface may show. It never changes execution,
 //! scheduling, navigation or stored report text. Raw output remains available only
 //! through technical diagnostics.
-use crate::automation::{AutomationOccurrence, OccurrenceStatus};
 use crate::domain::{AgentRun, Stage, Store};
 use crate::research::{self, ResearchKind, Source};
 use std::collections::HashMap;
@@ -69,20 +68,6 @@ impl AttemptStatus {
         }
     }
 
-    pub fn from_occurrence_status(status: OccurrenceStatus) -> Self {
-        match status {
-            OccurrenceStatus::Queued => Self::Queued,
-            OccurrenceStatus::Running => Self::Running,
-            OccurrenceStatus::WaitingRetry => Self::Queued,
-            OccurrenceStatus::Verifying => Self::Verifying,
-            OccurrenceStatus::Succeeded => Self::Succeeded,
-            OccurrenceStatus::Failed => Self::Failed,
-            OccurrenceStatus::Interrupted => Self::Interrupted,
-            OccurrenceStatus::Cancelled => Self::Cancelled,
-            OccurrenceStatus::Skipped => Self::Cancelled,
-        }
-    }
-
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -124,14 +109,6 @@ impl Freshness {
             labels.push("Legacy result");
         }
         labels
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.historical |= other.historical;
-        self.stale_input |= other.stale_input;
-        self.previous_version |= other.previous_version;
-        self.regenerating |= other.regenerating;
-        self.legacy_contract |= other.legacy_contract;
     }
 }
 
@@ -445,66 +422,22 @@ pub fn historical_output_valid(store: &Store, run: &AgentRun) -> bool {
 /// Positional index over runs, independent of the store borrow so a UI cache
 /// can retain it across frames. Rebuilt only when the store's dirty epoch moves.
 pub struct RunIndex {
-    by_occurrence: HashMap<u64, Vec<usize>>,
     by_id: HashMap<u64, usize>,
 }
 
 impl RunIndex {
     pub fn new(store: &Store) -> Self {
-        let mut by_occurrence: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut by_id = HashMap::with_capacity(store.runs().len());
         for (position, run) in store.runs().iter().enumerate() {
             by_id.insert(run.id, position);
-            if let Some(occurrence) = run.automation_occurrence_id {
-                by_occurrence.entry(occurrence).or_default().push(position);
-            }
         }
-        Self {
-            by_occurrence,
-            by_id,
-        }
+        Self { by_id }
     }
 
     pub fn run<'a>(&self, store: &'a Store, id: u64) -> Option<&'a AgentRun> {
         self.by_id
             .get(&id)
             .and_then(|position| store.runs().get(*position))
-    }
-
-    pub fn positions(&self, occurrence: u64) -> Vec<usize> {
-        self.by_occurrence
-            .get(&occurrence)
-            .cloned()
-            .unwrap_or_default()
-    }
-}
-
-/// Occurrence-local runs. Without a shared index this preserves the original
-/// on-demand scan so standalone header/report calls do not build a full map.
-fn runs_for<'a>(
-    store: &'a Store,
-    index: Option<&RunIndex>,
-    occurrence: u64,
-) -> impl Iterator<Item = &'a AgentRun> + 'a {
-    let positions: Vec<usize> = match index {
-        Some(index) => index.positions(occurrence),
-        None => store
-            .runs()
-            .iter()
-            .enumerate()
-            .filter(|(_, run)| run.automation_occurrence_id == Some(occurrence))
-            .map(|(position, _)| position)
-            .collect(),
-    };
-    positions
-        .into_iter()
-        .filter_map(move |position| store.runs().get(position))
-}
-
-fn run_by_id<'a>(store: &'a Store, index: Option<&RunIndex>, id: u64) -> Option<&'a AgentRun> {
-    match index {
-        Some(index) => index.run(store, id),
-        None => store.runs().iter().find(|run| run.id == id),
     }
 }
 
@@ -516,7 +449,11 @@ pub fn present_run_indexed(store: &Store, run: &AgentRun, index: &RunIndex) -> R
     present_run_with(store, run, Some(index))
 }
 
-fn present_run_with(store: &Store, run: &AgentRun, index: Option<&RunIndex>) -> ResultPresentation {
+fn present_run_with(
+    store: &Store,
+    run: &AgentRun,
+    _index: Option<&RunIndex>,
+) -> ResultPresentation {
     let planning = run.project_plan.is_some() || run.research_kind == Some(ResearchKind::Goal);
     let attempt = AttemptStatus::from_run_status(&run.status);
     let step_label = store
@@ -562,27 +499,14 @@ fn present_run_with(store: &Store, run: &AgentRun, index: Option<&RunIndex>) -> 
     } else {
         store.research_signature_present(run.task_id)
     };
-    // Preserve the original equality check, including `None` for ordinary
-    // research: a newer active Advise with no occurrence is also a regeneration.
     let regenerating = run.status == "Succeeded"
-        && match run.automation_occurrence_id {
-            Some(occurrence) => runs_for(store, index, occurrence).any(|other| {
-                other.id != run.id
-                    && other.id > run.id
-                    && other.task_id == run.task_id
-                    && other.research_kind == Some(ResearchKind::Advise)
-                    && other.automation_occurrence_id == Some(occurrence)
-                    && AttemptStatus::from_run_status(&other.status).is_active()
-            }),
-            None => store.runs().iter().any(|other| {
-                other.id != run.id
-                    && other.id > run.id
-                    && other.task_id == run.task_id
-                    && other.research_kind == Some(ResearchKind::Advise)
-                    && other.automation_occurrence_id.is_none()
-                    && AttemptStatus::from_run_status(&other.status).is_active()
-            }),
-        };
+        && store.runs().iter().any(|other| {
+            other.id != run.id
+                && other.id > run.id
+                && other.task_id == run.task_id
+                && other.research_kind == Some(ResearchKind::Advise)
+                && AttemptStatus::from_run_status(&other.status).is_active()
+        });
     let archived_current = archived
         && (store
             .research_history_result(run.task_id)
@@ -879,404 +803,9 @@ fn envelope_candidate(text: &str) -> bool {
     text.contains("\"status\"") && text.contains("\"report\"")
 }
 
-/// Automation period presentation. A period is a complete answer only when every
-/// required goal has its own validated final report.
-pub fn present_occurrence(store: &Store, occurrence: &AutomationOccurrence) -> ResultPresentation {
-    present_occurrence_with(store, occurrence, None)
-}
-
-pub fn present_occurrence_indexed(
-    store: &Store,
-    occurrence: &AutomationOccurrence,
-    index: &RunIndex,
-) -> ResultPresentation {
-    present_occurrence_with(store, occurrence, Some(index))
-}
-
-fn present_occurrence_with(
-    store: &Store,
-    occurrence: &AutomationOccurrence,
-    index: Option<&RunIndex>,
-) -> ResultPresentation {
-    let definition = store.automation(occurrence.automation_id);
-    let previous_version =
-        definition.is_some_and(|definition| definition.version != occurrence.definition_version);
-    let regenerating = occurrence.status == OccurrenceStatus::Succeeded
-        && runs_for(store, index, occurrence.id).any(|run| {
-            run.research_kind == Some(ResearchKind::Advise)
-                && AttemptStatus::from_run_status(&run.status).is_active()
-        });
-    let attempt = AttemptStatus::from_occurrence_status(occurrence.status);
-
-    let goal_ids: Vec<u64> = if occurrence.research_goal_ids.is_empty() {
-        occurrence.research_goal_id.into_iter().collect()
-    } else {
-        occurrence.research_goal_ids.clone()
-    };
-
-    if goal_ids.is_empty() {
-        return present_occurrence_without_goals(
-            store,
-            occurrence,
-            attempt,
-            previous_version,
-            regenerating,
-            index,
-        );
-    }
-
-    let mut reports = vec![];
-    let mut progress = vec![];
-    let goal_count = goal_ids.len();
-    let mut all_final = true;
-    let mut any_final = false;
-    let mut any_partial = false;
-    let mut any_rejected = false;
-    let mut any_unverified = false;
-    let mut any_evidence = false;
-    let mut freshness = Freshness {
-        previous_version,
-        regenerating,
-        ..Freshness::default()
-    };
-
-    for goal in goal_ids {
-        let owner_label = store
-            .task(goal)
-            .map(|task| format!("{} · {}", store.identifier(task), task.title))
-            .unwrap_or_else(|| format!("Goal {goal}"));
-        let advise_tasks: Vec<u64> = store
-            .research_children(goal)
-            .into_iter()
-            .filter(|task| {
-                store
-                    .task(*task)
-                    .and_then(|task| task.research.as_ref())
-                    .is_some_and(|research| research.kind == ResearchKind::Advise)
-            })
-            .collect();
-
-        // Every required final-report step in this goal must have its own
-        // validated report. One successful Advise step cannot stand in for others.
-        let mut goal_final = !advise_tasks.is_empty();
-        let mut report_count = 0usize;
-        for task in &advise_tasks {
-            let step_label = store
-                .task(*task)
-                .map(|task| task.title.clone())
-                .unwrap_or_else(|| format!("Report {task}"));
-            let Some(run) = choose_goal_report_run(store, occurrence, *task, index) else {
-                goal_final = false;
-                if goal_count > 1 {
-                    reports.push(OwnedReportPresentation {
-                        owner_label: format!("{owner_label} / {step_label}"),
-                        presentation: ResultPresentation::empty(),
-                    });
-                }
-                continue;
-            };
-            let mut presentation = present_run_with(store, run, index);
-            presentation.freshness.merge(Freshness {
-                previous_version,
-                regenerating,
-                ..Freshness::default()
-            });
-            report_count += 1;
-            if presentation.has_final_report {
-                any_final = true;
-                any_partial |= presentation.quality == EvidenceQuality::Partial;
-            } else {
-                goal_final = false;
-                if presentation.quality.is_reader_body() {
-                    any_evidence = true;
-                    any_unverified |= presentation.quality == EvidenceQuality::UnverifiedLegacy;
-                }
-            }
-            any_rejected |= presentation.quality == EvidenceQuality::Rejected;
-            freshness.merge(presentation.freshness);
-            reports.push(OwnedReportPresentation {
-                owner_label: format!("{owner_label} / {step_label}"),
-                presentation,
-            });
-        }
-
-        for run in runs_for(store, index, occurrence.id).filter(|run| {
-            store.owning_research_goal(run.task_id) == Some(goal)
-                && AttemptStatus::from_run_status(&run.status).is_active()
-                && !run.output.trim().is_empty()
-        }) {
-            progress.push(ProgressPresentation {
-                run_id: run.id,
-                owner_label: owner_label.clone(),
-                step_label: store
-                    .task(run.task_id)
-                    .map(|task| task.title.clone())
-                    .unwrap_or_else(|| "Live progress".into()),
-                text: run.output.clone(),
-            });
-        }
-
-        // Without a final answer, keep completed evidence steps inspectable for
-        // this goal. A failed or cancelled period must not hide earlier work.
-        if !goal_final {
-            for (step_label, mut presentation) in goal_evidence(store, occurrence, goal, index) {
-                presentation.freshness.merge(Freshness {
-                    previous_version,
-                    regenerating,
-                    ..Freshness::default()
-                });
-                any_evidence = true;
-                any_unverified |= presentation.quality == EvidenceQuality::UnverifiedLegacy;
-                freshness.merge(presentation.freshness);
-                reports.push(OwnedReportPresentation {
-                    owner_label: format!("{owner_label} / {step_label}"),
-                    presentation,
-                });
-            }
-            if report_count == 0 && goal_count > 1 {
-                reports.push(OwnedReportPresentation {
-                    owner_label,
-                    presentation: ResultPresentation::empty(),
-                });
-            }
-        }
-        all_final &= goal_final;
-    }
-
-    // Older occurrences may store one explicit final run that is not a modern
-    // Advise child of any goal. Keep its body and sources inspectable, but label
-    // it as an unverified legacy result rather than a validated period answer.
-    if let Some(final_id) = occurrence.final_run_id
-        && !reports
-            .iter()
-            .any(|report| report.presentation.run_id == Some(final_id))
-        && let Some(run) = run_by_id(store, index, final_id)
-            .filter(|run| run.automation_occurrence_id == Some(occurrence.id))
-    {
-        let mut presentation = present_run_with(store, run, index);
-        presentation.freshness.merge(Freshness {
-            previous_version,
-            regenerating,
-            ..Freshness::default()
-        });
-        if presentation.quality.is_reader_body() {
-            any_evidence = true;
-            any_unverified |= presentation.quality == EvidenceQuality::UnverifiedLegacy;
-        }
-        any_rejected |= presentation.quality == EvidenceQuality::Rejected;
-        freshness.merge(presentation.freshness);
-        let owner_label = store
-            .task(run.task_id)
-            .map(|task| format!("{} · {}", store.identifier(task), task.title))
-            .unwrap_or_else(|| format!("Period result · {}", run.task_title));
-        reports.push(OwnedReportPresentation {
-            owner_label,
-            presentation,
-        });
-    }
-
-    let kind = if all_final {
-        ResultKind::FinalReport
-    } else if any_final {
-        ResultKind::PartialPeriod
-    } else if !progress.is_empty() {
-        ResultKind::LiveProgress
-    } else if any_evidence {
-        ResultKind::IntermediateEvidence
-    } else {
-        ResultKind::None
-    };
-
-    let quality = if all_final {
-        if any_partial {
-            EvidenceQuality::Partial
-        } else {
-            EvidenceQuality::Complete
-        }
-    } else if any_rejected {
-        EvidenceQuality::Rejected
-    } else if any_unverified {
-        EvidenceQuality::UnverifiedLegacy
-    } else if any_final || any_evidence {
-        EvidenceQuality::Incomplete
-    } else if !progress.is_empty() {
-        EvidenceQuality::NotValidated
-    } else {
-        EvidenceQuality::None
-    };
-
-    let primary = reports
-        .iter()
-        .find(|report| report.presentation.has_final_report)
-        .or_else(|| {
-            reports
-                .iter()
-                .find(|report| report.presentation.has_reader_body())
-        })
-        .or_else(|| {
-            reports
-                .iter()
-                .find(|report| report.presentation.run_id.is_some())
-        })
-        .map(|report| report.presentation.clone())
-        .unwrap_or_else(ResultPresentation::empty);
-    let (reader_markdown, sources) = if reports.len() == 1 {
-        (primary.reader_markdown.clone(), primary.sources.clone())
-    } else {
-        (String::new(), vec![])
-    };
-    let (reader_markdown, sources) = if kind == ResultKind::LiveProgress {
-        (String::new(), vec![])
-    } else {
-        (reader_markdown, sources)
-    };
-    let notice = (quality == EvidenceQuality::Partial).then_some(research::EVIDENCE_GAP_NOTICE);
-
-    ResultPresentation {
-        kind,
-        attempt,
-        freshness,
-        quality,
-        run_id: primary.run_id,
-        step_label: None,
-        reader_markdown,
-        sources,
-        notice,
-        progress,
-        reports,
-        has_final_report: all_final,
-    }
-}
-
-fn present_occurrence_without_goals(
-    store: &Store,
-    occurrence: &AutomationOccurrence,
-    attempt: AttemptStatus,
-    previous_version: bool,
-    regenerating: bool,
-    index: Option<&RunIndex>,
-) -> ResultPresentation {
-    let candidate = runs_for(store, index, occurrence.id).max_by_key(|run| run.id);
-    let Some(run) = candidate else {
-        return ResultPresentation {
-            attempt,
-            freshness: Freshness {
-                previous_version,
-                regenerating,
-                ..Freshness::default()
-            },
-            ..ResultPresentation::empty()
-        };
-    };
-    let mut presentation = present_run_with(store, run, index);
-    presentation.freshness.previous_version = previous_version;
-    presentation.freshness.regenerating = regenerating;
-    presentation.attempt = attempt;
-    presentation
-}
-
-fn choose_goal_report_run<'a>(
-    store: &'a Store,
-    occurrence: &AutomationOccurrence,
-    task: u64,
-    index: Option<&RunIndex>,
-) -> Option<&'a AgentRun> {
-    if let Some(final_id) = occurrence.final_run_id
-        && let Some(run) = run_by_id(store, index, final_id).filter(|run| {
-            run.task_id == task && run.automation_occurrence_id == Some(occurrence.id)
-        })
-    {
-        return Some(run);
-    }
-    if let Some(current) = store.research_result(task)
-        && current.automation_occurrence_id == Some(occurrence.id)
-    {
-        return Some(current);
-    }
-    runs_for(store, index, occurrence.id)
-        .filter(|run| run.task_id == task)
-        .max_by_key(|run| {
-            (
-                run.status == "Succeeded" && !run.output.trim().is_empty(),
-                run.id,
-            )
-        })
-}
-
-/// Completed evidence or analysis steps for one goal, used only when the goal
-/// has no validated final report. Sources and step labels travel with each item.
-fn goal_evidence(
-    store: &Store,
-    occurrence: &AutomationOccurrence,
-    goal: u64,
-    index: Option<&RunIndex>,
-) -> Vec<(String, ResultPresentation)> {
-    let mut evidence = vec![];
-    for task in store.research_children(goal) {
-        let Some(kind) = store
-            .task(task)
-            .and_then(|task| task.research.as_ref())
-            .map(|research| research.kind)
-        else {
-            continue;
-        };
-        if !matches!(kind, ResearchKind::Collect | ResearchKind::Analyze) {
-            continue;
-        }
-        let Some(run) = choose_goal_step_run(store, occurrence, task, index) else {
-            continue;
-        };
-        let presentation = present_run_with(store, run, index);
-        if !presentation.quality.is_reader_body() || presentation.freshness.stale_input {
-            continue;
-        }
-        let label = store
-            .task(task)
-            .map(|task| task.title.clone())
-            .unwrap_or_else(|| format!("Step {task}"));
-        evidence.push((label, presentation));
-    }
-    evidence
-}
-
-fn choose_goal_step_run<'a>(
-    store: &'a Store,
-    occurrence: &AutomationOccurrence,
-    task: u64,
-    index: Option<&RunIndex>,
-) -> Option<&'a AgentRun> {
-    if let Some(current) = store.research_result(task)
-        && current.automation_occurrence_id == Some(occurrence.id)
-    {
-        return Some(current);
-    }
-    runs_for(store, index, occurrence.id)
-        .filter(|run| {
-            run.task_id == task && run.status == "Succeeded" && !run.output.trim().is_empty()
-        })
-        .max_by_key(|run| run.id)
-}
-
-/// Compatibility accessor for existing callers. Selection itself is typed above.
-pub fn occurrence_report<'a>(
-    store: &'a Store,
-    occurrence: &AutomationOccurrence,
-) -> Option<&'a AgentRun> {
-    // Standalone accessor: keep the on-demand scan instead of building a full
-    // run index for one lookup.
-    let presentation = present_occurrence_with(store, occurrence, None);
-    let run_id = presentation.primary_run_id();
-    run_id.and_then(|id| store.runs().iter().find(|run| run.id == id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{
-        AutomationDefinition, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-        AutomationTemplate, DefinitionStatus, TimeWindow, TriggerSource,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::Stage;
 
     const PLAN: &str = r#"{"tasks":[{"title":"Collect evidence","instructions":"Collect","kind":"collect","depends_on":[]},{"title":"Analyze findings","instructions":"Analyze","kind":"analyze","depends_on":[0]},{"title":"Write report","instructions":"Report","kind":"advise","depends_on":[1]}]}"#;
@@ -1296,15 +825,8 @@ mod tests {
         (store, goal)
     }
 
-    fn add_run(
-        store: &mut Store,
-        task: u64,
-        occurrence: Option<u64>,
-        status: &str,
-        output: &str,
-    ) -> u64 {
+    fn add_run(store: &mut Store, task: u64, status: &str, output: &str) -> u64 {
         let mut run = store.prepare_run(task).unwrap();
-        run.automation_occurrence_id = occurrence;
         run.status = status.into();
         run.output = output.into();
         run.sources = vec![Source {
@@ -1317,109 +839,15 @@ mod tests {
         id
     }
 
-    fn occurrence(
-        id: u64,
-        goals: Vec<u64>,
-        status: OccurrenceStatus,
-        final_run_id: Option<u64>,
-        definition_version: u32,
-    ) -> AutomationOccurrence {
-        AutomationOccurrence {
-            id,
-            automation_id: 99,
-            definition_version,
-            source: TriggerSource::Manual,
-            trigger_key: format!("manual:{id}"),
-            scheduled_for: None,
-            requested_at: Some(100),
-            actual_started_at: Some(101),
-            timezone: "UTC".into(),
-            reference_time: 100,
-            data_window: TimeWindow::unresolved("fixture"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: "Fixture objective".into(),
-                expected_result: "Fixture result".into(),
-                shape: Some(AutomationShape::Research),
-                template: AutomationTemplate {
-                    goals: vec![],
-                    window_rule: Default::default(),
-                },
-                models: Default::default(),
-                agents: Default::default(),
-                materials: vec![],
-                policy: AutomationPolicy::default(),
-                approval_version: 1,
-                approval_signature: "fixture".into(),
-            },
-            status,
-            reason: None,
-            research_goal_id: goals.first().copied(),
-            research_goal_ids: goals,
-            research_topic_id: None,
-            run_ids: vec![],
-            final_run_id,
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: 99,
-            deadline_at: None,
-            retry_requested_at: None,
-        }
-    }
-
-    fn add_definition(store: &mut Store, id: u64, version: u32) {
-        store.push_automation(AutomationDefinition {
-            id,
-            version,
-            project_id: 1,
-            shape: AutomationShape::Research,
-            name: "Typed result fixture".into(),
-            objective: "Fixture objective".into(),
-            expected_result: "Fixture result".into(),
-            schedule: Schedule {
-                spec: ScheduleSpec::Interval { minutes: 10 },
-                timezone: "UTC".into(),
-            },
-            status: DefinitionStatus::Enabled,
-            template: Some(AutomationTemplate {
-                goals: vec![],
-                window_rule: Default::default(),
-            }),
-            plan_binding: None,
-            approval: None,
-            policy: AutomationPolicy::default(),
-            cursor: None,
-            anchor: None,
-            consecutive_failures: 0,
-            attention_reason: None,
-            created_at: 0,
-            updated_at: 0,
-        });
-    }
-
     #[test]
     fn running_complete_envelope_stays_progress() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(1),
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(
-            &mut store,
-            steps[1],
-            Some(1),
-            "Succeeded",
-            "Analyzed findings",
-        );
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let running = add_run(
             &mut store,
             steps[2],
-            Some(1),
             "Running",
             r#"{"status":"complete","report":"Premature answer","sources":[]}"#,
         );
@@ -1441,24 +869,11 @@ mod tests {
     fn failed_and_cancelled_envelopes_are_not_answers() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(1),
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(
-            &mut store,
-            steps[1],
-            Some(1),
-            "Succeeded",
-            "Analyzed findings",
-        );
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let failed = add_run(
             &mut store,
             steps[2],
-            Some(1),
             "Failed",
             r#"{"status":"partial","report":"Failed partial envelope","sources":[]}"#,
         );
@@ -1473,7 +888,6 @@ mod tests {
         let cancelled = add_run(
             &mut store,
             steps[2],
-            Some(1),
             "Cancelled",
             &format!("{}\n\nCancelled report body", research::EVIDENCE_GAP_NOTE),
         );
@@ -1493,18 +907,11 @@ mod tests {
     fn succeeded_invalid_envelope_is_rejected_not_historical() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let malformed = add_run(
             &mut store,
             steps[2],
-            None,
             "Succeeded",
             r#"{"status":"complete","report":"truncated"#,
         );
@@ -1523,16 +930,10 @@ mod tests {
     fn plain_markdown_starting_with_brace_is_not_a_report_envelope() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let text = "{not json} is a legitimate report heading, not an envelope";
-        let run_id = add_run(&mut store, steps[2], None, "Succeeded", text);
+        let run_id = add_run(&mut store, steps[2], "Succeeded", text);
         let presentation = present_run(
             &store,
             store.runs().iter().find(|run| run.id == run_id).unwrap(),
@@ -1547,21 +948,9 @@ mod tests {
     fn changed_signature_marks_done_result_stale() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
-        let report = add_run(
-            &mut store,
-            steps[2],
-            None,
-            "Succeeded",
-            "Original final report",
-        );
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
+        let report = add_run(&mut store, steps[2], "Succeeded", "Original final report");
         store.set_stage(steps[2], Stage::Done).unwrap();
         assert!(store.research_result(steps[2]).is_some());
 
@@ -1585,21 +974,9 @@ mod tests {
     fn legacy_plain_text_is_kept_but_not_blessed_as_final() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
-        let report = add_run(
-            &mut store,
-            steps[2],
-            None,
-            "Succeeded",
-            "Legacy markdown report",
-        );
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
+        let report = add_run(&mut store, steps[2], "Succeeded", "Legacy markdown report");
         store.run_mut(report).unwrap().input_signature.clear();
         let presentation = present_run(
             &store,
@@ -1612,240 +989,14 @@ mod tests {
     }
 
     #[test]
-    fn multi_goal_partial_keeps_completed_report_and_evidence() {
-        let (mut store, first_goal) = workspace();
-        let first_steps = store.apply_research_plan(first_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            first_steps[0],
-            Some(7),
-            "Succeeded",
-            "First evidence",
-        );
-        add_run(
-            &mut store,
-            first_steps[1],
-            Some(7),
-            "Succeeded",
-            "First analysis",
-        );
-        let first_report = add_run(
-            &mut store,
-            first_steps[2],
-            Some(7),
-            "Succeeded",
-            "First final report",
-        );
-
-        let second_goal = store
-            .create_research_goal(
-                "Second goal".into(),
-                "Second goal used to prove multi-goal aggregation.".into(),
-                1,
-            )
-            .unwrap();
-        let second_steps = store.apply_research_plan(second_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            second_steps[0],
-            Some(7),
-            "Succeeded",
-            "Second evidence",
-        );
-        add_run(
-            &mut store,
-            second_steps[1],
-            Some(7),
-            "Succeeded",
-            "Second analysis",
-        );
-
-        let occurrence = occurrence(
-            7,
-            vec![first_goal, second_goal],
-            OccurrenceStatus::Failed,
-            Some(first_report),
-            1,
-        );
-        let presentation = present_occurrence(&store, &occurrence);
-        assert_eq!(presentation.kind, ResultKind::PartialPeriod);
-        assert!(!presentation.has_final_report);
-        assert!(presentation.reports.iter().any(|report| {
-            report.presentation.has_final_report
-                && report.presentation.reader_markdown == "First final report"
-        }));
-        assert!(presentation.reports.iter().any(|report| {
-            report.presentation.kind == ResultKind::IntermediateEvidence
-                && report.owner_label.contains("Second goal")
-                && report.presentation.reader_markdown == "Second evidence"
-        }));
-        assert!(!presentation.reader_text().contains("{\"status\""));
-    }
-
-    #[test]
-    fn all_goal_reports_required_for_complete_period() {
-        let (mut store, first_goal) = workspace();
-        let first_steps = store.apply_research_plan(first_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            first_steps[0],
-            Some(8),
-            "Succeeded",
-            "First evidence",
-        );
-        add_run(
-            &mut store,
-            first_steps[1],
-            Some(8),
-            "Succeeded",
-            "First analysis",
-        );
-        let first_report = add_run(
-            &mut store,
-            first_steps[2],
-            Some(8),
-            "Succeeded",
-            "First final report",
-        );
-
-        let second_goal = store
-            .create_research_goal(
-                "Second goal".into(),
-                "Second goal used to prove multi-goal aggregation.".into(),
-                1,
-            )
-            .unwrap();
-        let second_steps = store.apply_research_plan(second_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            second_steps[0],
-            Some(8),
-            "Succeeded",
-            "Second evidence",
-        );
-        add_run(
-            &mut store,
-            second_steps[1],
-            Some(8),
-            "Succeeded",
-            "Second analysis",
-        );
-        add_run(
-            &mut store,
-            second_steps[2],
-            Some(8),
-            "Succeeded",
-            "Second final report",
-        );
-
-        let occurrence = occurrence(
-            8,
-            vec![first_goal, second_goal],
-            OccurrenceStatus::Succeeded,
-            Some(first_report),
-            1,
-        );
-        let presentation = present_occurrence(&store, &occurrence);
-        assert_eq!(presentation.kind, ResultKind::FinalReport);
-        assert!(presentation.has_final_report);
-        assert_eq!(presentation.reports.len(), 2);
-        assert_eq!(presentation.quality, EvidenceQuality::Complete);
-    }
-
-    #[test]
-    fn partial_one_of_many_goals_is_not_complete_answer() {
-        let (mut store, first_goal) = workspace();
-        let first_steps = store.apply_research_plan(first_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            first_steps[0],
-            Some(9),
-            "Succeeded",
-            "First evidence",
-        );
-        add_run(
-            &mut store,
-            first_steps[1],
-            Some(9),
-            "Succeeded",
-            "First analysis",
-        );
-        let first_report = add_run(
-            &mut store,
-            first_steps[2],
-            Some(9),
-            "Succeeded",
-            "First final report",
-        );
-
-        let second_goal = store
-            .create_research_goal(
-                "Second goal".into(),
-                "Second goal used to prove multi-goal aggregation.".into(),
-                1,
-            )
-            .unwrap();
-        let second_steps = store.apply_research_plan(second_goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            second_steps[0],
-            Some(9),
-            "Succeeded",
-            "Second evidence",
-        );
-
-        let occurrence = occurrence(
-            9,
-            vec![first_goal, second_goal],
-            OccurrenceStatus::Succeeded,
-            Some(first_report),
-            1,
-        );
-        let presentation = present_occurrence(&store, &occurrence);
-        assert_eq!(presentation.kind, ResultKind::PartialPeriod);
-        assert!(!presentation.has_final_report);
-        assert_ne!(presentation.quality, EvidenceQuality::Complete);
-    }
-
-    #[test]
-    fn failed_single_goal_keeps_completed_evidence_and_sources() {
-        let (mut store, goal) = workspace();
-        let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(10),
-            "Succeeded",
-            "Collected evidence body",
-        );
-        add_run(&mut store, steps[1], Some(10), "Succeeded", "Analyzed body");
-        let occurrence = occurrence(10, vec![goal], OccurrenceStatus::Failed, None, 1);
-        let presentation = present_occurrence(&store, &occurrence);
-        assert_eq!(presentation.kind, ResultKind::IntermediateEvidence);
-        assert!(!presentation.has_final_report);
-        assert!(presentation.reports.iter().any(|report| {
-            report.presentation.reader_markdown == "Collected evidence body"
-                && report.presentation.sources.len() == 1
-        }));
-        assert!(!presentation.reader_text().contains("{\"status\""));
-    }
-
-    #[test]
     fn blocked_envelope_is_not_accepted_as_a_validated_report() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let blocked = add_run(
             &mut store,
             steps[2],
-            None,
             "Blocked",
             r#"{"status":"blocked","report":"Blocked envelope body","sources":[]}"#,
         );
@@ -1859,204 +1010,20 @@ mod tests {
     }
 
     #[test]
-    fn every_required_advise_output_is_needed_for_goal_completion() {
+    fn ordinary_research_regeneration_is_preserved() {
         let (mut store, goal) = workspace();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(13),
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(
-            &mut store,
-            steps[1],
-            Some(13),
-            "Succeeded",
-            "Analyzed findings",
-        );
-        let first_report = add_run(
-            &mut store,
-            steps[2],
-            Some(13),
-            "Succeeded",
-            "First goal report",
-        );
-
-        let second = store
-            .create_task("Second required report", 1, Stage::InProgress, Some(goal))
-            .unwrap();
-        let task = store.task_mut(second).unwrap();
-        task.description = "A second required final output.".into();
-        task.research = Some(crate::research::ResearchTask {
-            requires_approval: false,
-            kind: ResearchKind::Advise,
-            goal_id: goal,
-            depends_on: vec![steps[1]],
-            space_name: "qa".into(),
-            goal_execution: crate::research::GoalExecutionState::Idle,
-        });
-
-        let occurrence = occurrence(
-            13,
-            vec![goal],
-            OccurrenceStatus::Succeeded,
-            Some(first_report),
-            1,
-        );
-        let before = present_occurrence(&store, &occurrence);
-        assert!(!before.has_final_report);
-        assert_eq!(before.kind, ResultKind::PartialPeriod);
-
-        add_run(
-            &mut store,
-            second,
-            Some(13),
-            "Succeeded",
-            "Second goal report",
-        );
-        let after = present_occurrence(&store, &occurrence);
-        assert!(after.has_final_report);
-        assert_eq!(after.kind, ResultKind::FinalReport);
-        assert_eq!(after.reports.len(), 2);
-    }
-
-    #[test]
-    fn legacy_final_run_outside_advise_children_remains_inspectable() {
-        let (mut store, goal) = workspace();
-        let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
-        let mut legacy = store.prepare_run(steps[2]).unwrap();
-        legacy.task_id = goal;
-        legacy.task_title = "Legacy goal title".into();
-        legacy.automation_occurrence_id = Some(12);
-        legacy.status = "Succeeded".into();
-        legacy.output = "Legacy period report body".into();
-        legacy.input_signature.clear();
-        legacy.sources = vec![Source {
-            title: "Legacy source".into(),
-            url: "https://example.com/legacy".into(),
-            published_at: "2026-01-01".into(),
-        }];
-        let legacy_id = legacy.id;
-        store.push_run(legacy);
-        let occurrence = occurrence(
-            12,
-            vec![goal],
-            OccurrenceStatus::Succeeded,
-            Some(legacy_id),
-            1,
-        );
-        let presentation = present_occurrence(&store, &occurrence);
-        assert!(!presentation.has_final_report);
-        assert_eq!(presentation.quality, EvidenceQuality::UnverifiedLegacy);
-        assert!(presentation.reports.iter().any(|report| {
-            report.presentation.run_id == Some(legacy_id)
-                && report.presentation.reader_markdown == "Legacy period report body"
-                && report.presentation.sources.len() == 1
-        }));
-        assert_eq!(presentation.primary_run_id(), Some(legacy_id));
-        assert_eq!(
-            occurrence_report(&store, &occurrence).map(|run| run.id),
-            Some(legacy_id)
-        );
-    }
-
-    #[test]
-    fn previous_version_regeneration_and_partial_flags_coexist() {
-        let (mut store, goal) = workspace();
-        add_definition(&mut store, 99, 2);
-        let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(11),
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(
-            &mut store,
-            steps[1],
-            Some(11),
-            "Succeeded",
-            "Analyzed findings",
-        );
-        let partial = add_run(
-            &mut store,
-            steps[2],
-            Some(11),
-            "Succeeded",
-            &format!(
-                "{}\n\nPartial final report body",
-                research::EVIDENCE_GAP_NOTE
-            ),
-        );
-        // A concurrent regeneration is active for the same final-report task.
-        let regenerating = add_run(
-            &mut store,
-            steps[2],
-            Some(11),
-            "Running",
-            "Rewriting the report from existing evidence",
-        );
-        assert_ne!(partial, regenerating);
-        let occurrence = occurrence(
-            11,
-            vec![goal],
-            OccurrenceStatus::Succeeded,
-            Some(partial),
-            1,
-        );
-        let presentation = present_occurrence(&store, &occurrence);
-        assert_eq!(presentation.quality, EvidenceQuality::Partial);
-        assert!(presentation.has_final_report);
-        assert!(presentation.freshness.previous_version);
-        assert!(presentation.freshness.regenerating);
-        assert!(presentation.notice.is_some());
-        assert!(
-            presentation
-                .reader_markdown
-                .contains("Partial final report body")
-        );
-        assert!(
-            !presentation
-                .reader_markdown
-                .contains(research::EVIDENCE_GAP_NOTE)
-        );
-        assert_eq!(presentation.progress.len(), 1);
-    }
-
-    #[test]
-    fn ordinary_research_regeneration_without_occurrence_is_preserved() {
-        let (mut store, goal) = workspace();
-        let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            None,
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(&mut store, steps[1], None, "Succeeded", "Analyzed findings");
+        add_run(&mut store, steps[0], "Succeeded", "Collected evidence");
+        add_run(&mut store, steps[1], "Succeeded", "Analyzed findings");
         let report = add_run(
             &mut store,
             steps[2],
-            None,
             "Succeeded",
             "## Final report\n\nOrdinary research body",
         );
         let active = add_run(
             &mut store,
             steps[2],
-            None,
             "Running",
             "Rewriting the ordinary research report",
         );
@@ -2077,52 +1044,6 @@ mod tests {
     }
 
     #[test]
-    fn indexed_occurrence_matches_legacy_regeneration_and_labels() {
-        let (mut store, goal) = workspace();
-        add_definition(&mut store, 99, 2);
-        let steps = store.apply_research_plan(goal, PLAN).unwrap();
-        add_run(
-            &mut store,
-            steps[0],
-            Some(12),
-            "Succeeded",
-            "Collected evidence",
-        );
-        add_run(
-            &mut store,
-            steps[1],
-            Some(12),
-            "Succeeded",
-            "Analyzed findings",
-        );
-        let report = add_run(
-            &mut store,
-            steps[2],
-            Some(12),
-            "Succeeded",
-            "## Final report\n\nPeriod body",
-        );
-        add_run(
-            &mut store,
-            steps[2],
-            Some(12),
-            "Running",
-            "Rewriting the period report",
-        );
-        let occurrence = occurrence(12, vec![goal], OccurrenceStatus::Succeeded, Some(report), 1);
-        let legacy = present_occurrence(&store, &occurrence);
-        let index = RunIndex::new(&store);
-        let indexed = present_occurrence_indexed(&store, &occurrence, &index);
-        assert!(legacy.freshness.regenerating);
-        assert_eq!(
-            legacy.freshness.regenerating,
-            indexed.freshness.regenerating
-        );
-        assert_eq!(legacy.state_label(), indexed.state_label());
-        assert_eq!(legacy.reader_markdown, indexed.reader_markdown);
-        assert_eq!(legacy.primary_run_id(), indexed.primary_run_id());
-    }
-    #[test]
     fn lazy_ancestor_bodies_do_not_make_current_final_report_stale() {
         let (mut store, goal) = workspace();
         let root = std::env::temp_dir().join(format!(
@@ -2137,7 +1058,7 @@ mod tests {
         store.project_at_mut(0).unwrap().directory = root.to_string_lossy().into_owned();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
         for step in &steps {
-            add_run(&mut store, *step, None, "Succeeded", "Synthetic evidence");
+            add_run(&mut store, *step, "Succeeded", "Synthetic evidence");
             store.set_stage(*step, Stage::Done).unwrap();
         }
         let path = root.join("workspace.sqlite3");
@@ -2231,7 +1152,7 @@ mod tests {
         store.project_at_mut(0).unwrap().directory = root.to_string_lossy().into_owned();
         let steps = store.apply_research_plan(goal, PLAN).unwrap();
         for step in &steps {
-            add_run(&mut store, *step, None, "Succeeded", "Synthetic evidence");
+            add_run(&mut store, *step, "Succeeded", "Synthetic evidence");
             store.set_stage(*step, Stage::Done).unwrap();
         }
         store.archive(goal).unwrap();

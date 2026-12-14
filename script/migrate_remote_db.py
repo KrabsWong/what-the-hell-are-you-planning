@@ -33,9 +33,6 @@ TABLES = (
     "research_requests",
     "tasks",
     "policies",
-    "automations",
-    "occurrence_snapshots",
-    "automation_occurrences",
     "runs",
     "run_bodies",
     "publications",
@@ -49,20 +46,15 @@ PRIMARY_KEYS = {
     "research_requests": "id",
     "tasks": "id",
     "policies": "stage",
-    "automations": "id",
-    "occurrence_snapshots": "hash",
-    "automation_occurrences": "id",
     "runs": "id",
     "run_bodies": "run_id",
     "publications": "id",
 }
 LOCAL_META_KEYS = {
     "appearance",
-    "automation_schema_version",
     "interface_language",
     "last_active_project",
     "liquid_glass",
-    "max_concurrent_automations",
     "opencode_path",
     "recovery_snapshot",
 }
@@ -76,7 +68,6 @@ RUN_LOG_PREFIXES = (
     "[browser]",
     "[browser-handoff]",
     "[research]",
-    "[automation]",
     "[process]",
     "[interrupted]",
     "[recovery]",
@@ -360,31 +351,6 @@ def retains_run_prompt(
     return status not in {"Cancelled", "Stale", "Blocked", "Simulated"}
 
 
-def canonical_snapshot_hash(snapshot: Any) -> str:
-    payload = json.dumps(
-        snapshot,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def occurrence_activity(payload: dict[str, Any]) -> tuple[int, int]:
-    candidates = (
-        ("retry_requested_at", 4),
-        ("actual_started_at", 3),
-        ("requested_at", 2),
-        ("scheduled_for", 1),
-    )
-    for key, rank in candidates:
-        value = payload.get(key)
-        if isinstance(value, int):
-            return value, rank
-    reference = payload.get("reference_time", 0)
-    return (reference if isinstance(reference, int) else 0), 0
-
-
 def stage_ordinal(value: Any) -> int:
     if isinstance(value, int):
         return value
@@ -420,7 +386,6 @@ def read_v3(
     dict[str, Any],
     dict[str, list[dict[str, Any]]],
     dict[int, str],
-    list[dict[str, Any]],
 ]:
     row = connection.execute(
         "SELECT payload FROM workspace WHERE id=1"
@@ -430,14 +395,7 @@ def read_v3(
     metadata = json.loads(row[0])
     objects = {
         table: read_json_rows(connection, table)
-        for table in (
-            "projects",
-            "tasks",
-            "policies",
-            "automations",
-            "automation_occurrences",
-            "runs",
-        )
+        for table in ("projects", "tasks", "policies", "runs")
     }
     run_bodies: dict[int, str] = {}
     for item in objects["runs"]:
@@ -445,13 +403,7 @@ def read_v3(
         output = payload.pop("output", "")
         if isinstance(output, str) and output:
             run_bodies[int(payload["id"])] = output
-    snapshots: list[dict[str, Any]] = []
-    for item in objects["automation_occurrences"]:
-        payload = item["payload"]
-        snapshot = payload.pop("snapshot", None)
-        if snapshot is not None:
-            item["snapshot"] = snapshot
-    return metadata, objects, run_bodies, snapshots
+    return metadata, objects, run_bodies
 
 
 def read_v4(
@@ -460,13 +412,12 @@ def read_v4(
     dict[str, Any],
     dict[str, list[dict[str, Any]]],
     dict[int, str],
-    list[dict[str, Any]],
 ]:
     metadata: dict[str, Any] = {}
     for key, payload in connection.execute("SELECT key, payload FROM meta"):
         metadata[str(key)] = json.loads(payload)
     objects: dict[str, list[dict[str, Any]]] = {}
-    for table in ("projects", "tasks", "automations", "runs"):
+    for table in ("projects", "tasks", "runs"):
         objects[table] = read_json_rows(connection, table)
     objects["policies"] = [
         {
@@ -478,42 +429,13 @@ def read_v4(
             "SELECT position, stage, payload FROM policies ORDER BY position"
         )
     ]
-    occurrences = []
-    for row in connection.execute(
-        "SELECT position, id, automation_id, status, unread, activity_utc, "
-        "activity_rank, activity_seq, reference_time, trigger_key, "
-        "snapshot_hash, payload FROM automation_occurrences ORDER BY position"
-    ):
-        occurrences.append(
-            {
-                "position": int(row[0]),
-                "id": int(row[1]),
-                "automation_id": int(row[2]),
-                "status": row[3],
-                "unread": int(row[4]),
-                "activity_utc": int(row[5]),
-                "activity_rank": int(row[6]),
-                "activity_seq": int(row[7]),
-                "reference_time": int(row[8]),
-                "trigger_key": row[9],
-                "snapshot_hash": row[10],
-                "payload": json.loads(row[11]),
-            }
-        )
-    objects["automation_occurrences"] = occurrences
     run_bodies = {
         int(run_id): str(body)
         for run_id, body in connection.execute(
             "SELECT run_id, body FROM run_bodies ORDER BY run_id"
         )
     }
-    snapshots = [
-        {"hash": str(value_hash), "payload": str(payload), "refs": int(refs)}
-        for value_hash, payload, refs in connection.execute(
-            "SELECT hash, payload, refs FROM occurrence_snapshots ORDER BY hash"
-        )
-    ]
-    return metadata, objects, run_bodies, snapshots
+    return metadata, objects, run_bodies
 
 
 @contextmanager
@@ -564,126 +486,18 @@ def build_plan(
                 f"Unsupported workspace schema version {version}; expected 3 or 4"
             )
         if version == 3:
-            metadata, objects, run_bodies, snapshots = read_v3(connection)
+            metadata, objects, run_bodies = read_v3(connection)
         else:
-            metadata, objects, run_bodies, snapshots = read_v4(connection)
+            metadata, objects, run_bodies = read_v4(connection)
     finally:
         connection.close()
 
-    # Automations remain device-local in local SQLite; strip all automation
-    # data before resolving referenced attachments or building remote rows.
-    auto_project_ids = {
-        int(item["payload"]["id"])
-        for item in objects["projects"]
-        if str(item["payload"].get("kind") or "").lower() == "automation"
-    }
-    raw_topics = metadata.get("topics")
-    if isinstance(raw_topics, list):
-        auto_topic_ids = {
-            int(item["id"])
-            for item in raw_topics
-            if item.get("automation_id") is not None
-            or int(item.get("project_id") or 0) in auto_project_ids
-        }
-        metadata["topics"] = [
-            item for item in raw_topics if int(item["id"]) not in auto_topic_ids
-        ]
-    else:
-        auto_topic_ids = set()
-
-    raw_requests = metadata.get("research_requests")
-    if isinstance(raw_requests, list):
-        auto_request_ids = {
-            int(item["id"])
-            for item in raw_requests
-            if item.get("automation_id") is not None
-            or int(item.get("project_id") or 0) in auto_project_ids
-            or item.get("topic_id") in auto_topic_ids
-        }
-        auto_planning_run_ids = {
-            int(item["planning_run_id"])
-            for item in raw_requests
-            if int(item["id"]) in auto_request_ids
-            and item.get("planning_run_id") is not None
-        }
-        metadata["research_requests"] = [
-            item
-            for item in raw_requests
-            if int(item["id"]) not in auto_request_ids
-        ]
-    else:
-        auto_request_ids = set()
-        auto_planning_run_ids = set()
-
-    auto_task_ids = {
-        int(item["payload"]["id"])
-        for item in objects["tasks"]
-        if item["payload"].get("automation_id") is not None
-        or int(item["payload"].get("project_id") or 0) in auto_project_ids
-        or item["payload"].get("topic_id") in auto_topic_ids
-    }
-
-    def is_automation_run(payload: dict[str, Any]) -> bool:
-        if payload.get("automation_occurrence_id") is not None:
-            return True
-        owner = payload.get("planning_owner")
-        if isinstance(owner, dict) and (
-            owner.get("automation_id") is not None
-            or owner.get("request_id") in auto_request_ids
-        ):
-            return True
-        if payload.get("project_plan") in auto_project_ids:
-            return True
-        if (
-            payload.get("project_plan") is None
-            and int(payload.get("task_id") or 0) in auto_task_ids
-        ):
-            return True
-        return int(payload.get("id") or 0) in auto_planning_run_ids
-
-    objects["projects"] = [
-        item
-        for item in objects["projects"]
-        if int(item["payload"]["id"]) not in auto_project_ids
-    ]
-    objects["tasks"] = [
-        item
-        for item in objects["tasks"]
-        if int(item["payload"]["id"]) not in auto_task_ids
-    ]
-    objects["runs"] = [
-        item for item in objects["runs"] if not is_automation_run(item["payload"])
-    ]
     kept_run_ids = {int(item["payload"]["id"]) for item in objects["runs"]}
     run_bodies = {
         run_id: body
         for run_id, body in run_bodies.items()
         if run_id in kept_run_ids
     }
-    objects["automations"] = []
-    objects["automation_occurrences"] = []
-    snapshots = []
-
-    raw_publications = metadata.get("publications")
-    if isinstance(raw_publications, list):
-        metadata["publications"] = [
-            item
-            for item in raw_publications
-            if item.get("topic") not in auto_topic_ids
-        ]
-    raw_jobs = metadata.get("notification_jobs")
-    if isinstance(raw_jobs, list):
-        metadata["notification_jobs"] = [
-            item
-            for item in raw_jobs
-            if item.get("occurrence") is None
-            and item.get("topic") not in auto_topic_ids
-        ]
-    for key in list(metadata.keys()):
-        if key.startswith("request_plan:"):
-            parts = key.split(":")
-            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) in auto_request_ids:
-                metadata.pop(key, None)
 
     attachments = discover_attachments(workspace_root)
     attachment_map = {item.relative_path: item for item in attachments}
@@ -694,18 +508,6 @@ def build_plan(
     objects = sanitize_value(
         objects, root_tuple, attachment_map, referenced
     )
-    for row in snapshots:
-        raw_payload = row.get("payload")
-        if isinstance(raw_payload, str):
-            try:
-                parsed = json.loads(raw_payload)
-            except json.JSONDecodeError:
-                parsed = None
-            if parsed is not None:
-                sanitized_snapshot = sanitize_value(
-                    parsed, root_tuple, attachment_map, referenced
-                )
-                row["payload"] = compact_json(sanitized_snapshot)
     referenced_attachments = [
         item for item in attachments if item.relative_path in referenced
     ]
@@ -765,7 +567,6 @@ def build_plan(
                 "topic_id": payload.get("topic_id"),
                 "stage": str(payload.get("stage") or "Backlog"),
                 "archived": int(bool(payload.get("archived"))),
-                "automation_id": payload.get("automation_id"),
                 "payload": compact_json(payload),
             }
         )
@@ -791,58 +592,6 @@ def build_plan(
             continue
         if str(original_stage).lower() not in ("planned", "todo"):
             policy_rows[policy_index_by_stage[stage]] = row
-
-    automation_rows = []
-    for item in objects["automations"]:
-        payload = item["payload"]
-        automation_rows.append(
-            {
-                "position": item["position"],
-                "id": int(payload["id"]),
-                "project_id": int(payload["project_id"]),
-                "status": str(payload.get("status") or "draft"),
-                "updated_at": int(payload.get("updated_at") or 0),
-                "payload": compact_json(payload),
-            }
-        )
-
-    occurrence_rows = []
-    snapshot_by_hash = {row["hash"]: row for row in snapshots}
-    for item in objects["automation_occurrences"]:
-        payload = item["payload"]
-        snapshot = item.get("snapshot")
-        if snapshot is not None:
-            snapshot_hash = canonical_snapshot_hash(snapshot)
-            snapshot_by_hash.setdefault(
-                snapshot_hash,
-                {
-                    "hash": snapshot_hash,
-                    "payload": compact_json(snapshot),
-                    "refs": 0,
-                },
-            )
-            snapshot_by_hash[snapshot_hash]["refs"] += 1
-        else:
-            snapshot_hash = str(item.get("snapshot_hash") or "")
-        activity_utc, activity_rank = occurrence_activity(payload)
-        occurrence_rows.append(
-            {
-                "position": item["position"],
-                "id": int(payload["id"]),
-                "automation_id": int(payload["automation_id"]),
-                "status": str(payload.get("status") or item.get("status") or ""),
-                "unread": int(bool(payload.get("unread", item.get("unread", 0)))),
-                "activity_utc": int(item.get("activity_utc", activity_utc)),
-                "activity_rank": int(item.get("activity_rank", activity_rank)),
-                "activity_seq": int(
-                    item.get("activity_seq", item["position"] + 1)
-                ),
-                "reference_time": int(payload.get("reference_time") or 0),
-                "trigger_key": str(payload.get("trigger_key") or ""),
-                "snapshot_hash": snapshot_hash,
-                "payload": compact_json(payload),
-            }
-        )
 
     latest_run_by_task: dict[int, tuple[int, int]] = {}
     for item in objects["runs"]:
@@ -875,7 +624,6 @@ def build_plan(
                 "position": item["position"],
                 "id": run_id,
                 "task_id": int(payload.get("task_id") or 0),
-                "occurrence_id": payload.get("automation_occurrence_id"),
                 "status": str(payload.get("status") or "Queued"),
                 "research_kind": research_kind,
                 "has_body": int(bool(body)),
@@ -897,15 +645,6 @@ def build_plan(
                 "payload": compact_json(payload),
             }
         )
-    snapshot_rows = [
-        {
-            "hash": row["hash"],
-            "payload": row["payload"],
-            "refs": int(row.get("refs", 1)),
-        }
-        for row in sorted(snapshot_by_hash.values(), key=lambda item: item["hash"])
-    ]
-
     tables = {
         "meta": meta_rows,
         "projects": project_rows,
@@ -913,9 +652,6 @@ def build_plan(
         "research_requests": request_rows,
         "tasks": task_rows,
         "policies": policy_rows,
-        "automations": automation_rows,
-        "occurrence_snapshots": snapshot_rows,
-        "automation_occurrences": occurrence_rows,
         "runs": run_rows,
         "run_bodies": body_rows,
         "publications": publication_rows,

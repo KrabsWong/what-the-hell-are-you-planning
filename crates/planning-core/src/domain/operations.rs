@@ -83,8 +83,7 @@ impl Store {
         };
         Ok(self.insert_task(title, project_id, stage, parent_id, topic_id))
     }
-    /// Root tasks that belong to no topic. Automation quick tasks use this so a
-    /// small recurring check never creates a topic per period.
+    /// Root tasks that belong to no topic.
     pub fn create_root_task_without_topic(
         &mut self,
         title: impl Into<String>,
@@ -119,7 +118,6 @@ impl Store {
         self.push_task(Task {
             id,
             created_at: crate::opencode::timestamp(),
-            automation_id: None,
             title,
             description: String::new(),
             project_id,
@@ -870,20 +868,9 @@ impl Store {
         }
     }
     pub fn recover_interrupted_runs(&mut self) {
-        self.recover_interrupted_runs_filtered(false);
-    }
-
-    pub fn recover_interrupted_automation_runs(&mut self) {
-        self.recover_interrupted_runs_filtered(true);
-    }
-
-    fn recover_interrupted_runs_filtered(&mut self, automation_only: bool) {
         let mut interrupted = vec![];
         let count = self.runs.len();
         for i in 0..count {
-            if automation_only && !self.run_is_automation_owned(&self.runs[i]) {
-                continue;
-            }
             let current_id = self.runs[i].id;
             if current_id == 0 {
                 let repaired = (i + 1) as u64;
@@ -958,14 +945,9 @@ impl StoreLoader {
         self.store.load_policies(policies)
     }
 
-    pub fn runs(
-        &mut self,
-        runs: Vec<AgentRun>,
-        automations: Vec<crate::automation::AutomationDefinition>,
-        occurrences: Vec<crate::automation::AutomationOccurrence>,
-    ) -> Result<(), String> {
+    pub fn runs(&mut self, runs: Vec<AgentRun>) -> Result<(), String> {
         let store = std::mem::replace(&mut self.store, Store::empty());
-        match store.with_loaded_tracked(runs, automations, occurrences) {
+        match store.with_loaded_tracked(runs) {
             Ok(store) => {
                 self.store = store;
                 Ok(())

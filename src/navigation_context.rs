@@ -16,10 +16,6 @@ use crate::domain::Store;
 /// Maximum number of chained drill-downs remembered for Back.
 pub(crate) const MAX_ORIGIN_DEPTH: usize = 8;
 
-/// Minimum number of automation periods a restored results page shows before
-/// the user asks for more.
-pub(crate) const DEFAULT_RESULTS_LIMIT: usize = 20;
-
 /// Scroll offsets captured at the moment of a drill-down. Values are plain
 /// floats so this module stays independent of the rendering layer; the caller
 /// converts them to and from `Pixels`.
@@ -27,19 +23,6 @@ pub(crate) const DEFAULT_RESULTS_LIMIT: usize = 20;
 pub(crate) struct ScrollState {
     pub x: f32,
     pub y: f32,
-}
-
-/// Which page a research period dialog was opened over.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PeriodUnder {
-    Detail {
-        scroll: ScrollState,
-    },
-    Results {
-        filter: Option<u64>,
-        history_limit: usize,
-        scroll: ScrollState,
-    },
 }
 
 /// A snapshot of the state a user should return to. Origins contain only
@@ -72,28 +55,6 @@ pub(crate) enum Origin {
         tab: usize,
         scroll: ScrollState,
     },
-    AutomationList {
-        scroll: ScrollState,
-    },
-    AutomationResults {
-        filter: Option<u64>,
-        history_limit: usize,
-        scroll: ScrollState,
-    },
-    AutomationDetail {
-        automation: u64,
-        scroll: ScrollState,
-    },
-    AutomationSettings {
-        automation: u64,
-        settings_scroll: ScrollState,
-    },
-    AutomationPeriod {
-        automation: u64,
-        occurrence: u64,
-        under: PeriodUnder,
-        dialog_scroll: ScrollState,
-    },
 }
 
 /// Which surface a Recently opened entry represents. A report entry must open
@@ -116,14 +77,6 @@ pub(crate) enum NavigationTarget {
     /// A task click that opens its completed result when one exists.
     ResearchTaskResult(u64),
     SettingsPage,
-    AutomationList,
-    AutomationResults,
-    AutomationDetail(u64),
-    AutomationSettings(u64),
-    AutomationPeriod {
-        automation: u64,
-        occurrence: u64,
-    },
     Recent {
         task: u64,
         surface: RecentSurface,
@@ -198,9 +151,6 @@ pub(crate) enum DismissibleSurface {
     TopicMove,
     FolderDialog,
     NewProject,
-    TaskResult,
-    AutomationSettings,
-    AutomationPeriod,
     /// T23 owns this dialog's exact opener restoration.
     PlanningAttempt,
     /// T08 owns the overlay and its focus capture.
@@ -315,10 +265,6 @@ fn research_all(notice: &str) -> BackResolution {
     )
 }
 
-fn normalized_results_filter(store: &Store, filter: Option<u64>) -> Option<u64> {
-    filter.filter(|id| store.automation(*id).is_some())
-}
-
 /// Validate one origin against the current store and normalize values that can
 /// be repaired without guessing (for example a removed results filter). When an
 /// owner is gone, return the nearest still-valid parent with a short notice so
@@ -338,12 +284,6 @@ pub(crate) fn validate_origin(origin: Origin, store: &Store) -> BackResolution {
                 research_all("That topic is no longer available. Returned to All research.")
             }
             Scope::Settings => BackResolution::route(Origin::SettingsPage { tab: 0, scroll }),
-            Scope::Automations => BackResolution::route(Origin::AutomationList { scroll }),
-            Scope::AutomationRuns => BackResolution::route(Origin::AutomationResults {
-                filter: None,
-                history_limit: DEFAULT_RESULTS_LIMIT,
-                scroll,
-            }),
             _ => BackResolution::route(Origin::ResearchList {
                 scope,
                 query,
@@ -376,92 +316,6 @@ pub(crate) fn validate_origin(origin: Origin, store: &Store) -> BackResolution {
         }
         Origin::SettingsPage { tab, scroll } => {
             BackResolution::route(Origin::SettingsPage { tab, scroll })
-        }
-        Origin::AutomationList { scroll } => {
-            BackResolution::route(Origin::AutomationList { scroll })
-        }
-        Origin::AutomationResults {
-            filter,
-            history_limit,
-            scroll,
-        } => BackResolution::route(Origin::AutomationResults {
-            filter: normalized_results_filter(store, filter),
-            history_limit: history_limit.max(DEFAULT_RESULTS_LIMIT),
-            scroll,
-        }),
-        Origin::AutomationDetail { automation, scroll } => {
-            if store.automation(automation).is_some() {
-                BackResolution::route(Origin::AutomationDetail { automation, scroll })
-            } else {
-                BackResolution::fallback(
-                    Origin::AutomationList { scroll },
-                    "That automation is no longer available. Returned to All automations.",
-                )
-            }
-        }
-        Origin::AutomationSettings {
-            automation,
-            settings_scroll,
-        } => {
-            if store.automation(automation).is_some() {
-                BackResolution::route(Origin::AutomationSettings {
-                    automation,
-                    settings_scroll,
-                })
-            } else {
-                BackResolution::fallback(
-                    Origin::AutomationList {
-                        scroll: ScrollState::default(),
-                    },
-                    "That automation is no longer available. Returned to All automations.",
-                )
-            }
-        }
-        Origin::AutomationPeriod {
-            automation,
-            occurrence,
-            under,
-            dialog_scroll,
-        } => {
-            let occurrence_valid = store
-                .occurrence(occurrence)
-                .is_some_and(|value| value.automation_id == automation);
-            if occurrence_valid && store.automation(automation).is_some() {
-                let under = match under {
-                    PeriodUnder::Detail { scroll } => PeriodUnder::Detail { scroll },
-                    PeriodUnder::Results {
-                        filter,
-                        history_limit,
-                        scroll,
-                    } => PeriodUnder::Results {
-                        filter: normalized_results_filter(store, filter),
-                        history_limit: history_limit.max(DEFAULT_RESULTS_LIMIT),
-                        scroll,
-                    },
-                };
-                return BackResolution::route(Origin::AutomationPeriod {
-                    automation,
-                    occurrence,
-                    under,
-                    dialog_scroll,
-                });
-            }
-            if store.automation(automation).is_some() {
-                BackResolution::fallback(
-                    Origin::AutomationDetail {
-                        automation,
-                        scroll: ScrollState::default(),
-                    },
-                    "That period is no longer available. Returned to the automation.",
-                )
-            } else {
-                BackResolution::fallback(
-                    Origin::AutomationList {
-                        scroll: ScrollState::default(),
-                    },
-                    "That automation is no longer available. Returned to All automations.",
-                )
-            }
         }
     }
 }
@@ -650,10 +504,6 @@ pub(crate) fn retarget_creation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{
-        AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::{Project, ProjectKind, Stage};
 
     fn store() -> Store {
@@ -675,77 +525,6 @@ mod tests {
             research_brief: String::new(),
             kind: ProjectKind::User,
         });
-    }
-
-    fn template() -> crate::automation::AutomationTemplate {
-        crate::automation_execution::build_template("Track public filings", "A cited note").unwrap()
-    }
-
-    fn automation(store: &mut Store, name: &str) -> u64 {
-        store
-            .create_automation_draft(
-                1,
-                AutomationShape::Research,
-                name.into(),
-                "Track public filings".into(),
-                "A cited note".into(),
-                Schedule {
-                    spec: ScheduleSpec::Daily {
-                        hour: 8,
-                        minute: 30,
-                    },
-                    timezone: "Asia/Shanghai".into(),
-                },
-                AutomationPolicy::default(),
-                Some(template()),
-                1_000,
-            )
-            .unwrap()
-    }
-
-    fn period(store: &mut Store, automation: u64, scheduled: i64) -> u64 {
-        let definition = store.automation(automation).unwrap().clone();
-        let occurrence = AutomationOccurrence {
-            id: store.next_occurrence_id().unwrap(),
-            automation_id: automation,
-            definition_version: definition.version,
-            source: crate::automation::TriggerSource::Scheduled,
-            trigger_key: crate::automation::scheduled_trigger_key(automation, scheduled),
-            scheduled_for: Some(scheduled),
-            requested_at: None,
-            actual_started_at: Some(scheduled + 60),
-            timezone: definition.schedule.timezone.clone(),
-            reference_time: scheduled,
-            data_window: crate::automation::TimeWindow::unresolved("test window"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: definition.objective.clone(),
-                expected_result: definition.expected_result.clone(),
-                shape: Some(definition.shape),
-                template: definition.template.clone().unwrap(),
-                models: ["test/plan", "test/collect", "test/analyze", "test/advise"]
-                    .map(String::from),
-                agents: Default::default(),
-                materials: vec![],
-                policy: definition.policy.clone(),
-                approval_version: definition.version,
-                approval_signature: "test approval".into(),
-            },
-            status: crate::automation::OccurrenceStatus::Queued,
-            reason: None,
-            research_goal_id: None,
-            research_goal_ids: vec![],
-            research_topic_id: None,
-            run_ids: vec![],
-            final_run_id: None,
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: scheduled,
-            deadline_at: None,
-            retry_requested_at: None,
-        };
-        store.materialize_occurrence(occurrence).unwrap().id
     }
 
     fn list_origin(scope: Scope) -> Origin {
@@ -777,11 +556,8 @@ mod tests {
         ));
         assert_eq!(stack.len(), 1, "search selections record the caller origin");
         assert_eq!(
-            NavigationIntent::search(
-                NavigationTarget::AutomationDetail(1),
-                list_origin(Scope::All)
-            )
-            .kind(),
+            NavigationIntent::search(NavigationTarget::SettingsPage, list_origin(Scope::All))
+                .kind(),
             NavigationKind::DrillDown
         );
         assert_eq!(
@@ -897,7 +673,10 @@ mod tests {
         assert_eq!(validate_origin(first, &store).route, Some(origin.clone()));
         store.retain_runs(|value| value.id != run);
         let resolution = validate_origin(second, &store);
-        assert!(matches!(resolution.route, Some(Origin::ResearchList { .. })));
+        assert!(matches!(
+            resolution.route,
+            Some(Origin::ResearchList { .. })
+        ));
         assert!(resolution.notice.is_some());
     }
 
@@ -942,7 +721,10 @@ mod tests {
             },
             &store,
         );
-        assert!(matches!(resolution.route, Some(Origin::ResearchList { .. })));
+        assert!(matches!(
+            resolution.route,
+            Some(Origin::ResearchList { .. })
+        ));
         assert!(
             resolution
                 .notice
@@ -965,96 +747,10 @@ mod tests {
             },
         ));
         let resolution = stack.take_back(&store);
-        assert!(matches!(resolution.route, Some(Origin::ResearchList { .. })));
-    }
-
-    #[test]
-    fn removed_period_falls_back_to_detail_then_to_the_list() {
-        let mut store = store();
-        let automation = automation(&mut store, "Period owner");
-        let occurrence = period(&mut store, automation, 1_000);
-        let origin = Origin::AutomationPeriod {
-            automation,
-            occurrence,
-            under: PeriodUnder::Results {
-                filter: Some(automation),
-                history_limit: 20,
-                scroll: ScrollState::default(),
-            },
-            dialog_scroll: ScrollState { x: 0.0, y: 40.0 },
-        };
-        store.retain_occurrences(|value| value.id != occurrence);
-        let resolution = validate_origin(origin, &store);
         assert!(matches!(
             resolution.route,
-            Some(Origin::AutomationDetail {
-                automation: restored,
-                ..
-            }) if restored == automation
+            Some(Origin::ResearchList { .. })
         ));
-        assert!(resolution.notice.is_some());
-
-        store.retain_automations(|value| value.id != automation);
-        let resolution = validate_origin(
-            Origin::AutomationPeriod {
-                automation,
-                occurrence,
-                under: PeriodUnder::Detail {
-                    scroll: ScrollState::default(),
-                },
-                dialog_scroll: ScrollState::default(),
-            },
-            &store,
-        );
-        assert!(matches!(
-            resolution.route,
-            Some(Origin::AutomationList { .. })
-        ));
-        assert!(resolution.notice.is_some());
-    }
-
-    #[test]
-    fn removed_results_filter_is_normalized_but_the_page_survives() {
-        let mut store = store();
-        let automation = automation(&mut store, "Filter owner");
-        let resolution = validate_origin(
-            Origin::AutomationResults {
-                filter: Some(9_999),
-                history_limit: 5,
-                scroll: ScrollState { x: 0.0, y: 80.0 },
-            },
-            &store,
-        );
-        match resolution.route {
-            Some(Origin::AutomationResults {
-                filter,
-                history_limit,
-                scroll,
-            }) => {
-                assert_eq!(filter, None);
-                assert_eq!(history_limit, DEFAULT_RESULTS_LIMIT);
-                assert_eq!(scroll.y, 80.0);
-            }
-            other => panic!("expected an automation results origin, got {other:?}"),
-        }
-        assert!(store.automation(automation).is_some());
-    }
-
-    #[test]
-    fn missing_automation_detail_falls_back_to_the_list() {
-        let store = store();
-        let resolution = validate_origin(
-            Origin::AutomationDetail {
-                automation: 404,
-                scroll: ScrollState { x: 0.0, y: 22.0 },
-            },
-            &store,
-        );
-        assert!(matches!(
-            resolution.route,
-            Some(Origin::AutomationList { .. })
-        ));
-        assert!(resolution.notice.is_some());
     }
 
     #[test]

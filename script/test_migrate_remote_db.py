@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from migrate_remote_db import (
     MigrationError,
     build_plan,
-    canonical_snapshot_hash,
     compact_json,
     retains_run_prompt,
     slim_logs,
@@ -29,27 +28,15 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE projects (position INTEGER PRIMARY KEY, id INTEGER, kind TEXT, payload TEXT NOT NULL);
 CREATE TABLE tasks (
     position INTEGER PRIMARY KEY, id INTEGER, project_id INTEGER, topic_id INTEGER,
-    stage TEXT, archived INTEGER, automation_id INTEGER, payload TEXT NOT NULL
+    stage TEXT, archived INTEGER, payload TEXT NOT NULL
 );
 CREATE TABLE policies (position INTEGER PRIMARY KEY, stage INTEGER, payload TEXT NOT NULL);
-CREATE TABLE automations (
-    position INTEGER PRIMARY KEY, id INTEGER, project_id INTEGER, status TEXT,
-    updated_at INTEGER, payload TEXT NOT NULL
-);
 CREATE TABLE runs (
-    position INTEGER PRIMARY KEY, id INTEGER, task_id INTEGER, occurrence_id INTEGER,
+    position INTEGER PRIMARY KEY, id INTEGER, task_id INTEGER,
     status TEXT, research_kind TEXT, has_body INTEGER, body_bytes INTEGER,
     payload TEXT NOT NULL
 );
 CREATE TABLE run_bodies (run_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE occurrence_snapshots (
-    hash TEXT PRIMARY KEY, payload TEXT NOT NULL, refs INTEGER NOT NULL
-);
-CREATE TABLE automation_occurrences (
-    position INTEGER PRIMARY KEY, id INTEGER, automation_id INTEGER, status TEXT,
-    unread INTEGER, activity_utc INTEGER, activity_rank INTEGER, activity_seq INTEGER,
-    reference_time INTEGER, trigger_key TEXT, snapshot_hash TEXT, payload TEXT NOT NULL
-);
 """
 
 
@@ -105,8 +92,8 @@ def write_v4(path: Path, root: Path) -> None:
         ),
     )
     connection.execute(
-        "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) "
-        "VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,payload) "
+        "VALUES (?,?,?,?,?,?,?)",
         (
             0,
             3,
@@ -114,7 +101,6 @@ def write_v4(path: Path, root: Path) -> None:
             1,
             "Done",
             0,
-            None,
             compact_json(
                 {
                     "id": 3,
@@ -143,13 +129,12 @@ def write_v4(path: Path, root: Path) -> None:
         *[f"[retry] line {index}" for index in range(20)],
     ]
     connection.execute(
-        "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO runs(position,id,task_id,status,research_kind,has_body,body_bytes,payload) "
+        "VALUES (?,?,?,?,?,?,?,?)",
         (
             0,
             5,
             3,
-            None,
             "Succeeded",
             None,
             1,
@@ -180,8 +165,6 @@ def write_v3(path: Path) -> None:
         CREATE TABLE projects (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE tasks (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE policies (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE automations (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE automation_occurrences (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE runs (position INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         """
     )
@@ -405,13 +388,6 @@ class MigrationPlanTests(unittest.TestCase):
             all(len(compact_json(batch).encode()) <= 520 for batch in batches)
         )
 
-    def test_snapshot_hash_is_stable(self) -> None:
-        snapshot = {"objective": "Track", "values": [1, 2]}
-        self.assertEqual(
-            canonical_snapshot_hash(snapshot),
-            canonical_snapshot_hash({"values": [1, 2], "objective": "Track"}),
-        )
-
     def test_model_unavailable_log_is_protected(self) -> None:
         lines = ["[error] {\"status\": 429, \"message\": \"rate limit\"}"]
         lines.extend(f"[stderr] line {index}" for index in range(20))
@@ -463,221 +439,6 @@ class MigrationPlanTests(unittest.TestCase):
             self.assertEqual(att["media_type"], "image/x-custom")
             self.assertEqual(att["size"], 9)
             self.assertEqual(att["content_sha256"], plan.attachments[0].sha256)
-
-    def test_build_plan_excludes_automations_and_automation_attachments(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "attachments").mkdir()
-            (root / "attachments/research.pdf").write_bytes(b"%PDF-research")
-            (root / "attachments/local-only.pdf").write_bytes(b"%PDF-auto")
-            db = root / "workspace.sqlite3"
-            write_v4(db, root)
-            conn = sqlite3.connect(db)
-            conn.execute(
-                "UPDATE tasks SET payload=? WHERE id=3",
-                (
-                    compact_json(
-                        {
-                            "id": 3,
-                            "title": "Goal",
-                            "project_id": 4,
-                            "topic_id": 1,
-                            "stage": "Done",
-                            "archived": False,
-                            "attachments": [
-                                {
-                                    "name": "research.pdf",
-                                    "relative_path": "attachments/research.pdf",
-                                    "media_type": "application/pdf",
-                                    "size": 13,
-                                    "content_sha256": "old",
-                                }
-                            ],
-                        }
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT INTO projects(position,id,kind,payload) VALUES (?,?,?,?)",
-                (
-                    1,
-                    9,
-                    "automation",
-                    compact_json(
-                        {
-                            "id": 9,
-                            "name": "Automations",
-                            "key": "AUTO9",
-                            "directory": str(root / "automations"),
-                            "kind": "automation",
-                        }
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    1,
-                    30,
-                    9,
-                    20,
-                    "Done",
-                    0,
-                    10,
-                    compact_json(
-                        {
-                            "id": 30,
-                            "title": "Auto task",
-                            "project_id": 9,
-                            "topic_id": 20,
-                            "stage": "Done",
-                            "archived": False,
-                            "automation_id": 10,
-                            "attachments": [
-                                {
-                                    "name": "local-only.pdf",
-                                    "relative_path": "attachments/local-only.pdf",
-                                    "media_type": "application/pdf",
-                                    "size": 9,
-                                    "content_sha256": "auto",
-                                }
-                            ],
-                        }
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT INTO automations(position,id,project_id,status,updated_at,payload) "
-                "VALUES (?,?,?,?,?,?)",
-                (0, 10, 9, "enabled", 100, compact_json({"id": 10, "project_id": 9})),
-            )
-            snap = {"prompt": "Check", "dir": f"{root}/automations"}
-            snap_hash = canonical_snapshot_hash(snap)
-            conn.execute(
-                "INSERT INTO occurrence_snapshots(hash,payload,refs) VALUES (?,?,?)",
-                (snap_hash, compact_json(snap), 1),
-            )
-            conn.execute(
-                "INSERT INTO automation_occurrences("
-                "position,id,automation_id,status,unread,activity_utc,activity_rank,"
-                "activity_seq,reference_time,trigger_key,snapshot_hash,payload"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    0,
-                    1,
-                    10,
-                    "Succeeded",
-                    0,
-                    100,
-                    1,
-                    1,
-                    100,
-                    "10:100",
-                    snap_hash,
-                    compact_json({"id": 1, "automation_id": 10, "reference_time": 100}),
-                ),
-            )
-            conn.execute(
-                "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    1,
-                    50,
-                    30,
-                    1,
-                    "Succeeded",
-                    "Collect",
-                    1,
-                    9,
-                    compact_json(
-                        {
-                            "id": 50,
-                            "task_id": 30,
-                            "automation_occurrence_id": 1,
-                            "status": "Succeeded",
-                        }
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT INTO run_bodies(run_id,body) VALUES (?,?)",
-                (50, "Auto body"),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
-                (
-                    "topics",
-                    compact_json(
-                        [
-                            {"id": 1, "project_id": 4, "name": "Topic", "archived": False},
-                            {
-                                "id": 20,
-                                "project_id": 9,
-                                "name": "Auto Topic",
-                                "archived": False,
-                                "automation_id": 10,
-                            },
-                        ]
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
-                (
-                    "publications",
-                    compact_json(
-                        [
-                            {"id": "pub-r", "topic": 1},
-                            {"id": "pub-a", "topic": 20},
-                        ]
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
-                (
-                    "notification_jobs",
-                    compact_json(
-                        [
-                            {"id": "job-r", "topic": 1, "occurrence": None},
-                            {"id": "job-a", "topic": 20, "occurrence": 1},
-                        ]
-                    ),
-                ),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
-                ("automation_schema_version", "1"),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key,payload) VALUES (?,?)",
-                ("max_concurrent_automations", "2"),
-            )
-            conn.commit()
-            conn.close()
-
-            plan = build_plan(db, root)
-            self.assertEqual([row["id"] for row in plan.tables["projects"]], [4])
-            self.assertEqual([row["id"] for row in plan.tables["topics"]], [1])
-            self.assertEqual([row["id"] for row in plan.tables["tasks"]], [3])
-            self.assertEqual([row["id"] for row in plan.tables["runs"]], [5])
-            self.assertEqual([row["run_id"] for row in plan.tables["run_bodies"]], [5])
-            self.assertEqual([row["id"] for row in plan.tables["publications"]], ["pub-r"])
-            self.assertEqual(plan.tables["automations"], [])
-            self.assertEqual(plan.tables["occurrence_snapshots"], [])
-            self.assertEqual(plan.tables["automation_occurrences"], [])
-            self.assertEqual(
-                [item.relative_path for item in plan.attachments],
-                ["attachments/research.pdf"],
-            )
-            meta_map = {row["key"]: json.loads(row["payload"]) for row in plan.tables["meta"]}
-            self.assertNotIn("automation_schema_version", meta_map)
-            self.assertNotIn("max_concurrent_automations", meta_map)
-            self.assertEqual(
-                [job["id"] for job in meta_map["notification_jobs"]],
-                ["job-r"],
-            )
 
     def test_verify_remote_checks_attachment_bytes_and_deduplicates_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

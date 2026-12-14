@@ -171,7 +171,7 @@ pub fn preview() {
         }, |window, cx| {
             let app = cx.new(|cx| {
                 let mut app = crate::app::TaskApp::new_mock(window, cx);
-                // No production preferences, storage, agents or automation schedules are loaded.
+                // No production preferences, storage or agents are loaded.
                 app.store = crate::domain::Store::empty();
                 app.store.create_research_goal(
                     "Explore native glass navigation".into(),

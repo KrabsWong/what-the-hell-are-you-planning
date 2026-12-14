@@ -130,7 +130,6 @@ impl Engine {
 
         let booted = storage::boot(&config, &data_dir).map_err(ApiError::internal)?;
         let mut store = booted.store;
-        store.strip_automation_data();
         planning_core::persistence_live::normalize_loaded(&mut store)
             .map_err(ApiError::internal)?;
         store.set_remote_device_id(config.cloudflare.device_id, REMOTE_ID_EPOCH_MS);
@@ -450,14 +449,9 @@ impl Engine {
         change: ProjectMutation,
     ) -> Result<(), ApiError> {
         self.transactional(hub, |store| {
-            let project = store
+            store
                 .project(id)
                 .ok_or_else(|| ApiError::not_found("Project not found."))?;
-            if project.kind != ProjectKind::User {
-                return Err(ApiError::conflict(
-                    "Automation projects are not managed here.",
-                ));
-            }
             if let Some(name) = change.name {
                 let name = name.trim();
                 if name.is_empty() {
@@ -492,11 +486,6 @@ impl Engine {
             .project(id)
             .cloned()
             .ok_or_else(|| ApiError::not_found("Project not found."))?;
-        if project.kind != ProjectKind::User {
-            return Err(ApiError::conflict(
-                "Automation projects are not managed here.",
-            ));
-        }
         let task_ids: HashSet<u64> = self
             .store
             .tasks()
@@ -1981,14 +1970,14 @@ impl Engine {
     }
 
     fn enqueue_completion(&mut self, topic: u64, now: i64) {
-        let Some((title, markdown)) = self.store.topic_share_content_with_mode(topic, false) else {
+        let Some((title, markdown)) = self.store.topic_share_content(topic) else {
             return;
         };
         let fingerprint =
             publish_runtime::fingerprint(self.store.report_publishing(), &title, &markdown);
         let summary = notification_runtime::publication_summary(&markdown);
         self.store
-            .enqueue_notification_job(topic, None, title, summary, fingerprint.clone(), now);
+            .enqueue_notification_job(topic, title, summary, fingerprint.clone(), now);
         let publishing = self.store.report_publishing().clone();
         let will_publish = publishing.automatic
             && !publishing.repository.trim().is_empty()
@@ -2035,15 +2024,10 @@ impl Engine {
         }
         let topics: Vec<u64> = self.store.topics().iter().map(|topic| topic.id).collect();
         for topic in topics {
-            if self
-                .store
-                .topic_publication_blocker_with_mode(topic, false)
-                .is_some()
-            {
+            if self.store.topic_publication_blocker(topic).is_some() {
                 continue;
             }
-            let Some((title, markdown)) = self.store.topic_share_content_with_mode(topic, false)
-            else {
+            let Some((title, markdown)) = self.store.topic_share_content(topic) else {
                 continue;
             };
             let fingerprint = publish_runtime::fingerprint(&config, &title, &markdown);
@@ -2118,15 +2102,12 @@ impl Engine {
                 return Err(ApiError::conflict("This publication is already running."));
             }
         }
-        if let Some(reason) = self
-            .store
-            .topic_publication_blocker_with_mode(topic_id, false)
-        {
+        if let Some(reason) = self.store.topic_publication_blocker(topic_id) {
             return Err(ApiError::conflict(reason));
         }
         let (title, markdown) = self
             .store
-            .topic_share_content_with_mode(topic_id, false)
+            .topic_share_content(topic_id)
             .ok_or_else(|| ApiError::invalid("This topic has no report to publish."))?;
         let fingerprint = publish_runtime::fingerprint(&config, &title, &markdown);
         let backup = self.store.clone();

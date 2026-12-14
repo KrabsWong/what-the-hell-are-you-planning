@@ -386,8 +386,3 @@ pub fn notification_payload(job: &NotificationJob, destination: &str) -> Result<
     }))
     .map_err(|error| format!("Could not encode notification: {error}"))
 }
-
-pub fn direct_fingerprint(occurrence: u64, final_run: u64, summary: &str) -> String {
-    let input = format!("{occurrence}:{final_run}:{summary}");
-    format!("{:x}", Sha256::digest(input.as_bytes()))
-}

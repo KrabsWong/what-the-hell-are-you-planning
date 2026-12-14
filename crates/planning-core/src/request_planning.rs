@@ -1,6 +1,6 @@
 //! Durable one-sentence research requests, expanded into complete, unapproved Goal plans.
 use crate::{
-    domain::{AgentRun, ProjectKind, Stage, Store},
+    domain::{AgentRun, Stage, Store},
     research::{self, ResearchKind},
 };
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,11 @@ pub struct ResearchRequest {
     pub project_id: u64,
     /// Destination topic; legacy requests may not have one yet.
     pub topic_id: Option<u64>,
-    /// Set when the plan feeds an automation template instead of a topic plan.
-    #[serde(default)]
-    pub automation_id: Option<u64>,
     /// Expected deliverable captured for this immutable planning revision.
     /// `None` means a pre-T25 request; never synthesize history.
     #[serde(default)]
     pub expected_result: Option<String>,
-    /// Per-automation planning revision. Historical requests are revision 1.
+    /// Planning revision. Historical requests are revision 1.
     #[serde(default = "default_planning_revision")]
     pub revision: u32,
     /// Initial placeholder name, replaced by the planner unless the user renamed it.
@@ -520,7 +517,6 @@ impl Store {
             id,
             project_id: project,
             topic_id: Some(topic),
-            automation_id: None,
             expected_result: None,
             revision: 1,
             provisional_topic_name,
@@ -537,85 +533,6 @@ impl Store {
             understanding_turns: Vec::new(),
             understanding_draft: String::new(),
             attachments,
-        });
-        Ok(id)
-    }
-
-    /// Planning for an automation template. Each distinct objective/expected
-    /// contract is an immutable request revision. No topic is created: the
-    /// reviewed plan is frozen into the automation and reused by every period.
-    pub fn create_automation_request(
-        &mut self,
-        automation: u64,
-        project: u64,
-        input: impl Into<String>,
-        expected_result: impl Into<String>,
-    ) -> Result<u64, String> {
-        let input = input.into().trim().to_string();
-        let expected = expected_result.into().trim().to_string();
-        if input.is_empty() || input.len() > 12_000 {
-            return Err(
-                "Describe what you want to research in 1–12,000 bytes. One sentence is enough."
-                    .into(),
-            );
-        }
-        if expected.len() > 12_000 {
-            return Err("Expected results must be at most 12,000 bytes.".into());
-        }
-        if self.automation(automation).is_none() {
-            return Err("Automation not found.".into());
-        }
-        if !self.projects().iter().any(|p| p.id == project) {
-            return Err("Choose an existing project.".into());
-        }
-        let mut revisions: Vec<_> = self
-            .research_requests()
-            .iter()
-            .filter(|request| request.automation_id == Some(automation))
-            .map(|request| request.revision)
-            .collect();
-        revisions.sort_unstable();
-        if let Some(latest) = self
-            .research_requests()
-            .iter()
-            .filter(|request| request.automation_id == Some(automation))
-            .max_by_key(|request| (request.revision, request.id))
-            .filter(|request| {
-                request.project_id == project
-                    && request.input == input
-                    && request.expected_result.as_deref() == Some(expected.as_str())
-            })
-        {
-            return Ok(latest.id);
-        }
-        let revision = revisions
-            .last()
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(1);
-        let id = self.allocate_request_id()?;
-        self.push_request(ResearchRequest {
-            id,
-            project_id: project,
-            topic_id: None,
-            automation_id: Some(automation),
-            expected_result: Some(expected),
-            revision,
-            provisional_topic_name: None,
-            input,
-            submitted_at: chrono::Local::now().to_rfc3339(),
-            planning_run_id: None,
-            goal_ids: vec![],
-            brief: None,
-            understanding_required: true,
-            understanding: None,
-            understanding_confirmed: false,
-            understanding_feedback: String::new(),
-            understanding_source_signature: String::new(),
-            understanding_turns: Vec::new(),
-            understanding_draft: String::new(),
-            attachments: Vec::new(),
         });
         Ok(id)
     }
@@ -836,38 +753,19 @@ impl Store {
                 "Wait for the current planning attempt before changing the understanding.".into(),
             );
         }
-        if let Some(automation) = request.automation_id {
-            if !self
-                .latest_planning_request(automation)
-                .is_some_and(|latest| latest.id == id)
-                || !self.automation(automation).is_some_and(|definition| {
-                    definition.objective.trim() == request.input.trim()
-                        && definition.expected_result.trim()
-                            == request
-                                .expected_result
-                                .as_deref()
-                                .unwrap_or_default()
-                                .trim()
-                })
-            {
-                return Err(
-                    "The automation request changed. Review its current understanding.".into(),
-                );
-            }
-        }
         Ok(())
     }
 
     /// Sidebar intake state is separate from the planning/publication gate.
     pub fn topic_intake_status(&self, topic: u64) -> Option<TopicIntakeStatus> {
         let topic_record = self.topics().iter().find(|record| record.id == topic)?;
-        if topic_record.archived || topic_record.automation_id.is_some() {
+        if topic_record.archived {
             return None;
         }
         let requests: Vec<_> = self
             .research_requests()
             .iter()
-            .filter(|request| request.topic_id == Some(topic) && request.automation_id.is_none())
+            .filter(|request| request.topic_id == Some(topic))
             .collect();
         if requests.is_empty() {
             return (!self.tasks().iter().any(|task| task.topic_id == Some(topic)))
@@ -1049,13 +947,6 @@ impl Store {
         matches.next().is_none().then_some(first)
     }
 
-    pub fn latest_planning_request(&self, automation: u64) -> Option<&ResearchRequest> {
-        self.research_requests()
-            .iter()
-            .filter(|request| request.automation_id == Some(automation))
-            .max_by_key(|request| (request.revision, request.id))
-    }
-
     pub fn request_attempts(&self, request_id: u64) -> Vec<&AgentRun> {
         self.runs()
             .iter()
@@ -1102,19 +993,6 @@ impl Store {
                 .is_some_and(|latest| latest.id == run_id)
             && self.request_plan_signature(request.id).ok().as_deref()
                 == Some(run.input_signature.as_str())
-            && request.automation_id.map_or(true, |automation| {
-                self.latest_planning_request(automation)
-                    .is_some_and(|latest| latest.id == request.id)
-                    && self.automation(automation).is_some_and(|definition| {
-                        definition.objective.trim() == request.input.trim()
-                            && definition.expected_result.trim()
-                                == request
-                                    .expected_result
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .trim()
-                    })
-            })
     }
 
     /// Repair historical ownership only from evidence that identifies exactly one
@@ -1175,123 +1053,17 @@ impl Store {
                 .research_requests()
                 .iter()
                 .find(|request| request.id == request_id)
-                .map(|request| (request.revision, request.automation_id))
+                .map(|request| request.revision)
             else {
                 continue;
             };
             if let Some(run) = self.run_mut(run_id) {
                 run.planning_owner = Some(crate::domain::PlanningOwner {
                     request_id,
-                    revision: request.0,
-                    automation_id: request.1,
+                    revision: request,
                 });
             }
         }
-    }
-
-    /// Unassigned planning history whose project is explicitly an automation
-    /// project. It belongs under Automations even when no specific automation
-    /// can be proved, and is never presented as ordinary Research.
-    pub fn unassigned_legacy_planning_runs(&self) -> Vec<&AgentRun> {
-        self.runs()
-            .iter()
-            .filter(|run| {
-                run.project_plan.is_some()
-                    && run.planning_owner.is_none()
-                    && run
-                        .project_plan
-                        .and_then(|project| {
-                            self.projects().iter().find(|value| value.id == project)
-                        })
-                        .is_some_and(|project| project.kind == ProjectKind::Automation)
-            })
-            .collect()
-    }
-
-    /// A Research template may only be enabled with a reviewed plan for the
-    /// current immutable revision. Legacy definitions without a captured
-    /// expected result and without a binding keep their existing behavior.
-    pub fn plan_binding_problem(
-        &self,
-        definition: &crate::automation::AutomationDefinition,
-    ) -> Option<String> {
-        if definition.shape != crate::automation::AutomationShape::Research
-            || definition.template.is_none()
-        {
-            return None;
-        }
-        let Some(latest) = self.latest_planning_request(definition.id) else {
-            return definition.plan_binding.as_ref().map(|_| {
-                "The reviewed plan's request history is missing. Use Replan to generate and review a current plan."
-                    .to_string()
-            });
-        };
-        if latest.expected_result.is_none() && definition.plan_binding.is_none() {
-            if latest.input.trim() != definition.objective.trim() {
-                return Some(
-                    "The automation text changed after this historical request was captured. Use Replan to generate and review a plan for the edited objective."
-                        .into(),
-                );
-            }
-            return None;
-        }
-        if latest.expected_result.is_none() && definition.plan_binding.is_some() {
-            return Some(
-                "The reviewed plan is bound to a revision that does not carry its expected result. Use Replan to review a current plan."
-                    .into(),
-            );
-        }
-        let Some(binding) = &definition.plan_binding else {
-            return Some(
-                "No reviewed plan is bound to the current request revision. Use Replan to generate and review one."
-                    .into(),
-            );
-        };
-        if binding.request_id != latest.id || binding.revision != latest.revision {
-            return Some(
-                "The reviewed plan belongs to an older request revision. Use Replan to review the current one."
-                    .into(),
-            );
-        }
-        if binding.project_id != latest.project_id
-            || definition.project_id != latest.project_id
-            || !self
-                .projects()
-                .iter()
-                .any(|project| project.id == latest.project_id)
-        {
-            return Some(
-                "The reviewed plan's project is no longer valid for this automation. Use Replan to review a current plan."
-                    .into(),
-            );
-        }
-        if self.request_needs_understanding(latest.id) {
-            return Some("Confirm the current research understanding and generate a plan before enabling this automation.".into());
-        }
-        let signature = match self.request_plan_signature(latest.id) {
-            Ok(signature) => signature,
-            Err(error) => {
-                return Some(format!(
-                    "The reviewed plan can no longer be verified: {error}. Use Replan to review a current plan."
-                ));
-            }
-        };
-        if binding.input_signature != signature {
-            return Some(
-                "The request inputs changed after the reviewed plan was generated. Use Replan to review a new plan."
-                    .into(),
-            );
-        }
-        let expected = latest.expected_result.as_deref().unwrap_or_default().trim();
-        if definition.objective.trim() != latest.input.trim()
-            || definition.expected_result.trim() != expected
-        {
-            return Some(
-                "The automation text no longer matches the reviewed plan. Use Replan to generate and review a new plan."
-                    .into(),
-            );
-        }
-        None
     }
 
     pub fn request_plan_signature(&self, id: u64) -> Result<String, String> {
@@ -1552,16 +1324,10 @@ impl Store {
             "selected_topic": topic.filter(|t| request.provisional_topic_name.as_ref() != Some(&t.name)).map(|t| &t.name),
         });
         let output_language_rule = self.output_language_rule();
-        let goal_count_rule = if request.automation_id.is_none() {
-            "Produce ONE coherent goal with its full collection, analysis and final report chain."
-        } else {
-            "Default to ONE coherent goal; split into multiple goals only when each can independently produce a useful result. Every goal must contain its full collection, analysis and final report chain. No dependencies may cross goals."
-        };
-        let goals_budget_rule = if request.automation_id.is_none() {
-            "Produce exactly 1 coherent goal in goals[] (1 Topic = 1 Goal) with 3–12 steps."
-        } else {
-            "Use 1–8 goals with 3–12 steps each."
-        };
+        let goal_count_rule =
+            "Produce ONE coherent goal with its full collection, analysis and final report chain.";
+        let goals_budget_rule =
+            "Produce exactly 1 coherent goal in goals[] (1 Topic = 1 Goal) with 3–12 steps.";
         let mut prompt = format!(
             "You are expanding ONE saved research request into a complete reviewable plan in What the hell are you planning?\n\
              {}\n\
@@ -1658,11 +1424,9 @@ impl Store {
             }
         }
         Ok(AgentRun {
-            automation_occurrence_id: None,
             planning_owner: Some(crate::domain::PlanningOwner {
                 request_id: request.id,
                 revision: request.revision,
-                automation_id: request.automation_id,
             }),
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -1715,7 +1479,7 @@ impl Store {
             .find(|r| r.id == id)
             .ok_or("Research request not found.")?
             .clone();
-        if request.automation_id.is_none() && plan.goals.len() != 1 {
+        if plan.goals.len() != 1 {
             return Err("A research request must produce exactly 1 coherent goal.".into());
         }
         if !request.goal_ids.is_empty() {
@@ -2110,36 +1874,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_revisions_require_their_own_confirmed_understanding() {
-        let (mut s, automation) = automation_store();
-        let first = s
-            .create_automation_request(automation, 1, "Objective A", "Expected A")
-            .unwrap();
-        assert!(is_understanding_run(
-            &s.prepare_request_plan(first).unwrap()
-        ));
-        confirm_test_request(&mut s, first);
-        assert!(!is_understanding_run(
-            &s.prepare_request_plan(first).unwrap()
-        ));
-        assert_eq!(
-            s.create_automation_request(automation, 1, "Objective A", "Expected A")
-                .unwrap(),
-            first
-        );
-        s.automation_mut(automation).unwrap().expected_result = "Expected B".into();
-        let revised = s
-            .create_automation_request(automation, 1, "Objective A", "Expected B")
-            .unwrap();
-        assert_ne!(revised, first);
-        assert!(!s.request_understanding_confirmed(revised));
-        assert!(is_understanding_run(
-            &s.prepare_request_plan(revised).unwrap()
-        ));
-        assert!(s.confirm_request_understanding(first).is_err());
-    }
-
-    #[test]
     fn understanding_changes_reject_active_attempts_and_malformed_outputs_atomically() {
         let mut s = store();
         let request = s
@@ -2220,145 +1954,6 @@ mod tests {
         );
     }
 
-    fn automation_store() -> (Store, u64) {
-        let mut s = store();
-        let id = s
-            .create_automation_draft(
-                1,
-                crate::automation::AutomationShape::Research,
-                "Revision automation".into(),
-                "Objective A".into(),
-                "Expected A".into(),
-                crate::automation_schedule::Schedule {
-                    spec: crate::automation_schedule::ScheduleSpec::Daily { hour: 9, minute: 0 },
-                    timezone: "UTC".into(),
-                },
-                crate::automation::AutomationPolicy::default(),
-                None,
-                1_000,
-            )
-            .unwrap();
-        (s, id)
-    }
-
-    #[test]
-    fn automation_requests_are_immutable_revisions_and_reuse_unchanged_input() {
-        let (mut s, id) = automation_store();
-        let first = s
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        assert_eq!(s.request_at_mut(0).unwrap().revision, 1);
-        assert_eq!(
-            s.create_automation_request(id, 1, "Objective A", "Expected A")
-                .unwrap(),
-            first
-        );
-        let expected_only = s
-            .create_automation_request(id, 1, "Objective A", "Expected B")
-            .unwrap();
-        assert_ne!(expected_only, first);
-        assert_eq!(s.request_at_mut(1).unwrap().revision, 2);
-        assert_eq!(
-            s.request_at_mut(1).unwrap().expected_result.as_deref(),
-            Some("Expected B")
-        );
-        let objective_b = s
-            .create_automation_request(id, 1, "Objective B", "Expected B")
-            .unwrap();
-        assert_eq!(s.request_at_mut(2).unwrap().revision, 3);
-        assert_ne!(
-            s.request_plan_signature(first).unwrap(),
-            s.request_plan_signature(expected_only).unwrap()
-        );
-        assert_eq!(s.latest_planning_request(id).unwrap().id, objective_b);
-    }
-
-    #[test]
-    fn prompt_and_run_capture_the_current_revision_and_expected_result() {
-        let (mut s, id) = automation_store();
-        let request = s
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        let run = s.prepare_request_plan(request).unwrap();
-        assert!(run.prompt.contains("Objective A"));
-        assert!(run.prompt.contains("Expected A"));
-        assert!(run.prompt.contains("\"revision\":1"));
-        let owner = run.planning_owner.as_ref().unwrap();
-        assert_eq!(owner.request_id, request);
-        assert_eq!(owner.revision, 1);
-        assert_eq!(owner.automation_id, Some(id));
-        s.push_run(run);
-        let replacement = s
-            .create_automation_request(id, 1, "Objective B", "Expected B")
-            .unwrap();
-        assert!(s.latest_planning_request(id).unwrap().id == replacement);
-        assert!(!s.planning_attempt_is_current(s.runs()[0].id));
-    }
-
-    #[test]
-    fn same_revision_newer_attempt_wins_and_owner_survives_pointer_move() {
-        let (mut s, id) = automation_store();
-        let request = s
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        let mut first = s.prepare_request_plan(request).unwrap();
-        first.status = "Succeeded".into();
-        let first_id = first.id;
-        s.push_run(first);
-        s.request_at_mut(0).unwrap().planning_run_id = Some(first_id);
-        let mut second = s.prepare_request_plan(request).unwrap();
-        second.status = "Succeeded".into();
-        let second_id = second.id;
-        s.push_run(second);
-        s.request_at_mut(0).unwrap().planning_run_id = Some(second_id);
-        assert_eq!(s.request_for_run(first_id).unwrap().id, request);
-        assert!(!s.planning_attempt_is_current(first_id));
-        assert!(s.planning_attempt_is_current(second_id));
-        assert_eq!(s.latest_request_attempt(request).unwrap().id, second_id);
-        assert_eq!(s.latest_planning_request(id).unwrap().id, request);
-    }
-
-    #[test]
-    fn missing_request_or_project_fails_closed_for_a_modern_binding() {
-        let (mut s, id) = automation_store();
-        let request = s
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        let mut definition = s.automation(id).unwrap().clone();
-        definition.template =
-            Some(crate::automation_execution::build_template("Objective A", "Expected A").unwrap());
-        s.retain_requests(|candidate| candidate.id != request);
-        assert!(s.plan_binding_problem(&definition).is_none());
-        let mut definition = definition;
-        definition.plan_binding = Some(crate::automation::AutomationPlanBinding {
-            request_id: request,
-            revision: 1,
-            project_id: 1,
-            input_signature: "signature".into(),
-        });
-        assert!(
-            s.plan_binding_problem(&definition)
-                .is_some_and(|problem| problem.contains("request history is missing"))
-        );
-
-        let (mut s, id) = automation_store();
-        s.create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        let mut definition = s.automation(id).unwrap().clone();
-        definition.template =
-            Some(crate::automation_execution::build_template("Objective A", "Expected A").unwrap());
-        definition.plan_binding = Some(crate::automation::AutomationPlanBinding {
-            request_id: 1,
-            revision: 1,
-            project_id: 999,
-            input_signature: "signature".into(),
-        });
-        assert!(
-            s.plan_binding_problem(&definition)
-                .is_some_and(|problem| problem.contains("project is no longer valid"))
-        );
-    }
-
     #[test]
     fn ordinary_request_attempts_are_reconstructed_from_a_unique_signature() {
         let mut s = store();
@@ -2373,14 +1968,13 @@ mod tests {
         s.normalize_planning_ownership();
         let owner = s.runs()[0].planning_owner.as_ref().unwrap();
         assert_eq!(owner.request_id, request);
-        assert_eq!(owner.automation_id, None);
         assert_eq!(owner.revision, 1);
     }
 
     #[test]
     fn legacy_ownership_never_indexes_an_empty_match_set() {
-        let (mut s, _) = automation_store();
-        let request = s.create_automation_request(1, 1, "A", "E").unwrap();
+        let mut s = store();
+        let request = s.create_research_request(1, None, "A").unwrap();
         let mut run = s.prepare_request_plan(request).unwrap();
         run.planning_owner = None;
         run.prompt.clear();
@@ -3195,7 +2789,6 @@ mod tests {
 
     fn run_with_signature(signature: &str) -> crate::domain::AgentRun {
         crate::domain::AgentRun {
-            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -3227,10 +2820,8 @@ mod tests {
 
     #[test]
     fn legacy_unique_signature_resolves_moved_planning_owner() {
-        let (mut s, id) = automation_store();
-        let request = s
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
+        let mut s = store();
+        let request = s.create_research_request(1, None, "Objective A").unwrap();
         let signature = s.request_plan_signature(request).unwrap();
         let run = run_with_signature(&signature);
         s.push_run(run.clone());
@@ -3240,23 +2831,19 @@ mod tests {
 
     #[test]
     fn research_steps_do_not_infer_planning_ownership_from_signatures() {
-        let (mut s, automation) = automation_store();
-        let request = s
-            .create_automation_request(automation, 1, "Objective", "Expected")
-            .unwrap();
+        let mut s = store();
+        let request = s.create_research_request(1, None, "Objective").unwrap();
         let signature = s.request_plan_signature(request).unwrap();
         let mut run = run_with_signature(&signature);
         run.research_kind = Some(ResearchKind::Collect);
         s.push_run(run.clone());
         assert!(s.request_for_run_record(&run).is_none());
         assert!(s.request_for_run(run.id).is_none());
-        assert!(!s.run_is_automation_owned(&run));
         // Explicit durable ownership still wins, even for inconsistent legacy
         // records; the optimization only limits signature inference.
         s.request_mut(request).unwrap().planning_run_id = Some(run.id);
         assert_eq!(s.request_for_run_record(&run).unwrap().id, request);
         assert_eq!(s.request_for_run(run.id).unwrap().id, request);
-        assert!(s.run_is_automation_owned(&run));
     }
 
     #[test]

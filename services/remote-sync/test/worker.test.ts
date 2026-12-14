@@ -291,7 +291,6 @@ test("device registration, commit, idempotency, conflict, bootstrap, changes, an
               position: 0,
               id: 501,
               task_id: 201,
-              occurrence_id: null,
               status: "Succeeded",
               research_kind: "Advise",
               has_body: 1,
@@ -398,7 +397,6 @@ test("a second device can refresh past a conflict and retry", async () => {
       topic_id: null,
       stage: "InProgress",
       archived: 0,
-      automation_id: null,
       payload: JSON.stringify({ id: 201, title }),
     },
   });
@@ -507,247 +505,6 @@ test("attachments HEAD, PUT (with sha256 verification), and GET", async () => {
   assert.deepEqual(downloaded, content);
 });
 
-test("automation leases prevent concurrent execution and allow renew/release", async () => {
-  const env = createTestEnv();
-
-  const acq1 = await handleRequest(
-    authedRequest("/v1/leases/acquire", {
-      method: "POST",
-      body: JSON.stringify({
-        automation_id: 7,
-        trigger_key: "2026-11-30T10:00",
-        device_id: 1,
-        ttl_sec: 120,
-      }),
-    }),
-    env,
-  );
-  assert.equal(acq1.status, 200);
-  assert.equal(((await acq1.json()) as { acquired: boolean }).acquired, true);
-
-  const acq2 = await handleRequest(
-    authedRequest("/v1/leases/acquire", {
-      method: "POST",
-      body: JSON.stringify({
-        automation_id: 7,
-        trigger_key: "2026-11-30T10:00",
-        device_id: 2,
-        ttl_sec: 120,
-      }),
-    }),
-    env,
-  );
-  const body2 = (await acq2.json()) as {
-    acquired: boolean;
-    holder_device_id: number;
-  };
-  assert.equal(body2.acquired, false);
-  assert.equal(body2.holder_device_id, 1);
-
-  const renew = await handleRequest(
-    authedRequest("/v1/leases/renew", {
-      method: "POST",
-      body: JSON.stringify({
-        automation_id: 7,
-        trigger_key: "2026-11-30T10:00",
-        device_id: 1,
-        ttl_sec: 180,
-      }),
-    }),
-    env,
-  );
-  assert.equal(((await renew.json()) as { renewed: boolean }).renewed, true);
-
-  const release = await handleRequest(
-    authedRequest("/v1/leases/release", {
-      method: "POST",
-      body: JSON.stringify({
-        automation_id: 7,
-        trigger_key: "2026-11-30T10:00",
-        device_id: 1,
-      }),
-    }),
-    env,
-  );
-  assert.equal(((await release.json()) as { released: boolean }).released, true);
-
-  const acq2After = await handleRequest(
-    authedRequest("/v1/leases/acquire", {
-      method: "POST",
-      body: JSON.stringify({
-        automation_id: 7,
-        trigger_key: "2026-11-30T10:00",
-        device_id: 2,
-        ttl_sec: 120,
-      }),
-    }),
-    env,
-  );
-  assert.equal(
-    ((await acq2After.json()) as { acquired: boolean }).acquired,
-    true,
-  );
-});
-
-test("automation activity pages by keyset and invalidates a stale watermark", async () => {
-  const env = createTestEnv();
-
-  const occurrence = (
-    id: number,
-    activityUtc: number,
-    activityRank: number,
-    unread: number,
-  ) => ({
-    position: 0,
-    id,
-    automation_id: 7,
-    status: "Succeeded",
-    unread,
-    activity_utc: activityUtc,
-    activity_rank: activityRank,
-    activity_seq: 1,
-    reference_time: activityUtc,
-    trigger_key: `2026-12-01T0${id}`,
-    snapshot_hash: "snapshot",
-    payload: JSON.stringify({ id, run_ids: [100 + id] }),
-  });
-
-  const commit = await handleRequest(
-    authedRequest("/v1/commit", {
-      method: "POST",
-      body: JSON.stringify({
-        device_id: 1,
-        client_gen: 1,
-        expected_rev: 0,
-        changes: [
-          { table: "automations", row: { position: 0, id: 7, project_id: 1, status: "Enabled", updated_at: 1, payload: "{}" } },
-          { table: "occurrence_snapshots", row: { hash: "snapshot", payload: JSON.stringify({ template: "x" }) } },
-          { table: "automation_occurrences", row: occurrence(1, 100, 3, 1) },
-          { table: "automation_occurrences", row: occurrence(2, 100, 2, 0) },
-          { table: "automation_occurrences", row: occurrence(3, 90, 9, 1) },
-        ],
-      }),
-    }),
-    env,
-  );
-  assert.equal(commit.status, 200);
-  assert.equal(((await commit.json()) as { server_rev: number }).server_rev, 1);
-
-  const bootstrap = (await (
-    await handleRequest(authedRequest("/v1/bootstrap"), env)
-  ).json()) as {
-    occurrence_snapshots: Array<{ hash: string; refs: number }>;
-  };
-  assert.deepEqual(
-    bootstrap.occurrence_snapshots.map((row) => [row.hash, row.refs]),
-    [["snapshot", 3]],
-  );
-
-  const firstRes = await handleRequest(
-    authedRequest("/v1/automations/7/activity?watermark=1&limit=2"),
-    env,
-  );
-  assert.equal(firstRes.status, 200);
-  const first = (await firstRes.json()) as {
-    contract: { kind: string; watermark: number };
-    rows: Array<{ id: number; unread: boolean; run_ids: number[] }>;
-    next: { activity_utc: number; activity_rank: number; id: number } | null;
-    total: number;
-    unread: number;
-  };
-  assert.deepEqual(first.contract, { kind: "stable", watermark: 1 });
-  assert.deepEqual(
-    first.rows.map((row) => row.id),
-    [1, 2],
-  );
-  assert.deepEqual(first.rows[0].run_ids, [101]);
-  assert.equal(first.rows[0].unread, true);
-  assert.deepEqual(first.next, { activity_utc: 100, activity_rank: 2, id: 2 });
-  assert.equal(first.total, 3);
-  assert.equal(first.unread, 2);
-
-  const secondRes = await handleRequest(
-    authedRequest(
-      "/v1/automations/7/activity?watermark=1&limit=2&cursor_utc=100&cursor_rank=2&cursor_id=2",
-    ),
-    env,
-  );
-  const second = (await secondRes.json()) as {
-    rows: Array<{ id: number }>;
-    next: unknown;
-  };
-  assert.deepEqual(
-    second.rows.map((row) => row.id),
-    [3],
-  );
-  assert.equal(second.next, null);
-
-  const newCommit = await handleRequest(
-    authedRequest("/v1/commit", {
-      method: "POST",
-      body: JSON.stringify({
-        device_id: 1,
-        client_gen: 2,
-        expected_rev: 1,
-        changes: [
-          {
-            table: "occurrence_snapshots",
-            row: { hash: "snapshot-2", payload: JSON.stringify({ template: "y" }) },
-          },
-          {
-            table: "automation_occurrences",
-            row: { ...occurrence(4, 110, 1, 1), snapshot_hash: "snapshot-2" },
-          },
-        ],
-      }),
-    }),
-    env,
-  );
-  assert.equal(newCommit.status, 200);
-  const snapshotRefs = async () =>
-    ((await (
-      await handleRequest(authedRequest("/v1/bootstrap"), env)
-    ).json()) as {
-      occurrence_snapshots: Array<{ hash: string; refs: number }>;
-    }).occurrence_snapshots.map((row) => [row.hash, row.refs]);
-  assert.deepEqual(await snapshotRefs(), [
-    ["snapshot", 3],
-    ["snapshot-2", 1],
-  ]);
-
-  const staleRes = await handleRequest(
-    authedRequest("/v1/automations/7/activity?watermark=1"),
-    env,
-  );
-  assert.equal(staleRes.status, 200);
-  const stale = (await staleRes.json()) as {
-    contract: { kind: string; watermark: number; latest: number };
-    rows: unknown[];
-    next: unknown;
-  };
-  assert.deepEqual(stale.contract, {
-    kind: "invalidated",
-    watermark: 1,
-    latest: 2,
-  });
-  assert.deepEqual(stale.rows, []);
-  assert.equal(stale.next, null);
-
-  const freshRes = await handleRequest(
-    authedRequest("/v1/automations/7/activity?watermark=2"),
-    env,
-  );
-  const fresh = (await freshRes.json()) as {
-    contract: { kind: string };
-    rows: Array<{ id: number }>;
-  };
-  assert.equal(fresh.contract.kind, "stable");
-  assert.deepEqual(
-    fresh.rows.map((row) => row.id),
-    [4, 1, 2, 3],
-  );
-});
-
 test("migrate batch and verify report exact row counts and payload sizes", async () => {
   const env = createTestEnv();
 
@@ -765,7 +522,6 @@ test("migrate batch and verify report exact row counts and payload sizes", async
             topic_id: null,
             stage: "Done",
             archived: 0,
-            automation_id: null,
             payload: "{\"id\":1}",
           },
           {
@@ -775,7 +531,6 @@ test("migrate batch and verify report exact row counts and payload sizes", async
             topic_id: null,
             stage: "Backlog",
             archived: 0,
-            automation_id: null,
             payload: "{\"id\":22}",
           },
         ],
@@ -800,82 +555,7 @@ test("migrate batch and verify report exact row counts and payload sizes", async
   assert.deepEqual(summary.tables.projects, { rows: 0, payload_bytes: 0 });
 });
 
-test("migrated activity rows with high activity_seq remain visible and exact-limit pages return next=null", async () => {
-  const env = createTestEnv();
-
-  const migrate = await handleRequest(
-    authedRequest("/v1/migrate/batch", {
-      method: "POST",
-      body: JSON.stringify({
-        table: "automation_occurrences",
-        bump_rev: true,
-        rows: [
-          {
-            position: 0,
-            id: 10,
-            automation_id: 9,
-            status: "Succeeded",
-            unread: 1,
-            activity_utc: 500,
-            activity_rank: 1,
-            activity_seq: 9999,
-            reference_time: 500,
-            trigger_key: "9:500",
-            snapshot_hash: "snap-9",
-            payload: JSON.stringify({ run_ids: [88] }),
-          },
-          {
-            position: 1,
-            id: 11,
-            automation_id: 9,
-            status: "Succeeded",
-            unread: 0,
-            activity_utc: 400,
-            activity_rank: 1,
-            activity_seq: 8888,
-            reference_time: 400,
-            trigger_key: "9:400",
-            snapshot_hash: "snap-9",
-            payload: JSON.stringify({ run_ids: [89] }),
-          },
-        ],
-      }),
-    }),
-    env,
-  );
-  assert.equal(migrate.status, 200);
-
-  const page = await handleRequest(
-    authedRequest("/v1/automations/9/activity?watermark=1&limit=2"),
-    env,
-  );
-  assert.equal(page.status, 200);
-  const data = (await page.json()) as {
-    contract: { kind: string };
-    rows: Array<{ id: number; activity_seq: number }>;
-    next: unknown;
-    total: number;
-  };
-  assert.equal(data.contract.kind, "stable");
-  assert.deepEqual(
-    data.rows.map((r) => r.id),
-    [10, 11],
-  );
-  assert.equal(data.next, null);
-  assert.equal(data.total, 2);
-
-  // Post-migration changes?since=0 with empty server_commits must request full_refresh.
-  const changesRes = await handleRequest(
-    authedRequest("/v1/changes?since=0"),
-    env,
-  );
-  assert.equal(changesRes.status, 200);
-  const changes = (await changesRes.json()) as { full_refresh: boolean; server_rev: number };
-  assert.equal(changes.server_rev, 1);
-  assert.equal(changes.full_refresh, true);
-});
-
-test("commit guards prototype table names, deduplicates deleted_keys, and refcounts snapshots on update/delete", async () => {
+test("commit guards prototype table names and deduplicates deleted_keys", async () => {
   const env = createTestEnv();
 
   const protoCommit = await handleRequest(
@@ -892,8 +572,7 @@ test("commit guards prototype table names, deduplicates deleted_keys, and refcou
   );
   assert.equal(protoCommit.status, 400);
 
-  // Create occurrence with snap-a, update to snap-b, then delete occurrence.
-  const c1 = await handleRequest(
+  const create = await handleRequest(
     authedRequest("/v1/commit", {
       method: "POST",
       body: JSON.stringify({
@@ -901,86 +580,45 @@ test("commit guards prototype table names, deduplicates deleted_keys, and refcou
         client_gen: 1,
         expected_rev: 0,
         changes: [
-          { table: "occurrence_snapshots", row: { hash: "snap-a", payload: "{}" } },
-          {
-            table: "automation_occurrences",
-            row: {
-              position: 0,
-              id: 1,
-              automation_id: 3,
-              status: "Running",
-              unread: 1,
-              activity_utc: 10,
-              activity_rank: 1,
-              activity_seq: 1,
-              reference_time: 10,
-              trigger_key: "3:10",
-              snapshot_hash: "snap-a",
-              payload: "{}",
-            },
-          },
           { table: "publications", row: { position: 0, id: "pub-1", payload: "{}" } },
         ],
       }),
     }),
     env,
   );
-  assert.equal(c1.status, 200);
+  assert.equal(create.status, 200);
 
-  const c2 = await handleRequest(
+  const remove = await handleRequest(
     authedRequest("/v1/commit", {
       method: "POST",
       body: JSON.stringify({
         device_id: 1,
         client_gen: 2,
         expected_rev: 1,
-        changes: [
-          { table: "occurrence_snapshots", row: { hash: "snap-b", payload: "{}" } },
-          {
-            table: "automation_occurrences",
-            row: {
-              position: 0,
-              id: 1,
-              automation_id: 3,
-              status: "Succeeded",
-              unread: 1,
-              activity_utc: 10,
-              activity_rank: 1,
-              activity_seq: 2,
-              reference_time: 10,
-              trigger_key: "3:10",
-              snapshot_hash: "snap-b",
-              payload: "{}",
-            },
-          },
-        ],
+        changes: [],
         deletions: [{ table: "publications", key: "pub-1" }],
       }),
     }),
     env,
   );
-  assert.equal(c2.status, 200);
+  assert.equal(remove.status, 200);
 
-  // Re-upsert pub-1 and delete it again; also delete occurrence to drop snap-b.
-  const c3 = await handleRequest(
+  // Re-upsert pub-1 after its deletion so the later upsert wins.
+  const restore = await handleRequest(
     authedRequest("/v1/commit", {
       method: "POST",
       body: JSON.stringify({
         device_id: 1,
         client_gen: 3,
         expected_rev: 2,
-        changes: [{ table: "publications", row: { position: 0, id: "pub-1", payload: "{\"v\":2}" } }],
-        deletions: [{ table: "automation_occurrences", key: 1 }],
+        changes: [
+          { table: "publications", row: { position: 0, id: "pub-1", payload: "{\"v\":2}" } },
+        ],
       }),
     }),
     env,
   );
-  assert.equal(c3.status, 200);
-
-  const boot = (await (
-    await handleRequest(authedRequest("/v1/bootstrap"), env)
-  ).json()) as { occurrence_snapshots: unknown[] };
-  assert.equal(boot.occurrence_snapshots.length, 0);
+  assert.equal(restore.status, 200);
 
   const changesSince1 = (await (
     await handleRequest(authedRequest("/v1/changes?since=1"), env)
@@ -996,29 +634,10 @@ test("commit guards prototype table names, deduplicates deleted_keys, and refcou
     changesSince1.entities.some((e) => e.table === "publications" && e.row.id === "pub-1"),
     true,
   );
-  assert.deepEqual(changesSince1.deleted_keys, [{ table: "automation_occurrences", key: 1 }]);
 });
 
-test("lease validation, migrate body limit, and UTF-8 verify payload_bytes", async () => {
+test("migrate body limit and UTF-8 verify payload_bytes", async () => {
   const env = createTestEnv();
-
-  const badRenew = await handleRequest(
-    authedRequest("/v1/leases/renew", {
-      method: "POST",
-      body: JSON.stringify({ automation_id: 1, trigger_key: "k", device_id: 0, ttl_sec: "bad" }),
-    }),
-    env,
-  );
-  assert.equal(badRenew.status, 400);
-
-  const badRelease = await handleRequest(
-    authedRequest("/v1/leases/release", {
-      method: "POST",
-      body: JSON.stringify({ automation_id: 1, trigger_key: "k", device_id: 0 }),
-    }),
-    env,
-  );
-  assert.equal(badRelease.status, 400);
 
   const oversized = await handleRequest(
     authedRequest("/v1/migrate/batch", {
@@ -1051,3 +670,4 @@ test("lease validation, migrate body limit, and UTF-8 verify payload_bytes", asy
   };
   assert.deepEqual(verify.tables.meta, { rows: 1, payload_bytes: 6 });
 });
+

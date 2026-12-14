@@ -3,12 +3,7 @@ use crate::opencode;
 use planning_core::domain::{AgentRun, Store};
 
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::mpsc,
-    time::Instant,
-};
+use std::{collections::BTreeMap, path::Path, sync::mpsc, time::Instant};
 
 pub use planning_core::recovery_state::SessionCheck;
 #[derive(Default)]

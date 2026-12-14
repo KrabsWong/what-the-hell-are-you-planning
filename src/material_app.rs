@@ -274,12 +274,7 @@ impl TaskApp {
         prepared: PreparedMaterialSave,
         cx: &mut Context<Self>,
     ) -> TaskSaveOutcome {
-        if self.server_research_mode()
-            && self
-                .store
-                .task(prepared.id())
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             self.pending_material_edit = None;
             self.research_save_impact = None;
             let local_data_dir = self.material_data_dir().unwrap_or_default();
@@ -541,7 +536,6 @@ impl TaskApp {
         };
         if acceptance.is_durable() {
             self.adopt_saved_store(staged);
-            self.undo_invalidation = None;
             crate::appearance::apply(self.store.appearance(), None, cx);
             self.toast = "Last change undone".into();
             self.error.clear();

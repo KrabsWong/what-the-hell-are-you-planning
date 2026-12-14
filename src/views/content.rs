@@ -48,8 +48,6 @@ impl TaskApp {
             match self.scope() {
                 Scope::Topic(id) => self.topic_view(id, cx),
                 Scope::Research => self.research_view(cx),
-                Scope::Automations => self.automations(cx),
-                Scope::AutomationRuns => self.automation_results(cx),
                 Scope::Settings => self.model_settings(cx),
                 _ => self.collection(cx),
             }
@@ -629,12 +627,10 @@ impl TaskApp {
                 let Some(app) = entity.upgrade() else {
                     return menu;
                 };
-                let (archived, automation_owned, is_goal, allowed_stages) =
+                let (archived, is_goal, allowed_stages) =
                     app.read_with(cx, |this, _| {
                         let archived = this.store.task_is_archived(id);
                         let task = this.store.task(id);
-                        let automation_owned =
-                            task.is_some_and(|task| task.automation_id.is_some());
                         let is_goal = task.is_some_and(|task| {
                             task.research.as_ref().is_some_and(|research| {
                                 research.kind == crate::research::ResearchKind::Goal
@@ -656,7 +652,7 @@ impl TaskApp {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                        (archived, automation_owned, is_goal, allowed_stages)
+                        (archived, is_goal, allowed_stages)
                     });
                 let target = entity.clone();
                 menu = menu.item(PopupMenuItem::new(crate::i18n::tr("Open task")).on_click(
@@ -691,18 +687,16 @@ impl TaskApp {
                         );
                     }
                     let target = entity.clone();
-                    if !automation_owned {
-                        menu = menu.separator().item(
-                            PopupMenuItem::new(crate::i18n::tr(if is_goal {
-                                "Archive goal"
-                            } else {
-                                "Archive task"
-                            }))
-                            .on_click(move |_, w, cx| {
-                                let _ = target.update(cx, |this, cx| this.archive_task(id, w, cx));
-                            }),
-                        );
-                    }
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(crate::i18n::tr(if is_goal {
+                            "Archive goal"
+                        } else {
+                            "Archive task"
+                        }))
+                        .on_click(move |_, w, cx| {
+                            let _ = target.update(cx, |this, cx| this.archive_task(id, w, cx));
+                        }),
+                    );
                 }
                 menu
             })
@@ -764,15 +758,11 @@ impl TaskApp {
         let task_menu_entity = cx.entity().downgrade();
         let editing_disabled = self.store.task_is_archived(id) || self.task_running(id);
         let archived = self.store.task_is_archived(id);
-        // Automation-owned steps belong to their automation; they must not be
-        // archived individually from the Research task surface.
-        let automation_owned = t.automation_id.is_some();
         let header_status = self.display_task_status(id);
         let show_header_status = header_status.execution.shows_dot();
         let goal_topic = is_goal
             .then(|| self.store.task_topic(id).cloned())
-            .flatten()
-            .filter(|_| !automation_owned);
+            .flatten();
         let metadata = row()
             .gap_2()
             .items_center()
@@ -1002,26 +992,24 @@ impl TaskApp {
                                                 }),
                                         );
                                 }
-                                if !automation_owned {
-                                    menu = menu.separator().item(
-                                        PopupMenuItem::new(crate::i18n::tr(match (archived, is_goal) {
-                                            (true, true) => "Restore goal",
-                                            (true, false) => "Restore task",
-                                            (false, true) => "Archive goal",
-                                            (false, false) => "Archive task",
-                                        }))
-                                        .icon(assets::IconName::Archive)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = archive.update(cx, |a, cx| {
-                                                if a.store.task_is_archived(id) {
-                                                    a.restore_archived(id, cx);
-                                                } else {
-                                                    a.archive_task(id, w, cx);
-                                                }
-                                            });
-                                        }),
-                                    );
-                                }
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(crate::i18n::tr(match (archived, is_goal) {
+                                        (true, true) => "Restore goal",
+                                        (true, false) => "Restore task",
+                                        (false, true) => "Archive goal",
+                                        (false, false) => "Archive task",
+                                    }))
+                                    .icon(assets::IconName::Archive)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = archive.update(cx, |a, cx| {
+                                            if a.store.task_is_archived(id) {
+                                                a.restore_archived(id, cx);
+                                            } else {
+                                                a.archive_task(id, w, cx);
+                                            }
+                                        });
+                                    }),
+                                );
                                 menu
                             },
                         ),

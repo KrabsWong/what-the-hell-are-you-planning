@@ -6,7 +6,7 @@ pub fn activity_event(message: &str) -> String {
 }
 
 /// Hard wall-clock limit for a single agent attempt across ordinary research,
-/// automation steps, planning and report regeneration.
+/// planning steps and report regeneration.
 pub const RUN_TIMEOUT_SECONDS: i64 = 60 * 60;
 
 /// Old versions stored a relative label without recording an event time.
@@ -134,9 +134,6 @@ pub struct Task {
     pub id: u64,
     #[serde(default)]
     pub created_at: String,
-    /// Internal research entity owned by an automation occurrence, never a normal task.
-    #[serde(default)]
-    pub automation_id: Option<u64>,
     pub title: String,
     pub description: String,
     pub project_id: u64,
@@ -156,14 +153,23 @@ pub struct Task {
     #[serde(default)]
     pub research: Option<crate::research::ResearchTask>,
 }
-/// User projects are the only ones shown in navigation. The automation project is
-/// a generated container for automation output and is never offered as a choice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Every persisted project is a user project. Legacy project kinds no longer
+/// exist; unknown values deserialize as user projects so old files still load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectKind {
     #[default]
     User,
-    Automation,
+}
+
+impl<'de> Deserialize<'de> for ProjectKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let _ = <String as Deserialize>::deserialize(deserializer)?;
+        Ok(Self::User)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,9 +188,6 @@ pub struct Project {
 pub struct Topic {
     #[serde(default)]
     pub replanned_from: Option<u64>,
-    /// Result topics created for automations are excluded from normal research views.
-    #[serde(default)]
-    pub automation_id: Option<u64>,
     pub id: u64,
     pub project_id: u64,
     pub name: String,
@@ -209,15 +212,10 @@ pub struct StagePolicy {
 pub struct PlanningOwner {
     pub request_id: u64,
     pub revision: u32,
-    #[serde(default)]
-    pub automation_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentRun {
-    /// Automation occurrence that owns this run, when it is not a normal research run.
-    #[serde(default)]
-    pub automation_occurrence_id: Option<u64>,
     /// Immutable request/revision owner for planning attempts.
     #[serde(default)]
     pub planning_owner: Option<PlanningOwner>,
@@ -304,14 +302,6 @@ impl AgentRun {
 pub mod tracked;
 pub use tracked::{TrackedList, TrackedScalar, TrackedVec};
 
-fn automation_tracked() -> TrackedVec<crate::automation::AutomationDefinition> {
-    tracked::automation_new()
-}
-
-fn occurrence_tracked() -> TrackedVec<crate::automation::AutomationOccurrence> {
-    tracked::occurrence_new()
-}
-
 fn run_tracked() -> TrackedVec<AgentRun> {
     tracked::run_new()
 }
@@ -348,16 +338,8 @@ fn model_profile_tracked() -> TrackedList<crate::model_profiles::ModelProfile> {
     TrackedList::new()
 }
 
-fn default_automation_schema_version() -> TrackedScalar<u32> {
-    TrackedScalar::new(crate::automation::AUTOMATION_SCHEMA_VERSION)
-}
-
 fn default_concurrent_runs() -> TrackedScalar<usize> {
     TrackedScalar::new(crate::scheduler::default_concurrent_runs())
-}
-
-fn default_concurrent_automations() -> TrackedScalar<usize> {
-    TrackedScalar::new(crate::scheduler::default_concurrent_automations())
 }
 
 fn deserialize_tasks<'de, D: serde::Deserializer<'de>>(
@@ -428,20 +410,6 @@ fn deserialize_model_profiles<'de, D: serde::Deserializer<'de>>(
 ) -> Result<TrackedList<crate::model_profiles::ModelProfile>, D::Error> {
     let items = Vec::<crate::model_profiles::ModelProfile>::deserialize(deserializer)?;
     Ok(TrackedList::from_vec(items))
-}
-
-fn deserialize_automations<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<TrackedVec<crate::automation::AutomationDefinition>, D::Error> {
-    let items = Vec::<crate::automation::AutomationDefinition>::deserialize(deserializer)?;
-    tracked::automation_from(items).map_err(serde::de::Error::custom)
-}
-
-fn deserialize_occurrences<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<TrackedVec<crate::automation::AutomationOccurrence>, D::Error> {
-    let items = Vec::<crate::automation::AutomationOccurrence>::deserialize(deserializer)?;
-    tracked::occurrence_from(items).map_err(serde::de::Error::custom)
 }
 
 fn deserialize_runs<'de, D: serde::Deserializer<'de>>(
@@ -522,18 +490,6 @@ impl RemoteIdAllocator {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Store {
-    #[serde(default = "default_automation_schema_version")]
-    automation_schema_version: TrackedScalar<u32>,
-    #[serde(
-        default = "automation_tracked",
-        deserialize_with = "deserialize_automations"
-    )]
-    automations: TrackedVec<crate::automation::AutomationDefinition>,
-    #[serde(
-        default = "occurrence_tracked",
-        deserialize_with = "deserialize_occurrences"
-    )]
-    automation_occurrences: TrackedVec<crate::automation::AutomationOccurrence>,
     #[serde(default)]
     report_publishing: TrackedScalar<crate::report_publish::PublishingConfig>,
     #[serde(default)]
@@ -583,10 +539,6 @@ pub struct Store {
     active_model_profile: TrackedScalar<Option<String>>,
     #[serde(default = "default_concurrent_runs")]
     max_concurrent_runs: TrackedScalar<usize>,
-    /// Independent pool for running automation periods. Research tasks never
-    /// consume these slots and automation periods never consume research slots.
-    #[serde(default = "default_concurrent_automations")]
-    max_concurrent_automations: TrackedScalar<usize>,
     #[serde(default)]
     research_config: TrackedScalar<crate::research::ResearchConfig>,
     #[serde(default)]
@@ -685,9 +637,6 @@ impl Store {
     pub fn max_concurrent_runs(&self) -> usize {
         *self.max_concurrent_runs.get()
     }
-    pub fn max_concurrent_automations(&self) -> usize {
-        *self.max_concurrent_automations.get()
-    }
     pub fn research_config(&self) -> &crate::research::ResearchConfig {
         self.research_config.get()
     }
@@ -705,9 +654,6 @@ impl Store {
     pub fn last_active_project(&self) -> Option<u64> {
         *self.last_active_project.get()
     }
-    pub fn automation_schema_version(&self) -> u32 {
-        *self.automation_schema_version.get()
-    }
     pub fn report_publishing(&self) -> &crate::report_publish::PublishingConfig {
         self.report_publishing.get()
     }
@@ -724,11 +670,6 @@ impl Store {
             .iter()
             .filter(|project| project.kind == ProjectKind::User)
     }
-    pub fn automation_project(&self) -> Option<&Project> {
-        self.projects
-            .iter()
-            .find(|project| project.kind == ProjectKind::Automation)
-    }
 
     /// Install the reserved server bucket allocator (device id 0). The central
     /// server is the only writer for Ordinary Research, so its IDs live in the
@@ -738,8 +679,6 @@ impl Store {
             Some(std::sync::Arc::new(RemoteIdAllocator::new(0, epoch_ms, 0)));
     }
 
-    /// Automation output is stored under one generated project so it never mixes
-    /// with manually created projects and topics.
     pub fn set_remote_device_id(&mut self, device_id: u32, epoch_ms: u64) {
         if device_id == 0 {
             self.remote_id_allocator = None;
@@ -754,8 +693,6 @@ impl Store {
             .chain(self.topics.iter().map(|t| t.id))
             .chain(self.research_requests.iter().map(|r| r.id))
             .chain(self.tasks.iter().map(|t| t.id))
-            .chain(self.automations.iter().map(|a| a.id))
-            .chain(self.automation_occurrences.iter().map(|o| o.id))
             .chain(self.runs.iter().map(|r| r.id))
             .chain([self.next_id(), self.run_id_floor()]);
         for id in scan_ids {
@@ -825,21 +762,6 @@ impl Store {
         )
     }
 
-    pub fn ensure_automation_project(&mut self, directory: String) -> Result<u64, String> {
-        if let Some(project) = self.automation_project() {
-            return Ok(project.id);
-        }
-        let id = self.allocate_project_id()?;
-        self.push_project(Project {
-            id,
-            name: "Automations".into(),
-            key: format!("AUTO{id}"),
-            directory,
-            research_brief: String::new(),
-            kind: ProjectKind::Automation,
-        });
-        Ok(id)
-    }
     /// A non-empty stage override takes precedence over the workspace default.
     pub fn effective_model<'a>(&'a self, stage_override: &'a str) -> &'a str {
         if stage_override.is_empty() {
@@ -894,11 +816,6 @@ impl Store {
     /// A new workspace contains configuration, never demonstration tasks or runs.
     pub fn empty() -> Self {
         let mut store = Self {
-            automation_schema_version: TrackedScalar::new(
-                crate::automation::AUTOMATION_SCHEMA_VERSION,
-            ),
-            automations: automation_tracked(),
-            automation_occurrences: occurrence_tracked(),
             report_publishing: TrackedScalar::new(Default::default()),
             recovery_snapshot: TrackedScalar::new(String::new()),
             lazy_bodies: std::collections::BTreeSet::new(),
@@ -918,9 +835,6 @@ impl Store {
             model_profiles: model_profile_tracked(),
             active_model_profile: TrackedScalar::new(None),
             max_concurrent_runs: TrackedScalar::new(crate::scheduler::DEFAULT_CONCURRENT_RUNS),
-            max_concurrent_automations: TrackedScalar::new(
-                crate::scheduler::DEFAULT_CONCURRENT_AUTOMATIONS,
-            ),
             research_config: TrackedScalar::new(Default::default()),
             appearance: TrackedScalar::new(Default::default()),
             liquid_glass: TrackedScalar::new(false),
@@ -944,9 +858,7 @@ impl Store {
         let roots: Vec<_> = self
             .tasks
             .iter()
-            .filter(|t| {
-                t.parent_id.is_none() && !(t.automation_id.is_some() && t.topic_id.is_none())
-            })
+            .filter(|t| t.parent_id.is_none())
             .map(|t| (t.id, t.project_id, t.topic_id))
             .collect();
         for (id, project, topic) in roots {
@@ -1030,7 +942,6 @@ impl Store {
         let id = self.allocate_topic_id()?;
         self.push_topic(Topic {
             replanned_from: None,
-            automation_id: None,
             id,
             project_id: project,
             name,
@@ -1169,74 +1080,8 @@ impl Store {
             self.task_is_archived(run.task_id)
         }
     }
-    pub fn is_automation_project_id(&self, project_id: u64) -> bool {
-        self.projects
-            .iter()
-            .any(|project| project.id == project_id && project.kind == ProjectKind::Automation)
-    }
-    pub fn topic_is_automation_owned(&self, topic: &Topic) -> bool {
-        topic.automation_id.is_some() || self.is_automation_project_id(topic.project_id)
-    }
-    pub fn request_is_automation_owned(
-        &self,
-        request: &crate::request_planning::ResearchRequest,
-    ) -> bool {
-        request.automation_id.is_some() || self.is_automation_project_id(request.project_id)
-    }
-    pub fn task_is_automation_owned(&self, task: &Task) -> bool {
-        task.automation_id.is_some() || self.is_automation_project_id(task.project_id)
-    }
-    pub fn publication_is_automation_owned(
-        &self,
-        publication: &crate::report_publish::Publication,
-    ) -> bool {
-        self.topics
-            .iter()
-            .any(|topic| topic.id == publication.topic && self.topic_is_automation_owned(topic))
-    }
-    pub fn notification_job_is_automation_owned(
-        &self,
-        job: &crate::notification::NotificationJob,
-    ) -> bool {
-        job.occurrence.is_some()
-            || self
-                .topics
-                .iter()
-                .any(|topic| topic.id == job.topic && self.topic_is_automation_owned(topic))
-    }
-    /// One ownership predicate for every result-selection surface. Automation
-    /// planning attempts belong to their automation; ambiguous legacy attempts
-    /// never become ordinary task results by accident.
-    pub fn run_is_automation_owned(&self, run: &AgentRun) -> bool {
-        if run.automation_occurrence_id.is_some() {
-            return true;
-        }
-        if run
-            .planning_owner
-            .as_ref()
-            .is_some_and(|owner| owner.automation_id.is_some())
-        {
-            return true;
-        }
-        if self
-            .request_for_run_record(run)
-            .is_some_and(|request| self.request_is_automation_owned(request))
-        {
-            return true;
-        }
-        if run
-            .project_plan
-            .is_some_and(|id| self.is_automation_project_id(id))
-        {
-            return true;
-        }
-        run.project_plan.is_none()
-            && self
-                .task(run.task_id)
-                .is_some_and(|task| self.task_is_automation_owned(task))
-    }
     pub fn run_is_ordinary_result(&self, run: &AgentRun) -> bool {
-        !self.run_is_automation_owned(run) && !self.run_is_archived(run)
+        !self.run_is_archived(run)
     }
     pub fn latest_ordinary_result_run(&self) -> Option<&AgentRun> {
         self.runs
@@ -1255,7 +1100,6 @@ impl Store {
         let mut archived_by_task = std::collections::HashMap::new();
         for run in self.runs.iter().rev().filter(|run| {
             run.project_plan.is_none()
-                && !self.run_is_automation_owned(run)
                 && run.research_kind != Some(crate::research::ResearchKind::Goal)
                 && self.task(run.task_id).is_some()
                 && !*archived_by_task
@@ -1473,40 +1317,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn occurrence(&self, id: u64) -> Option<&crate::automation::AutomationOccurrence> {
-        self.automation_occurrences
-            .iter()
-            .find(|occurrence| occurrence.id == id)
-    }
-
-    pub fn automation_mut(
-        &mut self,
-        id: u64,
-    ) -> Option<&mut crate::automation::AutomationDefinition> {
-        self.automations
-            .tracked_mut(crate::persistence_journal::EntityKey::Automation(id))
-    }
-
-    pub fn occurrence_mut(
-        &mut self,
-        id: u64,
-    ) -> Option<&mut crate::automation::AutomationOccurrence> {
-        self.automation_occurrences
-            .tracked_mut(crate::persistence_journal::EntityKey::Occurrence(id))
-    }
-
-    pub fn push_automation(&mut self, definition: crate::automation::AutomationDefinition) {
-        self.automations.push_tracked(definition);
-    }
-
-    pub fn push_occurrence(&mut self, occurrence: crate::automation::AutomationOccurrence) {
-        self.automation_occurrences.push_tracked(occurrence);
-    }
-
-    pub fn pop_occurrence(&mut self) -> Option<crate::automation::AutomationOccurrence> {
-        self.automation_occurrences.pop_tracked()
-    }
-
     pub fn run_at_mut(&mut self, index: usize) -> Option<&mut AgentRun> {
         let id = self.runs.get(index)?.id;
         self.runs
@@ -1520,24 +1330,6 @@ impl Store {
         let id = self.runs.get(index)?.id;
         self.runs
             .tracked_mut_index(index, crate::persistence_journal::EntityKey::Run(id))
-    }
-
-    pub fn automation_at_mut(
-        &mut self,
-        index: usize,
-    ) -> Option<&mut crate::automation::AutomationDefinition> {
-        let id = self.automations.get(index)?.id;
-        self.automations
-            .tracked_mut(crate::persistence_journal::EntityKey::Automation(id))
-    }
-
-    pub fn occurrence_at_mut(
-        &mut self,
-        index: usize,
-    ) -> Option<&mut crate::automation::AutomationOccurrence> {
-        let id = self.automation_occurrences.get(index)?.id;
-        self.automation_occurrences
-            .tracked_mut(crate::persistence_journal::EntityKey::Occurrence(id))
     }
 
     pub fn extend_runs(&mut self, runs: impl IntoIterator<Item = AgentRun>) {
@@ -1604,48 +1396,14 @@ impl Store {
         Some(next)
     }
 
-    pub fn remove_automation(
-        &mut self,
-        id: u64,
-    ) -> Option<crate::automation::AutomationDefinition> {
-        self.automations
-            .remove_tracked(crate::persistence_journal::EntityKey::Automation(id))
-    }
-
-    pub fn remove_occurrence(
-        &mut self,
-        id: u64,
-    ) -> Option<crate::automation::AutomationOccurrence> {
-        self.automation_occurrences
-            .remove_tracked(crate::persistence_journal::EntityKey::Occurrence(id))
-    }
-
     pub fn remove_run(&mut self, id: u64) -> Option<AgentRun> {
         self.lazy_bodies.remove(&id);
         self.runs
             .remove_tracked(crate::persistence_journal::EntityKey::Run(id))
     }
 
-    pub fn retain_automations(
-        &mut self,
-        keep: impl FnMut(&crate::automation::AutomationDefinition) -> bool,
-    ) {
-        self.automations.retain_tracked(keep);
-    }
-
-    pub fn retain_occurrences(
-        &mut self,
-        keep: impl FnMut(&crate::automation::AutomationOccurrence) -> bool,
-    ) {
-        self.automation_occurrences.retain_tracked(keep);
-    }
-
     pub fn retain_runs(&mut self, keep: impl FnMut(&AgentRun) -> bool) {
         self.runs.retain_tracked(keep);
-    }
-
-    pub fn clear_occurrences(&mut self) {
-        self.automation_occurrences.clear_tracked();
     }
 
     pub fn clear_runs(&mut self) {
@@ -1653,9 +1411,7 @@ impl Store {
     }
 
     pub fn has_tracked_changes(&self) -> bool {
-        self.automations.is_dirty()
-            || self.automation_occurrences.is_dirty()
-            || self.runs.is_dirty()
+        self.runs.is_dirty()
             || self.tasks.is_dirty()
             || self.projects.is_dirty()
             || self.topics.is_dirty()
@@ -1671,12 +1427,8 @@ impl Store {
     /// earlier payloads.
     pub fn pending_tracked_snapshot(
         &self,
-    ) -> [Result<Vec<crate::persistence_journal::EntityChange>, String>; 3] {
-        [
-            self.automations.pending_changes(),
-            self.automation_occurrences.pending_changes(),
-            self.runs.pending_changes(),
-        ]
+    ) -> [Result<Vec<crate::persistence_journal::EntityChange>, String>; 1] {
+        [self.runs.pending_changes()]
     }
 
     /// Every pending entity change, in stable collection order. Building this
@@ -1691,8 +1443,6 @@ impl Store {
         changes.extend(self.research_requests.pending_changes()?);
         changes.extend(self.policies.pending_changes()?);
         changes.extend(self.runs.pending_changes()?);
-        changes.extend(self.automations.pending_changes()?);
-        changes.extend(self.automation_occurrences.pending_changes()?);
         Ok(changes)
     }
 
@@ -1709,8 +1459,6 @@ impl Store {
         self.research_requests.clear_dirty();
         self.policies.clear_dirty();
         self.runs.clear_dirty();
-        self.automations.clear_dirty();
-        self.automation_occurrences.clear_dirty();
         Ok(changes)
     }
 
@@ -1751,19 +1499,9 @@ impl Store {
                 *self.last_active_project.get(),
             ));
         }
-        if self.automation_schema_version.is_dirty() {
-            deltas.push(MetadataDelta::AutomationSchemaVersion(
-                *self.automation_schema_version.get(),
-            ));
-        }
         if self.max_concurrent_runs.is_dirty() {
             deltas.push(MetadataDelta::MaxConcurrentRuns(
                 *self.max_concurrent_runs.get(),
-            ));
-        }
-        if self.max_concurrent_automations.is_dirty() {
-            deltas.push(MetadataDelta::MaxConcurrentAutomations(
-                *self.max_concurrent_automations.get(),
             ));
         }
         if self.research_config.is_dirty() {
@@ -1829,12 +1567,6 @@ impl Store {
                 EntityKey::Policy(stage) => {
                     self.policies
                         .remove_tracked(crate::persistence_journal::EntityKey::Policy(*stage));
-                }
-                EntityKey::Automation(id) => {
-                    self.remove_automation(*id);
-                }
-                EntityKey::Occurrence(id) => {
-                    self.remove_occurrence(*id);
                 }
             },
             EntityChange::PlanRequestMapping {
@@ -1916,20 +1648,6 @@ impl Store {
                         self.push_policy(value.clone());
                     }
                 }
-                EntityPayload::Automation(value) => {
-                    if let Some(slot) = self.automation_mut(value.id) {
-                        *slot = value.clone();
-                    } else {
-                        self.push_automation(value.clone());
-                    }
-                }
-                EntityPayload::Occurrence(value) => {
-                    if let Some(slot) = self.occurrence_mut(value.id) {
-                        *slot = value.clone();
-                    } else {
-                        self.push_occurrence(value.clone());
-                    }
-                }
             },
         }
     }
@@ -1965,13 +1683,7 @@ impl Store {
             MetadataDelta::LiquidGlass(value) => self.set_liquid_glass(value),
             MetadataDelta::InterfaceLanguage(value) => self.set_interface_language(value),
             MetadataDelta::LastActiveProject(value) => self.set_last_active_project(value),
-            MetadataDelta::AutomationSchemaVersion(value) => {
-                self.set_automation_schema_version(value)
-            }
             MetadataDelta::MaxConcurrentRuns(value) => self.set_max_concurrent_runs(value),
-            MetadataDelta::MaxConcurrentAutomations(value) => {
-                self.set_max_concurrent_automations(value)
-            }
             MetadataDelta::ResearchConfig(value) => self.set_research_config(value),
             MetadataDelta::ModelProfiles(value) => self.model_profiles.replace_tracked(value),
             MetadataDelta::ActiveModelProfile(value) => self.set_active_model_profile(value),
@@ -1987,10 +1699,8 @@ impl Store {
 
     pub fn dirty_epoch(&self) -> u64 {
         let mut epoch = self
-            .automations
+            .runs
             .epoch()
-            .saturating_add(self.automation_occurrences.epoch())
-            .saturating_add(self.runs.epoch())
             .saturating_add(self.tasks.epoch())
             .saturating_add(self.projects.epoch())
             .saturating_add(self.topics.epoch())
@@ -2008,9 +1718,7 @@ impl Store {
             self.liquid_glass.epoch(),
             self.interface_language.epoch(),
             self.last_active_project.epoch(),
-            self.automation_schema_version.epoch(),
             self.max_concurrent_runs.epoch(),
-            self.max_concurrent_automations.epoch(),
             self.research_config.epoch(),
             self.active_model_profile.epoch(),
             self.report_publishing.epoch(),
@@ -2087,9 +1795,7 @@ impl Store {
             || self.liquid_glass.is_dirty()
             || self.interface_language.is_dirty()
             || self.last_active_project.is_dirty()
-            || self.automation_schema_version.is_dirty()
             || self.max_concurrent_runs.is_dirty()
-            || self.max_concurrent_automations.is_dirty()
             || self.research_config.is_dirty()
             || self.model_profiles.is_dirty()
             || self.active_model_profile.is_dirty()
@@ -2109,9 +1815,7 @@ impl Store {
         self.liquid_glass.clear_dirty();
         self.interface_language.clear_dirty();
         self.last_active_project.clear_dirty();
-        self.automation_schema_version.clear_dirty();
         self.max_concurrent_runs.clear_dirty();
-        self.max_concurrent_automations.clear_dirty();
         self.research_config.clear_dirty();
         self.model_profiles.clear_dirty();
         self.active_model_profile.clear_dirty();
@@ -2131,16 +1835,11 @@ impl Store {
         self.research_requests.clear_dirty();
         self.policies.clear_dirty();
         self.runs.clear_dirty();
-        self.automations.clear_dirty();
-        self.automation_occurrences.clear_dirty();
         self.clear_metadata_dirty();
     }
 
     // ---- Typed scalar setters. These are the only production write paths. ----
 
-    pub fn set_automation_schema_version(&mut self, value: u32) {
-        self.automation_schema_version.set(value);
-    }
     pub fn set_next_id(&mut self, value: u64) {
         self.next_id.set(value);
     }
@@ -2158,9 +1857,6 @@ impl Store {
     }
     pub fn set_max_concurrent_runs(&mut self, value: usize) {
         self.max_concurrent_runs.set(value);
-    }
-    pub fn set_max_concurrent_automations(&mut self, value: usize) {
-        self.max_concurrent_automations.set(value);
     }
     pub fn set_research_config(&mut self, value: crate::research::ResearchConfig) {
         self.research_config.set(value);
@@ -2252,14 +1948,6 @@ impl Store {
         self.model_profiles.replace_tracked(profiles);
     }
 
-    pub fn automations(&self) -> &[crate::automation::AutomationDefinition] {
-        self.automations.as_slice()
-    }
-
-    pub fn all_occurrences(&self) -> &[crate::automation::AutomationOccurrence] {
-        self.automation_occurrences.as_slice()
-    }
-
     pub fn runs(&self) -> &[AgentRun] {
         self.runs.as_slice()
     }
@@ -2287,13 +1975,7 @@ impl Store {
             MetadataDelta::LiquidGlass(value) => self.liquid_glass.load(value),
             MetadataDelta::InterfaceLanguage(value) => self.interface_language.load(value),
             MetadataDelta::LastActiveProject(value) => self.last_active_project.load(value),
-            MetadataDelta::AutomationSchemaVersion(value) => {
-                self.automation_schema_version.load(value)
-            }
             MetadataDelta::MaxConcurrentRuns(value) => self.max_concurrent_runs.load(value),
-            MetadataDelta::MaxConcurrentAutomations(value) => {
-                self.max_concurrent_automations.load(value)
-            }
             MetadataDelta::ResearchConfig(value) => self.research_config.load(value),
             MetadataDelta::ModelProfiles(value) => {
                 self.model_profiles.load(value);
@@ -2314,30 +1996,14 @@ impl Store {
         }
     }
 
-    pub fn with_loaded_tracked(
-        mut self,
-        runs: Vec<AgentRun>,
-        automations: Vec<crate::automation::AutomationDefinition>,
-        occurrences: Vec<crate::automation::AutomationOccurrence>,
-    ) -> Result<Self, (Self, String)> {
-        if !self.runs.is_pristine()
-            || !self.automations.is_pristine()
-            || !self.automation_occurrences.is_pristine()
-        {
+    pub fn with_loaded_tracked(mut self, runs: Vec<AgentRun>) -> Result<Self, (Self, String)> {
+        if !self.runs.is_pristine() {
             return Err((
                 self,
                 "clean load requires a fresh empty store with no tracked changes".into(),
             ));
         }
         self.runs = match tracked::run_from(runs) {
-            Ok(value) => value,
-            Err(error) => return Err((self, error)),
-        };
-        self.automations = match tracked::automation_from(automations) {
-            Ok(value) => value,
-            Err(error) => return Err((self, error)),
-        };
-        self.automation_occurrences = match tracked::occurrence_from(occurrences) {
             Ok(value) => value,
             Err(error) => return Err((self, error)),
         };
@@ -2348,351 +2014,6 @@ impl Store {
         let mut store = Self::empty();
         store.projects = project_tracked();
         store
-    }
-
-    /// Remove all automation-owned entities and collections while keeping
-    /// ordinary research and shared settings untouched.
-    pub fn has_automation_data(&self) -> bool {
-        !self.automations.is_empty()
-            || !self.automation_occurrences.is_empty()
-            || self
-                .projects
-                .iter()
-                .any(|project| project.kind == ProjectKind::Automation)
-            || self
-                .topics
-                .iter()
-                .any(|topic| self.topic_is_automation_owned(topic))
-            || self
-                .research_requests
-                .iter()
-                .any(|request| self.request_is_automation_owned(request))
-            || self
-                .tasks
-                .iter()
-                .any(|task| self.task_is_automation_owned(task))
-            || self
-                .runs
-                .iter()
-                .any(|run| self.run_is_automation_owned(run))
-            || self
-                .publications
-                .iter()
-                .any(|publication| self.publication_is_automation_owned(publication))
-            || self
-                .notification_jobs
-                .iter()
-                .any(|job| self.notification_job_is_automation_owned(job))
-    }
-
-    pub fn strip_automation_data(&mut self) {
-        if !self.has_automation_data() {
-            self.clear_all_tracking();
-            return;
-        }
-        let projects: Vec<_> = self
-            .projects
-            .iter()
-            .filter(|project| project.kind != ProjectKind::Automation)
-            .cloned()
-            .collect();
-        let topics: Vec<_> = self
-            .topics
-            .iter()
-            .filter(|topic| !self.topic_is_automation_owned(topic))
-            .cloned()
-            .collect();
-        let requests: Vec<_> = self
-            .research_requests
-            .iter()
-            .filter(|request| !self.request_is_automation_owned(request))
-            .cloned()
-            .collect();
-        let tasks: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|task| !self.task_is_automation_owned(task))
-            .cloned()
-            .collect();
-        let runs: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| !self.run_is_automation_owned(run))
-            .cloned()
-            .collect();
-        let kept_run_ids: std::collections::BTreeSet<u64> = runs.iter().map(|run| run.id).collect();
-        let publications: Vec<_> = self
-            .publications
-            .iter()
-            .filter(|publication| !self.publication_is_automation_owned(publication))
-            .cloned()
-            .collect();
-        let notification_jobs: Vec<_> = self
-            .notification_jobs
-            .iter()
-            .filter(|job| !self.notification_job_is_automation_owned(job))
-            .cloned()
-            .collect();
-
-        self.projects = tracked::project_from(projects).expect("unique remaining project ids");
-        self.topics = tracked::topic_from(topics).expect("unique remaining topic ids");
-        self.research_requests =
-            tracked::request_from(requests).expect("unique remaining request ids");
-        self.tasks = tracked::task_from(tasks).expect("unique remaining task ids");
-        self.runs = tracked::run_from(runs).expect("unique remaining run ids");
-        self.automations = automation_tracked();
-        self.automation_occurrences = occurrence_tracked();
-        self.publications = TrackedList::from_vec(publications);
-        self.notification_jobs = TrackedList::from_vec(notification_jobs);
-        self.lazy_bodies.retain(|id| kept_run_ids.contains(id));
-        self.clear_all_tracking();
-    }
-
-    /// Extract only the automation-owned subset of this store into a clean
-    /// standalone `Store` for device-local SQLite persistence and hybrid merging.
-    pub fn extract_automation_store(&self) -> Self {
-        let mut extracted = Self::empty_without_default_project();
-        let projects: Vec<_> = self
-            .projects
-            .iter()
-            .filter(|project| project.kind == ProjectKind::Automation)
-            .cloned()
-            .collect();
-        let topics: Vec<_> = self
-            .topics
-            .iter()
-            .filter(|topic| self.topic_is_automation_owned(topic))
-            .cloned()
-            .collect();
-        let requests: Vec<_> = self
-            .research_requests
-            .iter()
-            .filter(|request| self.request_is_automation_owned(request))
-            .cloned()
-            .collect();
-        let tasks: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|task| self.task_is_automation_owned(task))
-            .cloned()
-            .collect();
-        let runs: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| self.run_is_automation_owned(run))
-            .cloned()
-            .collect();
-        let run_ids: std::collections::BTreeSet<u64> = runs.iter().map(|run| run.id).collect();
-        let publications: Vec<_> = self
-            .publications
-            .iter()
-            .filter(|publication| self.publication_is_automation_owned(publication))
-            .cloned()
-            .collect();
-        let notification_jobs: Vec<_> = self
-            .notification_jobs
-            .iter()
-            .filter(|job| self.notification_job_is_automation_owned(job))
-            .cloned()
-            .collect();
-
-        extracted.projects =
-            tracked::project_from(projects).expect("unique automation project ids");
-        extracted.topics = tracked::topic_from(topics).expect("unique automation topic ids");
-        extracted.research_requests =
-            tracked::request_from(requests).expect("unique automation request ids");
-        extracted.tasks = tracked::task_from(tasks).expect("unique automation task ids");
-        extracted.runs = tracked::run_from(runs).expect("unique automation run ids");
-        extracted.automations =
-            tracked::automation_from(self.automations.to_vec()).expect("unique automation ids");
-        extracted.automation_occurrences =
-            tracked::occurrence_from(self.automation_occurrences.to_vec())
-                .expect("unique occurrence ids");
-        extracted.publications = TrackedList::from_vec(publications);
-        extracted.notification_jobs = TrackedList::from_vec(notification_jobs);
-        extracted.lazy_bodies = self
-            .lazy_bodies
-            .iter()
-            .copied()
-            .filter(|id| run_ids.contains(id))
-            .collect();
-        extracted
-            .automation_schema_version
-            .load(*self.automation_schema_version.get());
-        extracted
-            .max_concurrent_automations
-            .load(*self.max_concurrent_automations.get());
-        extracted.next_id.load(*self.next_id.get());
-        extracted.run_id_floor.load(*self.run_id_floor.get());
-        extracted
-            .recovery_snapshot
-            .load(self.recovery_snapshot.get().clone());
-        extracted.into_durably_saved()
-    }
-
-    /// Merge remote ordinary research with device-local automations, rejecting
-    /// any ID collision before combining collections.
-    pub fn merge_local_automations(
-        mut remote_research: Store,
-        local_automations: &Store,
-    ) -> Result<Store, String> {
-        remote_research.strip_automation_data();
-        if !local_automations.has_automation_data() {
-            return Ok(remote_research);
-        }
-        let local = local_automations.extract_automation_store();
-
-        fn check_u64_collision<A, B>(
-            kind: &str,
-            remote: &[A],
-            local: &[B],
-            remote_id: impl Fn(&A) -> u64,
-            local_id: impl Fn(&B) -> u64,
-        ) -> Result<(), String> {
-            if local.is_empty() || remote.is_empty() {
-                return Ok(());
-            }
-            let remote_ids: std::collections::HashSet<u64> =
-                remote.iter().map(remote_id).collect();
-            for item in local {
-                let id = local_id(item);
-                if remote_ids.contains(&id) {
-                    return Err(format!(
-                        "Local automation {kind} #{id} collides with remote research {kind} #{id}. Export or remap local automations before opening in hybrid mode."
-                    ));
-                }
-            }
-            Ok(())
-        }
-
-        fn check_str_collision<A, B>(
-            kind: &str,
-            remote: &[A],
-            local: &[B],
-            remote_id: impl Fn(&A) -> &str,
-            local_id: impl Fn(&B) -> &str,
-        ) -> Result<(), String> {
-            if local.is_empty() || remote.is_empty() {
-                return Ok(());
-            }
-            let remote_ids: std::collections::HashSet<&str> =
-                remote.iter().map(&remote_id).collect();
-            for item in local {
-                let id = local_id(item);
-                if remote_ids.contains(id) {
-                    return Err(format!(
-                        "Local automation {kind} #{id} collides with remote research {kind} #{id}. Export or remap local automations before opening in hybrid mode."
-                    ));
-                }
-            }
-            Ok(())
-        }
-
-        check_u64_collision(
-            "project",
-            remote_research.projects(),
-            local.projects(),
-            |p| p.id,
-            |p| p.id,
-        )?;
-        check_u64_collision(
-            "topic",
-            remote_research.topics(),
-            local.topics(),
-            |t| t.id,
-            |t| t.id,
-        )?;
-        check_u64_collision(
-            "request",
-            remote_research.research_requests(),
-            local.research_requests(),
-            |r| r.id,
-            |r| r.id,
-        )?;
-        check_u64_collision(
-            "task",
-            remote_research.tasks(),
-            local.tasks(),
-            |t| t.id,
-            |t| t.id,
-        )?;
-        check_u64_collision(
-            "run",
-            remote_research.runs(),
-            local.runs(),
-            |r| r.id,
-            |r| r.id,
-        )?;
-        check_str_collision(
-            "publication",
-            remote_research.publications(),
-            local.publications(),
-            |p| p.id.as_str(),
-            |p| p.id.as_str(),
-        )?;
-        check_str_collision(
-            "notification",
-            remote_research.notification_jobs(),
-            local.notification_jobs(),
-            |j| j.id.as_str(),
-            |j| j.id.as_str(),
-        )?;
-
-        let mut projects = remote_research.projects.to_vec();
-        projects.extend(local.projects.iter().cloned());
-        remote_research.projects = tracked::project_from(projects)?;
-
-        let mut topics = remote_research.topics.to_vec();
-        topics.extend(local.topics.iter().cloned());
-        remote_research.topics = tracked::topic_from(topics)?;
-
-        let mut requests = remote_research.research_requests.to_vec();
-        requests.extend(local.research_requests.iter().cloned());
-        remote_research.research_requests = tracked::request_from(requests)?;
-
-        let mut tasks = remote_research.tasks.to_vec();
-        tasks.extend(local.tasks.iter().cloned());
-        remote_research.tasks = tracked::task_from(tasks)?;
-
-        let mut runs = remote_research.runs.to_vec();
-        runs.extend(local.runs.iter().cloned());
-        remote_research.runs = tracked::run_from(runs)?;
-
-        remote_research.automations = tracked::automation_from(local.automations.to_vec())?;
-        remote_research.automation_occurrences =
-            tracked::occurrence_from(local.automation_occurrences.to_vec())?;
-
-        let mut publications = remote_research.publications.to_vec();
-        publications.extend(local.publications.iter().cloned());
-        remote_research.publications = TrackedList::from_vec(publications);
-
-        let mut notification_jobs = remote_research.notification_jobs.to_vec();
-        notification_jobs.extend(local.notification_jobs.iter().cloned());
-        remote_research.notification_jobs = TrackedList::from_vec(notification_jobs);
-
-        remote_research
-            .lazy_bodies
-            .extend(local.lazy_bodies.iter().copied());
-        if local.automation_schema_version() > 0 {
-            remote_research
-                .automation_schema_version
-                .load(local.automation_schema_version());
-        }
-        if local.max_concurrent_automations() > 0 {
-            remote_research
-                .max_concurrent_automations
-                .load(local.max_concurrent_automations());
-        }
-        let next_id = (*remote_research.next_id.get()).max(*local.next_id.get());
-        remote_research.next_id.load(next_id);
-        let floor = (*remote_research.run_id_floor.get()).max(*local.run_id_floor.get());
-        remote_research.run_id_floor.load(floor);
-        if !local.recovery_snapshot.get().is_empty() {
-            remote_research
-                .recovery_snapshot
-                .load(local.recovery_snapshot.get().clone());
-        }
-        Ok(remote_research.into_durably_saved())
     }
 }
 

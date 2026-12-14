@@ -11,16 +11,6 @@ mod archive_presentation { pub use planning_core::archive_presentation::*; }
 #[cfg(feature = "qa")]
 mod archive_qa;
 mod attachments { pub use planning_core::attachments::*; }
-mod automation { pub use planning_core::automation::*; }
-mod automation_activity { pub use planning_core::automation_activity::*; }
-mod automation_execution { pub use planning_core::automation_execution::*; }
-mod automation_planning_state;
-mod automation_policy { pub use planning_core::automation_policy::*; }
-#[cfg(feature = "qa")]
-mod automation_qa;
-mod automation_runtime;
-mod automation_schedule { pub use planning_core::automation_schedule::*; }
-mod automation_views;
 mod batch { pub use planning_core::batch::*; }
 mod batch_app;
 #[cfg(feature = "qa")]
@@ -59,8 +49,6 @@ mod i18n;
 mod intake_qa;
 mod intake_views;
 #[cfg(feature = "qa")]
-mod live_performance_qa;
-#[cfg(feature = "qa")]
 mod live_persistence_qa;
 mod live_save_app;
 mod material_app;
@@ -84,8 +72,6 @@ mod persistence { pub use planning_core::persistence::*; }
 mod persistence_journal { pub use planning_core::persistence_journal::*; }
 mod persistence_live { pub use planning_core::persistence_live::*; }
 mod persistence_metrics { pub use planning_core::persistence_metrics::*; }
-#[cfg(feature = "qa")]
-mod persistence_qa;
 mod persistence_worker { pub use planning_core::persistence_worker::*; }
 mod project_app;
 mod project_planning { pub use planning_core::project_planning::*; }
@@ -133,8 +119,6 @@ mod scoped_material { pub use planning_core::scoped_material::*; }
 mod scoped_settings { pub use planning_core::scoped_settings::*; }
 mod search { pub use agent_runtime::search::*; }
 #[cfg(feature = "qa")]
-mod set_read_qa;
-#[cfg(feature = "qa")]
 mod settings_qa;
 mod settings_views;
 mod shell_surfaces;
@@ -144,8 +128,6 @@ mod sqlite_storage { pub use planning_core::sqlite_storage::*; }
 mod sqlite_v4 { pub use planning_core::sqlite_v4::*; }
 mod startup;
 mod stop_intent;
-#[cfg(feature = "qa")]
-mod t11_qa;
 #[cfg(feature = "qa")]
 mod t19_qa;
 mod task_edit_app;
@@ -279,21 +261,6 @@ fn main() {
         return;
     }
     #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-automation-dialog-first-scroll") {
-        t19_qa::automation_dialog_first_scroll();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-automation-dialog-native") {
-        t19_qa::automation_dialog_native();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-automation-dialog-scroll") {
-        t19_qa::automation_dialog_scroll();
-        return;
-    }
-    #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-scroll-native") {
         render_qa::scroll_native();
         return;
@@ -414,11 +381,6 @@ fn main() {
         return;
     }
     #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-automation") {
-        automation_qa::run();
-        return;
-    }
-    #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-command") {
         command_qa::run();
         return;
@@ -426,26 +388,6 @@ fn main() {
     #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-task-edit") {
         task_edit_qa::run();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-planning") {
-        automation_qa::run_planning();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-automation-perf") {
-        automation_qa::performance_fixture();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-v4-crash") {
-        sqlite_v4::crash_child();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if let Some(mode) = persistence_qa::requested_mode() {
-        persistence_qa::run(&mode);
         return;
     }
     #[cfg(feature = "qa")]
@@ -471,11 +413,6 @@ fn main() {
     #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa-affordance") {
         affordance_qa::run();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-t11") {
-        t11_qa::run();
         return;
     }
     #[cfg(feature = "qa")]
@@ -514,16 +451,6 @@ fn main() {
         return;
     }
     #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-live-performance") {
-        live_performance_qa::run();
-        return;
-    }
-    #[cfg(feature = "qa")]
-    if std::env::args().any(|arg| arg == "--qa-set-read") {
-        set_read_qa::run();
-        return;
-    }
-    #[cfg(feature = "qa")]
     if std::env::args().any(|arg| arg == "--qa") {
         qa::run();
         return;
@@ -542,15 +469,7 @@ fn main() {
     }
     let application = application().with_assets(ui_assets::AppAssets);
     let retained_app = std::rc::Rc::new(std::cell::RefCell::new(None::<Entity<app::TaskApp>>));
-    let reopen_entity = retained_app.clone();
     application.on_reopen(move |cx| {
-        if let Some(app) = reopen_entity.borrow().as_ref() {
-            app.update(cx, |app, cx| {
-                if !app.window_close_requested && !app.quit_requested {
-                    app.arm_automation_timer(cx);
-                }
-            });
-        }
         reopen_application(cx);
     });
     application.run(move |cx| {

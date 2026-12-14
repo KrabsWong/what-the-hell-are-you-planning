@@ -3,7 +3,6 @@
 //! Serialization and deserialization happen on the persistence worker thread so
 //! large prompts/bodies never block the UI path.
 
-use crate::automation::AutomationOccurrence;
 use crate::domain::AgentRun;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +10,6 @@ use serde::{Deserialize, Serialize};
 pub struct AdmissionParts {
     pub operation_key: String,
     pub run: AgentRun,
-    pub occurrence: Option<AutomationOccurrence>,
     pub next_id: Option<u64>,
     /// Reservation floor changes caused by dispatching a new run. Older intent
     /// files deserialize with the field absent and no floor update.
@@ -38,10 +36,7 @@ pub struct PlanningRequestLink {
 
 impl AdmissionParts {
     pub fn effects(&self) -> Vec<u64> {
-        vec![
-            self.run.id,
-            self.occurrence.as_ref().map(|value| value.id).unwrap_or(0),
-        ]
+        vec![self.run.id]
     }
 }
 
@@ -52,7 +47,6 @@ mod tests {
 
     fn run() -> AgentRun {
         AgentRun {
-            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -87,7 +81,6 @@ mod tests {
         let parts = AdmissionParts {
             operation_key: "dispatch:None:run:1".into(),
             run: run(),
-            occurrence: None,
             next_id: None,
             run_id_floor: None,
             planning_request: None,

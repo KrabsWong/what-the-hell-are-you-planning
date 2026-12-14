@@ -260,15 +260,7 @@ impl TaskApp {
         cx.notify();
     }
     pub fn run_research_next(&mut self, goal: u64, continuous: bool, cx: &mut Context<Self>) {
-        if self.route_automation_goal(goal, cx) {
-            return;
-        }
-        if self.server_research_mode()
-            && self
-                .store
-                .task(goal)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             // A single ready step uses the task start route. Continuous goal
             // execution uses the goal route so the server owns auto-advance.
             let command = if continuous {
@@ -411,10 +403,6 @@ impl TaskApp {
             cx.notify();
             return;
         }
-        let is_automation = self
-            .store
-            .task(id)
-            .is_some_and(|task| self.store.task_is_automation_owned(task));
         let (tx, rx) = mpsc::channel();
         self.attachment_import = Some(rx);
         self.attachment_started = Some(std::time::Instant::now());
@@ -450,20 +438,8 @@ impl TaskApp {
                 let started = std::time::Instant::now();
                 progress("Copying locally");
                 let copied = match source {
-                    Ok(path) => {
-                        if is_automation {
-                            attachments::import_file_local(&root, &path)
-                        } else {
-                            attachments::import_file(&root, &path)
-                        }
-                    }
-                    Err(image) => {
-                        if is_automation {
-                            attachments::import_bytes_local(&root, &name, image.bytes())
-                        } else {
-                            attachments::import_bytes(&root, &name, image.bytes())
-                        }
-                    }
+                    Ok(path) => attachments::import_file(&root, &path),
+                    Err(image) => attachments::import_bytes(&root, &name, image.bytes()),
                 };
                 let result = copied;
                 eprintln!(
@@ -698,7 +674,6 @@ impl TaskApp {
         self.error.clear();
         if self.server_research_mode()
             && let Some(run) = self.store.runs().iter().find(|run| run.id == source_id)
-            && !self.store.run_is_automation_owned(run)
         {
             let task = run.task_id;
             if let Err(error) = self.submit_server_command(
@@ -718,38 +693,8 @@ impl TaskApp {
         if !self.ready_to_run(cx) {
             return;
         }
-        let source_occurrence = self
-            .store
-            .runs()
-            .iter()
-            .find(|run| run.id == source_id)
-            .and_then(|run| run.automation_occurrence_id);
         let result = research::prepare_report_regeneration(&self.store, source_id, style)
-            .and_then(|mut run| {
-                if let Some(occurrence_id) = source_occurrence {
-                    let occurrence = self
-                        .store
-                        .occurrence(occurrence_id)
-                        .ok_or("The automation period for this report is no longer available.")?;
-                    let index = ResearchKind::Advise.index();
-                    run.automation_occurrence_id = Some(occurrence_id);
-                    run.deadline_at = Some(
-                        Self::automation_now()
-                            .saturating_add(occurrence.snapshot.policy.timeout_seconds),
-                    );
-                    run.model = occurrence.snapshot.models[index].clone();
-                    run.agent = occurrence
-                        .snapshot
-                        .agents
-                        .get(index)
-                        .and_then(|agent| agent.clone())
-                        .unwrap_or_else(|| self.store.research_config().default_agent.clone());
-                    run.prompt = crate::automation_execution::with_time_context(run.prompt, occurrence);
-                    run.logs.push(format!(
-                        "[automation] Report regeneration for occurrence {} keeps its approved snapshot and time window",
-                        occurrence.id
-                    ));
-                }
+            .and_then(|run| {
                 if self.task_running(run.task_id) || self.recovery_blocks_task(run.task_id) {
                     return Err("Wait for this task to finish or resolve its previous session before regenerating.".into());
                 }
@@ -763,7 +708,6 @@ impl TaskApp {
                     crate::app::LaunchIntent::ReportRegeneration {
                         source_id,
                         style: style.to_string(),
-                        occurrence: source_occurrence,
                     },
                     cx,
                 ) {
@@ -792,11 +736,7 @@ impl TaskApp {
             run.prompt.push_str("\nBROWSER CONTROL: This goal's browser was handed to the user. Browser access remains paused. Do not use browser tools, shell browser commands, other Spaces, other browsers, or background fetching. Continue offline with supplied materials and existing evidence. Return partial with explicit gaps when evidence is insufficient, not blocked solely for this handoff. No user takeover authorization is implied by running this step.\n");
         }
         if run.research_kind == Some(ResearchKind::Collect) && !browser_handed_off {
-            let allow_external_actions = task
-                .automation_id
-                .and_then(|automation| self.store.automation(automation))
-                .map(|definition| definition.policy.allow_external_actions)
-                .unwrap_or_else(|| self.store.research_config().allow_external_actions);
+            let allow_external_actions = self.store.research_config().allow_external_actions;
             let config = self.store.research_config();
             let plan = search::collection_plan(
                 search::gateway_ready(),
@@ -1082,23 +1022,11 @@ impl TaskApp {
             self.cleanup_run_event_files(run_id);
         }
         self.auto_open_completed_task_result(run_id, cx);
-        let automation_occurrence = self
-            .store
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id)
-            .and_then(|run| run.automation_occurrence_id);
-        if automation_occurrence.is_none()
-            && let Some(topic) = completion_topic
-        {
-            self.enqueue_topic_notification(topic, None);
+        if let Some(topic) = completion_topic {
+            self.enqueue_topic_notification(topic);
             self.persist_if_changed(true);
         }
-        let automation_terminal = automation_occurrence
-            .and_then(|id| self.store.occurrence(id))
-            .is_some_and(|occurrence| occurrence.status.is_terminal());
-        if !automation_terminal
-            && self.storage_error.is_empty()
+        if self.storage_error.is_empty()
             && let Some(retry) =
                 agent_runtime::research_runtime::ResearchRuntime::prepare_auto_retry(
                     &mut self.store,
@@ -1115,20 +1043,8 @@ impl TaskApp {
             let attempt = retry.auto_retry_attempt;
             let rollback = (!self.live_persistence_active()).then(|| self.store.clone());
             self.store.push_run(retry);
-            if let Some(occurrence) = automation_occurrence {
-                let _ = self.store.wait_for_retry(
-                    occurrence,
-                    "Waiting for the approved step retry; the period, inputs and time window are unchanged.",
-                );
-                if let Some(value) = self.store.occurrence_mut(occurrence)
-                    && !value.run_ids.contains(&retry_id)
-                {
-                    value.run_ids.push(retry_id);
-                }
-            }
             let completion = crate::live_save_app::LiveCompletion::RetryQueued {
                 run_id: retry_id,
-                occurrence: None,
                 goal: continuing_goal,
                 notice: Some(format!(
                     "Retry {attempt}/{max} scheduled in {delay} seconds · Stop task to cancel",
@@ -1142,8 +1058,6 @@ impl TaskApp {
                     self.store = rollback;
                 }
                 self.error = format!("Retry attempt was not saved: {error}");
-                self.automation_backoff_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                 cx.notify();
                 return;
             }
@@ -1173,11 +1087,6 @@ impl TaskApp {
             cx.notify();
             return;
         }
-        if let Some(occurrence) = automation_occurrence {
-            self.automation_after_run(occurrence, run_id, cx);
-            cx.notify();
-            return;
-        }
         if self.complete_todo_batch_run(run_id, cx) {
             cx.notify();
             return;
@@ -1203,7 +1112,6 @@ impl TaskApp {
             .find(|run| {
                 run.id == run_id
                     && run.project_plan.is_none()
-                    && run.automation_occurrence_id.is_none()
                     && run.status == "Succeeded"
             })
             .map(|run| run.task_id)
@@ -1252,12 +1160,7 @@ impl TaskApp {
         Some(context)
             .filter(|context| {
                 owner.is_some_and(|task| {
-                    *context == task
-                        || (self
-                            .store
-                            .task(*context)
-                            .is_some_and(|task| task.automation_id.is_none())
-                            && self.store.owning_research_goal(task) == Some(*context))
+                    *context == task || self.store.owning_research_goal(task) == Some(*context)
                 })
             })
             .or(owner)

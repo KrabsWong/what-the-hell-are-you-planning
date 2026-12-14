@@ -32,12 +32,7 @@ impl TaskApp {
             cx.notify();
             return;
         }
-        if self.server_research_mode()
-            && self
-                .store
-                .project(project)
-                .is_some_and(|project| project.kind != crate::domain::ProjectKind::Automation)
-        {
+        if self.server_research_mode() {
             for goal in items {
                 let _ = self.submit_server_command(
                     "Starting research goals on the central server",
@@ -51,15 +46,7 @@ impl TaskApp {
     }
 
     pub fn start_goal_batch(&mut self, goal: u64, cx: &mut Context<Self>) {
-        if self.route_automation_goal(goal, cx) {
-            return;
-        }
-        if self.server_research_mode()
-            && self
-                .store
-                .task(goal)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             if let Err(error) = self.submit_server_command(
                 "Starting the research goal on the central server",
                 crate::server_client::ServerCommand::GoalStart { goal },
@@ -107,13 +94,6 @@ impl TaskApp {
         items: Vec<u64>,
         cx: &mut Context<Self>,
     ) {
-        // An automation-owned goal can never enter the ordinary batch path, even
-        // when it appears in a mixed list. Route it to its occurrence and keep only
-        // normal research goals for the batch machinery.
-        let items: Vec<u64> = items
-            .into_iter()
-            .filter(|goal| !self.route_automation_goal(*goal, cx))
-            .collect();
         if items.is_empty() {
             return;
         }
@@ -226,16 +206,10 @@ impl TaskApp {
             cx.notify();
             return;
         }
-        if self.server_research_mode()
-            && self
-                .store
-                .project(project)
-                .is_some_and(|project| project.kind != crate::domain::ProjectKind::Automation)
-        {
+        if self.server_research_mode() {
             let needs_approval = self.store.tasks().iter().any(|task| {
                 task.topic_id == Some(topic)
                     && task.stage == crate::domain::Stage::Backlog
-                    && task.automation_id.is_none()
                     && task
                         .research
                         .as_ref()
@@ -275,7 +249,7 @@ impl TaskApp {
                 .store
                 .tasks()
                 .iter()
-                .filter(|task| !task.archived && !self.store.task_is_automation_owned(task))
+                .filter(|task| !task.archived)
                 .filter(|task| self.store.goal_execution_state(task.id).is_active())
                 .map(|task| task.id)
                 .collect();
@@ -322,12 +296,7 @@ impl TaskApp {
         if self.store.task(goal).is_none() || self.store.task_is_archived(goal) {
             return;
         }
-        if self.server_research_mode()
-            && self
-                .store
-                .task(goal)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             if let Err(error) = self.submit_server_command(
                 "Pausing the research goal on the central server",
                 crate::server_client::ServerCommand::GoalPause { goal },
@@ -352,12 +321,7 @@ impl TaskApp {
     /// Stop a single research goal by cancelling its active, queued, inflight,
     /// and recovering runs while leaving unrelated concurrent goals untouched.
     pub fn stop_goal(&mut self, goal: u64, cx: &mut Context<Self>) {
-        if self.server_research_mode()
-            && self
-                .store
-                .task(goal)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             if let Err(error) = self.submit_server_command(
                 "Stopping the research goal on the central server",
                 crate::server_client::ServerCommand::GoalStop { goal },
@@ -406,7 +370,7 @@ impl TaskApp {
                 .store
                 .tasks()
                 .iter()
-                .filter(|task| !task.archived && !self.store.task_is_automation_owned(task))
+                .filter(|task| !task.archived)
                 .filter(|task| self.store.goal_execution_state(task.id).is_paused())
                 .map(|task| task.id)
                 .collect();
@@ -504,7 +468,7 @@ impl TaskApp {
                 .store
                 .tasks()
                 .iter()
-                .filter(|task| !task.archived && !self.store.task_is_automation_owned(task))
+                .filter(|task| !task.archived)
                 .filter(|task| self.store.goal_execution_state(task.id).is_active())
                 .map(|task| task.id)
                 .collect();

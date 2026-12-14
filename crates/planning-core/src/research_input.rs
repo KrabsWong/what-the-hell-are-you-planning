@@ -12,13 +12,11 @@
 //! waits for renewed approval.
 
 use crate::attachments::Attachment;
-use crate::domain::{AgentRun, ProjectKind, Stage, Store, Task};
+use crate::domain::{AgentRun, Stage, Store, Task};
 use crate::research::ResearchKind;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub const FROZEN_AUTOMATION_MESSAGE: &str = "This task belongs to an automation period. Period execution inputs are frozen. Edit the automation definition and replan future periods; existing periods keep their saved snapshot.";
 
 pub const MOVE_PROJECT_MESSAGE: &str =
     "Move the entire topic using its Project property or topic menu, then edit task details.";
@@ -28,7 +26,6 @@ pub enum ResearchScope {
     OrdinaryGoal(u64),
     OrdinaryStep(u64),
     OrdinaryTask,
-    AutomationOwned,
     Archived,
 }
 
@@ -113,25 +110,6 @@ impl TaskEditIntent {
     }
 }
 
-pub enum FrozenChange<'a> {
-    Edit(&'a TaskEditIntent),
-    Comment,
-    Material,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutomationEditDecision {
-    NotAutomationOwned,
-    /// Labels, due date and cycle only; the frozen execution snapshot is untouched.
-    MetadataOnly,
-    /// Would change a frozen execution input. The message instructs the user to
-    /// edit the automation definition and replan future periods.
-    FrozenInput {
-        fields: Vec<&'static str>,
-        message: String,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedQuality {
     /// T21 does not classify reader/evidence quality. T06 owns validation and
@@ -176,52 +154,6 @@ pub struct DirectoryChangeImpact {
     pub review_required: bool,
 }
 
-/// Explicit metadata/execution policy for automation-owned period tasks.
-///
-/// Metadata may change without touching the frozen snapshot. Any execution
-/// input, comment or material change is refused here so a later command boundary
-/// can enforce the same decision.
-pub fn automation_edit_decision(
-    store: &Store,
-    id: u64,
-    change: FrozenChange<'_>,
-) -> AutomationEditDecision {
-    let Some(task) = store.task(id) else {
-        return AutomationEditDecision::NotAutomationOwned;
-    };
-    if !automation_owned(store, task) {
-        return AutomationEditDecision::NotAutomationOwned;
-    }
-    let fields = match change {
-        FrozenChange::Edit(intent) => {
-            let mut fields = Vec::new();
-            if intent.title.trim() != task.title {
-                fields.push("title");
-            }
-            if intent.description != task.description {
-                fields.push("description");
-            }
-            if intent.project != task.project_id {
-                fields.push("project");
-            }
-            if intent.stage != task.stage {
-                fields.push("stage");
-            }
-            fields
-        }
-        FrozenChange::Comment => vec!["comment"],
-        FrozenChange::Material => vec!["material"],
-    };
-    if fields.is_empty() {
-        AutomationEditDecision::MetadataOnly
-    } else {
-        AutomationEditDecision::FrozenInput {
-            fields,
-            message: FROZEN_AUTOMATION_MESSAGE.into(),
-        }
-    }
-}
-
 /// Preview a task-detail edit exactly as the editor would apply it.
 ///
 /// Title, description, stage and research context are execution inputs. Labels,
@@ -236,23 +168,6 @@ pub fn preview_task_edit(
     let task = store.task(id).ok_or("Task not found.")?;
     if store.task_is_archived(id) {
         return Err("Restore the archived task before editing it.".into());
-    }
-    match automation_edit_decision(store, id, FrozenChange::Edit(intent)) {
-        AutomationEditDecision::FrozenInput { message, .. } => return Err(message),
-        AutomationEditDecision::MetadataOnly => {
-            if task.research.is_none() {
-                return Ok(None);
-            }
-            let mut after = store.clone();
-            {
-                let task = after.task_mut(id).expect("validated task");
-                task.labels = intent.labels.clone();
-                task.due_date = intent.due_date.trim().into();
-            }
-            after.reconcile_goal_approvals();
-            return Ok(impact(store, &after, id, false));
-        }
-        AutomationEditDecision::NotAutomationOwned => {}
     }
     if task.research.is_none() {
         return Ok(None);
@@ -284,10 +199,6 @@ pub fn preview_comment(
     if store.task_is_archived(id) {
         return Err("Restore the archived task before commenting.".into());
     }
-    match automation_edit_decision(store, id, FrozenChange::Comment) {
-        AutomationEditDecision::FrozenInput { message, .. } => return Err(message),
-        AutomationEditDecision::MetadataOnly | AutomationEditDecision::NotAutomationOwned => {}
-    }
     if task.research.is_none() {
         return Ok(None);
     }
@@ -313,10 +224,6 @@ pub fn preview_material_change(
     let task = store.task(id).ok_or("Task not found.")?;
     if store.task_is_archived(id) {
         return Err("Restore the archived task before changing materials.".into());
-    }
-    match automation_edit_decision(store, id, FrozenChange::Material) {
-        AutomationEditDecision::FrozenInput { message, .. } => return Err(message),
-        AutomationEditDecision::MetadataOnly | AutomationEditDecision::NotAutomationOwned => {}
     }
     if task.research.is_none() {
         return Ok(None);
@@ -351,10 +258,6 @@ pub fn preview_material_additions(
     if store.task_is_archived(id) {
         return Err("Restore the archived task before changing materials.".into());
     }
-    match automation_edit_decision(store, id, FrozenChange::Material) {
-        AutomationEditDecision::FrozenInput { message, .. } => return Err(message),
-        AutomationEditDecision::MetadataOnly | AutomationEditDecision::NotAutomationOwned => {}
-    }
     if task.research.is_none() {
         return Ok(None);
     }
@@ -382,9 +285,6 @@ pub fn preview_directory_change(
     let Some(current) = store.projects().iter().find(|p| p.id == project) else {
         return Err("Project not found.".into());
     };
-    if current.kind == ProjectKind::Automation {
-        return Err(FROZEN_AUTOMATION_MESSAGE.into());
-    }
     let new_directory = new_directory.trim();
     if new_directory.is_empty() {
         return Err("Enter an existing absolute folder path.".into());
@@ -411,7 +311,6 @@ pub fn preview_directory_change(
         .filter(|task| {
             task.project_id == project
                 && !task.archived
-                && task.automation_id.is_none()
                 && task.stage != Stage::Cancelled
                 && task
                     .research
@@ -560,7 +459,7 @@ fn impact(
     id: u64,
     context_changed: bool,
 ) -> Option<ResearchInputImpact> {
-    let after_task = after.task(id)?;
+    let _after_task = after.task(id)?;
     let goal = after.owning_research_goal(id)?;
     let goal_task = after.task(goal)?;
     if goal_task
@@ -570,9 +469,7 @@ fn impact(
     {
         return None;
     }
-    let scope = if automation_owned(after, after_task) {
-        ResearchScope::AutomationOwned
-    } else if after.task_is_archived(id) {
+    let scope = if after.task_is_archived(id) {
         ResearchScope::Archived
     } else if id == goal {
         ResearchScope::OrdinaryGoal(goal)
@@ -870,22 +767,6 @@ fn latest_successful_run(store: &Store, id: u64) -> Option<&AgentRun> {
         .max_by_key(|run| run_activity_order_key(run))
 }
 
-/// Public read-only ownership check for UI copy. It never authorizes a mutation.
-pub fn automation_owned_task(store: &Store, id: u64) -> bool {
-    store
-        .task(id)
-        .is_some_and(|task| automation_owned(store, task))
-}
-
-fn automation_owned(store: &Store, task: &Task) -> bool {
-    task.automation_id.is_some()
-        || store
-            .projects()
-            .iter()
-            .find(|project| project.id == task.project_id)
-            .is_some_and(|project| project.kind == ProjectKind::Automation)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,59 +1040,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_period_inputs_are_frozen_and_metadata_is_explicit() {
-        let (mut store, goal, _, _, _) = fixture();
-        store.task_mut(goal).unwrap().automation_id = Some(7);
-
-        let mut title = TaskEditIntent::from_task(&store, goal).unwrap();
-        title.title = "Frozen title".into();
-        let decision = automation_edit_decision(&store, goal, FrozenChange::Edit(&title));
-        assert!(matches!(
-            decision,
-            AutomationEditDecision::FrozenInput { ref fields, .. } if fields == &vec!["title"]
-        ));
-        let error = preview_task_edit(&store, goal, &title).unwrap_err();
-        assert!(error.contains("automation period"));
-        assert!(preview_comment(&store, goal, "Frozen comment").is_err());
-        assert!(
-            preview_material_change(
-                &store,
-                goal,
-                MaterialChange::Add(&Attachment {
-                    name: "frozen.pdf".into(),
-                    relative_path: "attachments/frozen.pdf".into(),
-                    media_type: "application/pdf".into(),
-                    size: 1,
-                    content_sha256: String::new(),
-                })
-            )
-            .is_err()
-        );
-
-        let mut stage = TaskEditIntent::from_task(&store, goal).unwrap();
-        stage.stage = Stage::Backlog;
-        assert!(matches!(
-            automation_edit_decision(&store, goal, FrozenChange::Edit(&stage)),
-            AutomationEditDecision::FrozenInput { ref fields, .. } if fields.contains(&"stage")
-        ));
-
-        let mut metadata = TaskEditIntent::from_task(&store, goal).unwrap();
-        metadata.labels = vec!["Automation metadata".into()];
-        assert_eq!(
-            automation_edit_decision(&store, goal, FrozenChange::Edit(&metadata)),
-            AutomationEditDecision::MetadataOnly
-        );
-        let impact = preview_task_edit(&store, goal, &metadata).unwrap().unwrap();
-        assert_eq!(impact.scope, ResearchScope::AutomationOwned);
-        assert!(impact.presentation_only);
-        assert!(!impact.review_required);
-        assert_eq!(
-            store.task(goal).unwrap().labels,
-            vec!["Research".to_string()]
-        );
-    }
-
-    #[test]
     fn archived_edits_are_blocked_but_original_history_is_retained() {
         let (mut store, goal, steps, _, _) = fixture();
         let original_run = store
@@ -1277,7 +1105,7 @@ mod tests {
 
     #[test]
     fn directory_change_preview_is_scoped_to_the_project_and_does_not_mutate() {
-        let (mut store, goal, steps, other, _) = fixture();
+        let (store, goal, steps, other, _) = fixture();
         let before = store.clone();
         let impact = preview_directory_change(&store, 1, "/tmp/t21-one-renamed").unwrap();
         assert!(impact.changed);
@@ -1299,11 +1127,6 @@ mod tests {
         let second = preview_directory_change(&store, 2, "/tmp/t21-two-renamed").unwrap();
         assert_eq!(second.goals.len(), 1);
         assert_eq!(second.goals[0].goal, other);
-
-        let automation_project = store
-            .ensure_automation_project("/tmp/t21-auto".into())
-            .unwrap();
-        assert!(preview_directory_change(&store, automation_project, "/tmp/t21-auto-new").is_err());
     }
 
     #[test]

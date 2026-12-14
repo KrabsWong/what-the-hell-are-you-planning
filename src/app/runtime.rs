@@ -138,15 +138,7 @@ impl TaskApp {
             .values()
             .map(|entry| entry.id.run_id)
             .collect();
-        if self.route_automation_task(id, cx) {
-            return RunSubmission::Rejected;
-        }
-        if self.server_research_mode()
-            && self
-                .store
-                .task(id)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             if let Err(error) = self.submit_server_command(
                 "Starting the research step on the central server",
                 crate::server_client::ServerCommand::StartTask { task: id },
@@ -189,11 +181,6 @@ impl TaskApp {
         {
             let submission = RunSubmission::PendingAdmission {
                 run_id: accepted.id.run_id,
-                automation_owned: self
-                    .store
-                    .task(id)
-                    .and_then(|task| task.automation_id)
-                    .is_some(),
             };
             cx.notify();
             return submission;
@@ -207,14 +194,7 @@ impl TaskApp {
                 .map(|(_, run, _)| run.id)
                 .unwrap_or(0);
             if run_id != 0 {
-                let submission = RunSubmission::PendingAdmission {
-                    run_id,
-                    automation_owned: self
-                        .store
-                        .task(id)
-                        .and_then(|task| task.automation_id)
-                        .is_some(),
-                };
+                let submission = RunSubmission::PendingAdmission { run_id };
                 cx.notify();
                 return submission;
             }
@@ -249,9 +229,7 @@ impl TaskApp {
     /// callers that handled a user action use this; dispatch itself never routes.
     pub(crate) fn open_run_progress(&mut self, dispatch: RunDispatch) {
         self.show_run_result = true;
-        if dispatch.automation_owned {
-            self.set_scope_identity(Scope::AutomationRuns);
-        } else if let Some(run) = self
+        if let Some(run) = self
             .store
             .runs()
             .iter()
@@ -272,42 +250,12 @@ impl TaskApp {
         files: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Option<PreparedRunDispatch> {
-        if run.automation_occurrence_id.is_none()
-            && self
-                .store
-                .task(run.task_id)
-                .is_some_and(|task| task.automation_id.is_some())
-        {
-            let error = "An automation-owned step cannot start through the ordinary research queue. Use its automation period.".to_string();
-            self.error = error.clone();
-            self.task_start_feedback = Some((run.task_id, error));
-            cx.notify();
-            return None;
-        }
         if self.store.run_is_archived(&run) {
             self.error = "Restore the archived topic or goal before executing.".into();
             cx.notify();
             return None;
         }
-        let retry_pending_unknown = run
-            .automation_occurrence_id
-            .and_then(|id| self.store.occurrence(id))
-            .is_some_and(|occurrence| {
-                occurrence.retry_pending()
-                    && self
-                        .store
-                        .runs()
-                        .iter()
-                        .rev()
-                        .find(|previous| crate::scheduler::same_task(previous, &run))
-                        .is_some_and(|previous| {
-                            matches!(
-                                self.recovery.checks.get(&previous.id),
-                                Some(crate::recovery::SessionCheck::Unknown(_))
-                            )
-                        })
-            });
-        if self.recovery_blocks_run(&run) && !retry_pending_unknown {
+        if self.recovery_blocks_run(&run) {
             self.error =
                 "Check the previous session in the topic or goal before starting again.".into();
             cx.notify();
@@ -434,9 +382,6 @@ impl TaskApp {
                 project_id: project,
             };
         }
-        if let Some(occurrence) = run.automation_occurrence_id {
-            return LaunchIntent::Occurrence(occurrence);
-        }
         LaunchIntent::Task(run.task_id)
     }
 
@@ -461,9 +406,8 @@ impl TaskApp {
         self.commit_prepared_dispatch(prepared, intent, cx)
     }
 
-    /// Commit the run and its occurrence link in one staged store, then let the
-    /// existing scheduler queue effect start. No run record is written by the
-    /// effect itself.
+    /// Commit the run in one staged store, then let the existing scheduler queue
+    /// effect start. No run record is written by the effect itself.
     pub(crate) fn commit_prepared_dispatch(
         &mut self,
         prepared: PreparedRunDispatch,
@@ -496,48 +440,22 @@ impl TaskApp {
         }
         let run_id = prepared.run.id;
         let task_id = prepared.run.task_id;
-        let run_occurrence = prepared.run.automation_occurrence_id;
-        let intended_occurrence = match &intent {
-            LaunchIntent::Occurrence(id) => Some(*id),
-            LaunchIntent::ReportRegeneration { occurrence, .. } => *occurrence,
-            LaunchIntent::Task(_)
-            | LaunchIntent::RequestPlan { .. }
-            | LaunchIntent::ProjectPlan { .. } => None,
-        };
-        if run_occurrence != intended_occurrence {
-            self.error = "The prepared run ownership does not match its dispatch intent.".into();
-            cx.notify();
-            return None;
-        }
-        // Report regeneration for an automation period is still automation-owned;
-        // never route it to task result readers or the Research slot.
-        let automation_owned = run_occurrence.is_some();
         let command = match &intent {
-            LaunchIntent::Occurrence(occurrence) => crate::domain_command::Command::DispatchRun {
-                occurrence: Some(*occurrence),
-                run: prepared.run,
-            },
             LaunchIntent::RequestPlan { request_id } => {
                 crate::domain_command::Command::DispatchRequestPlan {
                     request_id: *request_id,
                     run: prepared.run,
                 }
             }
-            LaunchIntent::ReportRegeneration {
-                source_id,
-                style,
-                occurrence,
-            } => crate::domain_command::Command::DispatchRegeneration {
-                occurrence: *occurrence,
-                source_id: *source_id,
-                style: style.clone(),
-                run: prepared.run,
-            },
-            LaunchIntent::Task(_) | LaunchIntent::ProjectPlan { .. } => {
-                crate::domain_command::Command::DispatchRun {
-                    occurrence: None,
+            LaunchIntent::ReportRegeneration { source_id, style } => {
+                crate::domain_command::Command::DispatchRegeneration {
+                    source_id: *source_id,
+                    style: style.clone(),
                     run: prepared.run,
                 }
+            }
+            LaunchIntent::Task(_) | LaunchIntent::ProjectPlan { .. } => {
+                crate::domain_command::Command::DispatchRun { run: prepared.run }
             }
         };
         if self.dispatch_admission.is_some() {
@@ -549,17 +467,10 @@ impl TaskApp {
                     entry.1 = prepared.files;
                 }
                 self.error.clear();
-                self.toast = if automation_owned {
-                    "Automation period queued · waiting for an automation slot".into()
-                } else {
-                    "Task queued · waiting for a research execution slot".into()
-                };
+                self.toast = "Task queued · waiting for a research execution slot".into();
                 self.start_pump(cx);
                 cx.notify();
-                Some(RunDispatch {
-                    run_id,
-                    automation_owned,
-                })
+                Some(RunDispatch { run_id })
             }
             Err(error) => {
                 // Retain only the typed intent. The next attempt rebuilds the
@@ -576,21 +487,9 @@ impl TaskApp {
             }
         }
     }
-    fn run_is_automation_owned(&self, run_id: u64) -> bool {
-        self.store
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id)
-            .is_some_and(|run| self.store.run_is_automation_owned(run))
-    }
     /// Research occupancy, computed by the shared runtime loop.
     pub(crate) fn research_slots_used(&self) -> usize {
         agent_runtime::research_runtime::research_slots_used(&self.active_runs, &self.store)
-    }
-
-    /// Automation occupancy, computed by the shared runtime loop.
-    pub(crate) fn automation_slots_used(&self) -> usize {
-        agent_runtime::research_runtime::automation_slots_used(&self.active_runs, &self.store)
     }
 
     fn dispatch_runs(&mut self, cx: &mut Context<Self>) {
@@ -606,39 +505,18 @@ impl TaskApp {
         loop {
             let admission =
                 agent_runtime::research_runtime::slot_admission(&self.active_runs, &self.store);
-            let research_full = admission.research_full;
-            let automation_full = admission.automation_full;
-            if research_full && automation_full {
+            if admission.research_full {
                 break;
             }
             let next = self.queued_runs.iter().position(|(id, _)| {
                 let candidate = self.store.runs().iter().find(|r| r.id == *id).unwrap();
-                let automation_owned = candidate.automation_occurrence_id.is_some();
-                if automation_owned {
-                    if automation_full {
-                        return false;
-                    }
-                    // At most one running period per automation; a second request waits.
-                    let automation = candidate
-                        .automation_occurrence_id
-                        .and_then(|id| self.store.occurrence(id))
-                        .map(|occurrence| occurrence.automation_id);
-                    if automation.is_some_and(|automation| {
-                        self.store.all_occurrences().iter().any(|occurrence| {
-                            occurrence.automation_id == automation
-                                && occurrence.id != candidate.automation_occurrence_id.unwrap_or(0)
-                                && occurrence.status == crate::automation::OccurrenceStatus::Running
-                        })
-                    }) {
-                        return false;
-                    }
-                } else if research_full {
+                if admission.research_full {
                     return false;
                 }
                 // Research pool policy: cross-Topic concurrency with intra-Topic FIFO
                 // for standalone persisted Active goals (not scheduled by TodoBatch).
                 // Independent steps inside the same Goal may fan out concurrently.
-                if candidate.project_plan.is_none() && !automation_owned {
+                if candidate.project_plan.is_none() {
                     let candidate_goal = self
                         .store
                         .owning_research_goal(candidate.task_id)
@@ -662,7 +540,6 @@ impl TaskApp {
                                     run.status == "Recovering"
                                         && self.store.is_recovery_candidate(run)
                                 }))
-                                .filter(|run| run.automation_occurrence_id.is_none())
                                 .any(|run| {
                                     let run_goal = self
                                         .store
@@ -718,15 +595,9 @@ impl TaskApp {
             };
             let run = self.store.runs()[index].clone();
             // Queued requests are snapshots. Never execute stale approvals or evidence.
-            let automation_owned_without_occurrence = run.automation_occurrence_id.is_none()
-                && self
-                    .store
-                    .task(run.task_id)
-                    .is_some_and(|task| task.automation_id.is_some());
             let historical_report_regeneration =
                 crate::research::is_historical_report_regeneration(&run);
-            let valid = !automation_owned_without_occurrence
-                && if let Some(request) = self.store.request_for_run(run.id) {
+            let valid = if let Some(request) = self.store.request_for_run(run.id) {
                     self.store.request_plan_signature(request.id).ok().as_ref()
                         == Some(&run.input_signature)
                 } else if let Some(project) = run.project_plan {
@@ -761,17 +632,15 @@ impl TaskApp {
                 self.complete_research_run(id, cx);
                 continue;
             }
-            let now = Self::automation_now();
+            let now = chrono::Utc::now().timestamp();
             if run.deadline_at.is_some_and(|deadline| now >= deadline) {
                 {
                     let run = self.store.run_at_mut(index).unwrap();
                     run.status = "Stale".into();
                     run.ended_at = Some(opencode::timestamp());
-                    run.logs.push(if historical_report_regeneration {
-                        "[automation] Report regeneration exceeded its own time limit before starting; the previous report is preserved."
-                    } else {
-                        "[run] Execution time limit reached before this attempt started."
-                    }.into());
+                    run.logs.push(
+                        "[run] Execution time limit reached before this attempt started.".into(),
+                    );
                 }
                 self.complete_research_run(id, cx);
                 continue;
@@ -833,113 +702,6 @@ impl TaskApp {
                 continue;
             }
             self.store.refresh_queued_browser_control(index);
-            let automation_occurrence = self.store.runs()[index].automation_occurrence_id;
-            let automation_research_kind = self.store.runs()[index].research_kind;
-            let mut reverted_occurrence: Option<(
-                u64,
-                crate::automation::OccurrenceStatus,
-                Option<i64>,
-                Option<i64>,
-                Option<crate::automation::OccurrenceReason>,
-                bool,
-            )> = None;
-            if let Some(occurrence_id) = automation_occurrence {
-                let Some(occurrence) = self.store.occurrence(occurrence_id).cloned() else {
-                    {
-                        let run = self.store.run_at_mut(index).unwrap();
-                        run.status = "Blocked".into();
-                        run.ended_at = Some(opencode::timestamp());
-                        run.logs.push(
-                            "[automation] The occurrence is missing; nothing was started.".into(),
-                        );
-                    }
-                    self.persist_if_changed(true);
-                    self.complete_research_run(id, cx);
-                    continue;
-                };
-                let regeneration = occurrence.status
-                    == crate::automation::OccurrenceStatus::Succeeded
-                    && automation_research_kind == Some(crate::research::ResearchKind::Advise);
-                if !regeneration && occurrence.first_start_expired(now) {
-                    {
-                        let run = self.store.run_at_mut(index).unwrap();
-                        run.status = "Stale".into();
-                        run.ended_at = Some(opencode::timestamp());
-                        run.logs.push("[automation] The queued request exceeded its allowed delay and was skipped.".into());
-                    }
-                    let _ = self.store.occurrence_mut(occurrence_id).map(|value| value.transition(
-                        crate::automation::OccurrenceStatus::Skipped,
-                        Some(crate::automation::OccurrenceReason::new(crate::automation::SkipCode::Expired, "The queued request exceeded its allowed delay before a slot was available.")),
-                    ));
-                    self.persist_if_changed(true);
-                    self.complete_research_run(id, cx);
-                    continue;
-                }
-                if !regeneration
-                    && occurrence
-                        .deadline_at
-                        .is_some_and(|deadline| now >= deadline)
-                {
-                    {
-                        let run = self.store.run_at_mut(index).unwrap();
-                        run.status = "Stale".into();
-                        run.ended_at = Some(opencode::timestamp());
-                        run.logs.push("[automation] The occurrence's total time limit was reached before this step started.".into());
-                    }
-                    let _ = self.store.occurrence_mut(occurrence_id).map(|value| {
-                        value.transition(
-                            crate::automation::OccurrenceStatus::Failed,
-                            Some(crate::automation::OccurrenceReason::new(
-                                crate::automation::SkipCode::Expired,
-                                "The automation's total time limit was reached.",
-                            )),
-                        )
-                    });
-                    self.store
-                        .note_automation_failure(occurrence.automation_id, now);
-                    self.persist_if_changed(true);
-                    self.complete_research_run(id, cx);
-                    continue;
-                }
-                if !regeneration
-                    && occurrence.status != crate::automation::OccurrenceStatus::Running
-                {
-                    let prev_status = occurrence.status;
-                    let prev_started_at = occurrence.actual_started_at;
-                    let prev_deadline_at = occurrence.deadline_at;
-                    let prev_reason = occurrence.reason.clone();
-                    let first_start = occurrence.actual_started_at.is_none();
-                    let mark_error = match self.store.occurrence_mut(occurrence_id) {
-                        Some(value) => value.mark_running(now).err(),
-                        None => None,
-                    };
-                    if let Some(error) = mark_error {
-                        {
-                            let run = self.store.run_at_mut(index).unwrap();
-                            run.status = "Blocked".into();
-                            run.ended_at = Some(opencode::timestamp());
-                            run.logs.push(format!("[automation] {error}"));
-                        }
-                        self.store
-                            .mark_automation_attention(occurrence.automation_id, error.clone());
-                        self.persist_if_changed(true);
-                        self.complete_research_run(id, cx);
-                        continue;
-                    }
-                    if first_start {
-                        self.automation_started
-                            .insert(occurrence_id, std::time::Instant::now());
-                    }
-                    reverted_occurrence = Some((
-                        occurrence_id,
-                        prev_status,
-                        prev_started_at,
-                        prev_deadline_at,
-                        prev_reason,
-                        first_start,
-                    ));
-                }
-            }
             let run = self.store.runs()[index].clone();
             let request = agent_runtime::research_runtime::ResearchRuntime::new(
                 &mut self.active_runs,
@@ -964,25 +726,6 @@ impl TaskApp {
                     stored.started_at.clear();
                     stored.deadline_at = run.deadline_at;
                 }
-                if let Some((
-                    occ_id,
-                    prev_status,
-                    prev_started_at,
-                    prev_deadline_at,
-                    prev_reason,
-                    first_start,
-                )) = reverted_occurrence
-                {
-                    if let Some(occ) = self.store.occurrence_mut(occ_id) {
-                        occ.status = prev_status;
-                        occ.actual_started_at = prev_started_at;
-                        occ.deadline_at = prev_deadline_at;
-                        occ.reason = prev_reason;
-                    }
-                    if first_start {
-                        self.automation_started.remove(&occ_id);
-                    }
-                }
                 self.queued_runs.insert(0, (id, request.files));
                 break;
             }
@@ -1001,9 +744,8 @@ impl TaskApp {
                         had_error: false,
                     });
                     self.toast = format!(
-                        "{} research running · {} automation running · {} queued",
+                        "{} research running · {} queued",
                         self.research_slots_used(),
-                        self.automation_slots_used(),
                         self.queued_runs.len()
                     );
                 }
@@ -1024,7 +766,6 @@ impl TaskApp {
     pub fn cancel_run_id(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.server_research_mode()
             && let Some(run) = self.store.runs().iter().find(|run| run.id == id)
-            && !self.store.run_is_automation_owned(run)
         {
             let command = if run.task_id == 0 || run.planning_owner.is_some() {
                 crate::server_client::ServerCommand::CancelRun { run: run.id }
@@ -1123,6 +864,48 @@ impl TaskApp {
             self.cancel_run_id(id, cx);
         }
     }
+    /// Stop any active, queued, or recovering run whose deadline has passed.
+    pub(crate) fn enforce_active_run_deadlines(&mut self, now: i64, cx: &mut Context<Self>) {
+        let mut ids: Vec<u64> = self.active_runs.iter().map(|run| run.id).collect();
+        ids.extend(self.queued_runs.iter().map(|(id, _)| *id));
+        ids.extend(self.recovery.checks.keys().copied().filter(|id| {
+            self.store
+                .runs()
+                .iter()
+                .find(|run| run.id == *id)
+                .is_some_and(|run| run.status == "Recovering")
+        }));
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let Some(run) = self.store.runs().iter().find(|run| run.id == id).cloned() else {
+                continue;
+            };
+            if !run.deadline_at.is_some_and(|deadline| now >= deadline) {
+                continue;
+            }
+            let stopped_log = "[run] Execution time limit reached; stopping this attempt.";
+            if run.status == "Recovering" || run.status == "Interrupted" {
+                if let Some(value) = self.store.run_mut(id) {
+                    value.status = "Cancelled".into();
+                    value.ended_at = Some(crate::opencode::timestamp());
+                    if !value.logs.iter().any(|line| line.contains("time limit")) {
+                        value.logs.push(stopped_log.into());
+                    }
+                }
+                self.recovery.checks.remove(&id);
+                self.persist_if_changed(true);
+            } else {
+                if let Some(value) = self.store.run_mut(id)
+                    && !value.logs.iter().any(|line| line.contains("time limit"))
+                {
+                    value.logs.push(stopped_log.into());
+                }
+                self.cancel_run_id(id, cx);
+            }
+        }
+    }
+
     pub(crate) fn runtime_pump_active(&self) -> bool {
         self.pumping
     }
@@ -1157,7 +940,7 @@ impl TaskApp {
         self.poll_history_io(cx);
         self.drain_live_deferred_runtime(cx);
         self.finish_live_quit_drain(cx);
-        self.enforce_active_run_deadlines(Self::automation_now(), cx);
+        self.enforce_active_run_deadlines(chrono::Utc::now().timestamp(), cx);
         self.poll_research_io(cx);
         self.poll_planning_attachments(cx);
         self.poll_material_jobs(cx);
@@ -1235,9 +1018,6 @@ impl TaskApp {
         self.dispatch_runs(cx);
         self.poll_report_publishing(cx);
         self.poll_notifications(cx);
-        if !self.automation_timer_armed {
-            self.poll_automations(cx);
-        }
         if self.queued_runs.iter().any(|(id, _)| {
             self.store
                 .runs()

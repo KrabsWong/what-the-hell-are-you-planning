@@ -9,13 +9,12 @@
 use std::collections::BTreeMap;
 
 use crate::app::{Scope, TaskApp};
-use crate::automation_views::AutomationDraft;
 use crate::draft_exit::{
     ComposerDraft, DecisionOutcome, DecisionSurface, DraftSurface, ExitDecision, ExitTarget,
     PendingExit, SaveOutcome, TaskEditValues,
 };
 use crate::navigation_context::{
-    CreationMode, NavigationTarget, Origin, PeriodUnder, RecentSurface, ScrollState,
+    CreationMode, NavigationTarget, Origin, RecentSurface, ScrollState,
 };
 use crate::settings_views::SettingsTab;
 use gpui_kit::*;
@@ -35,11 +34,6 @@ pub(crate) struct PendingSavedExit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PendingSavedExitForm {
-    Automation {
-        input: crate::domain_command::AutomationDraftInput,
-        subject: Option<u64>,
-        epoch: u64,
-    },
     Task {
         task: u64,
         instance: Option<crate::live_save_app::TaskEditorInstance>,
@@ -63,8 +57,6 @@ pub(crate) struct NavigationState {
     pub task_list_scroll: UniformListScrollHandle,
     /// Topic goal list scroll.
     pub topic_scroll: ScrollHandle,
-    /// Whole-form snapshot captured when the automation wizard opened.
-    pub automation_baseline: Option<AutomationDraft>,
     /// Task-editor values captured when the editor opened. Comparing against
     /// this baseline avoids treating unrelated runtime changes as user dirt.
     pub task_edit_baseline: Option<(u64, TaskEditValues)>,
@@ -82,8 +74,6 @@ pub(crate) struct NavigationState {
     pub pending_saved_exit: Option<PendingSavedExit>,
     /// Column/save command token handed to the next live command submission.
     pub pending_exit_token: Option<u64>,
-    /// Standalone automation Save completion handed to the next command.
-    pub pending_automation_save: Option<crate::live_save_app::AutomationSaveReceipt>,
     next_exit_token: u64,
     /// Selected run while the visible page is not the typed result page (for
     /// example a planning attempt reviewed from Settings). S4 replaces this
@@ -100,7 +90,6 @@ impl NavigationState {
             recent_surfaces: BTreeMap::new(),
             task_list_scroll: UniformListScrollHandle::new(),
             topic_scroll: ScrollHandle::new(),
-            automation_baseline: None,
             task_edit_baseline: None,
             planning_baseline: String::new(),
             composer: None,
@@ -109,7 +98,6 @@ impl NavigationState {
             after_save_target: None,
             pending_saved_exit: None,
             pending_exit_token: None,
-            pending_automation_save: None,
             next_exit_token: 1,
             selected_attempt: None,
             settings_section: crate::navigation_route::SettingsSection::General,
@@ -144,36 +132,6 @@ impl TaskApp {
     /// Snapshot the current page for a later Back. Only user drill-down handlers
     /// call this.
     pub(crate) fn capture_origin(&self) -> Origin {
-        if let Some(occurrence_id) = self.period_overlay()
-            && let Some(occurrence) = self.store.occurrence(occurrence_id)
-        {
-            let under = if self.scope() == Scope::AutomationRuns {
-                PeriodUnder::Results {
-                    filter: self.automation_ui.result_filter,
-                    history_limit: self.automation_ui.history_limit,
-                    scroll: ScrollState {
-                        x: self.automation_ui.scroll.offset().x.as_f32(),
-                        y: pixels_y(&self.automation_ui.scroll),
-                    },
-                }
-            } else {
-                PeriodUnder::Detail {
-                    scroll: ScrollState {
-                        x: self.automation_ui.scroll.offset().x.as_f32(),
-                        y: pixels_y(&self.automation_ui.scroll),
-                    },
-                }
-            };
-            return Origin::AutomationPeriod {
-                automation: occurrence.automation_id,
-                occurrence: occurrence_id,
-                under,
-                dialog_scroll: ScrollState {
-                    x: self.automation_ui.dialog_scroll.offset().x.as_f32(),
-                    y: pixels_y(&self.automation_ui.dialog_scroll),
-                },
-            };
-        }
         if let Some(task) = self.task_result_context()
             && let Some(run) = self.selected_run()
         {
@@ -188,18 +146,6 @@ impl TaskApp {
                 },
             };
         }
-        if self.scope() == Scope::Automations
-            && self.settings_overlay()
-            && let Some(id) = self.automation_ui.selected
-        {
-            return Origin::AutomationSettings {
-                automation: id,
-                settings_scroll: ScrollState {
-                    x: self.automation_ui.settings_scroll.offset().x.as_f32(),
-                    y: pixels_y(&self.automation_ui.settings_scroll),
-                },
-            };
-        }
         match &self.scope() {
             Scope::Topic(topic) => Origin::ResearchTopic {
                 topic: *topic,
@@ -208,34 +154,11 @@ impl TaskApp {
                     y: pixels_y(&self.navigation.topic_scroll),
                 },
             },
-            Scope::Automations if self.automation_ui.selected.is_some() => {
-                Origin::AutomationDetail {
-                    automation: self.automation_ui.selected.unwrap(),
-                    scroll: ScrollState {
-                        x: self.automation_ui.scroll.offset().x.as_f32(),
-                        y: pixels_y(&self.automation_ui.scroll),
-                    },
-                }
-            }
-            Scope::AutomationRuns => Origin::AutomationResults {
-                filter: self.automation_ui.result_filter,
-                history_limit: self.automation_ui.history_limit,
-                scroll: ScrollState {
-                    x: self.automation_ui.scroll.offset().x.as_f32(),
-                    y: pixels_y(&self.automation_ui.scroll),
-                },
-            },
             Scope::Settings => Origin::SettingsPage {
                 tab: settings_index(self.settings_tab()),
                 scroll: ScrollState {
                     x: self.settings_scroll.offset().x.as_f32(),
                     y: pixels_y(&self.settings_scroll),
-                },
-            },
-            Scope::Automations => Origin::AutomationList {
-                scroll: ScrollState {
-                    x: self.automation_ui.scroll.offset().x.as_f32(),
-                    y: pixels_y(&self.automation_ui.scroll),
                 },
             },
             scope => Origin::ResearchList {
@@ -304,22 +227,6 @@ impl TaskApp {
                 }
             }
             NavigationTarget::SettingsPage => self.navigate(Scope::Settings, w, cx),
-            NavigationTarget::AutomationList => self.open_automations(w, cx),
-            NavigationTarget::AutomationResults => self.navigate(Scope::AutomationRuns, w, cx),
-            NavigationTarget::AutomationDetail(automation) => {
-                self.open_automation(automation, w, cx)
-            }
-            NavigationTarget::AutomationSettings(automation) => {
-                self.open_automation(automation, w, cx);
-                self.open_automation_settings(w, cx);
-            }
-            NavigationTarget::AutomationPeriod {
-                automation,
-                occurrence,
-            } => {
-                self.open_automation(automation, w, cx);
-                self.open_occurrence_result(occurrence, w, cx);
-            }
             NavigationTarget::Recent { task, surface } => self.open_recent(task, surface, w, cx),
         }
     }
@@ -359,10 +266,6 @@ impl TaskApp {
         self.open_task(task, w, cx);
     }
 
-    pub(crate) fn set_automation_baseline(&mut self, cx: &App) {
-        self.navigation.automation_baseline = Some(self.automation_ui.form_draft(cx));
-    }
-
     /// Capture the editor's initial values, including project/stage, so
     /// only user edits (not unrelated runtime changes) make it dirty.
     pub(crate) fn begin_task_edit_baseline(&mut self, cx: &App) {
@@ -396,25 +299,6 @@ impl TaskApp {
                 .is_none_or(|stored| crate::draft_exit::task_edit_dirty(stored, &current))
             {
                 return Some(DraftSurface::TaskEdit { task: draft.id });
-            }
-        }
-        if self.automation_ui.creating {
-            let current = self.automation_ui.form_draft(cx);
-            let dirty = self.navigation.automation_baseline.as_ref().map_or_else(
-                || {
-                    self.automation_ui.editing.is_some()
-                        || self.automation_ui.step > 1
-                        || self.automation_ui.plan.is_some()
-                        || !current.name.trim().is_empty()
-                        || !current.objective.trim().is_empty()
-                        || !current.expected.trim().is_empty()
-                },
-                |baseline| crate::draft_exit::automation_draft_dirty(baseline, &current),
-            );
-            if dirty {
-                return Some(DraftSurface::AutomationWizard {
-                    editing: self.automation_ui.editing,
-                });
             }
         }
         if self.planning_destination.is_some() || self.planning_destination_error.is_some() {
@@ -451,7 +335,6 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         if self.navigation.pending_exit.is_some() {
             return false;
         }
@@ -627,34 +510,6 @@ impl TaskApp {
                     | TaskSaveOutcome::Rejected(message) => SaveOutcome::Rejected(message),
                 }
             }
-            DecisionSurface::AutomationWizard { .. } => {
-                match self.save_automation_draft_outcome(cx) {
-                    crate::automation_views::AutomationSaveOutcome::Saved => SaveOutcome::Saved,
-                    crate::automation_views::AutomationSaveOutcome::Saving {
-                        input,
-                        subject,
-                        form_epoch,
-                    } => {
-                        self.navigation.pending_saved_exit = Some(PendingSavedExit {
-                            surface: pending.surface.clone(),
-                            target: pending.target.clone(),
-                            from_search: pending.from_search,
-                            token: exit_token.unwrap_or(0),
-                            durable: false,
-                            closed_by_completion: false,
-                            form: PendingSavedExitForm::Automation {
-                                input,
-                                subject,
-                                epoch: form_epoch,
-                            },
-                        });
-                        SaveOutcome::Pending("Saving… leaving after the draft is durable.".into())
-                    }
-                    crate::automation_views::AutomationSaveOutcome::Rejected(message) => {
-                        SaveOutcome::Rejected(message)
-                    }
-                }
-            }
             DecisionSurface::PlanningRequest => {
                 let Some(mode) = self.planning_destination else {
                     return SaveOutcome::Rejected(
@@ -717,13 +572,6 @@ impl TaskApp {
                 self.error.clear();
                 w.focus(&self.focus, cx);
             }
-            DecisionSurface::AutomationWizard { .. } => {
-                self.automation_ui.creating = false;
-                self.automation_ui.planning_automation = None;
-                self.automation_ui.planning_run = None;
-                self.navigation.automation_baseline = None;
-                self.automation_ui.feedback = None;
-            }
             DecisionSurface::PlanningRequest => {
                 let opener = self.planning_opener_focus.take();
                 if self.planning_destination.is_some() {
@@ -775,18 +623,6 @@ impl TaskApp {
                 self.record_origin();
                 self.open_recent(task, surface, w, cx);
             }
-            ExitTarget::CancelWizard { editing } => {
-                self.automation_ui.creating = false;
-                self.automation_ui.planning_automation = None;
-                self.automation_ui.planning_run = None;
-                self.navigation.automation_baseline = None;
-                self.automation_ui.feedback = None;
-                if let Some(id) = editing {
-                    self.open_automation(id, w, cx);
-                } else {
-                    self.open_automations(w, cx);
-                }
-            }
             ExitTarget::CancelPlanning => self.cancel_planning(w, cx),
             ExitTarget::Dismiss(surface) => self.dismiss_surface(surface, w, cx),
         }
@@ -809,10 +645,9 @@ impl TaskApp {
                 w.focus(&self.focus, cx);
             }
             D::PlanningComposer => self.cancel_planning(w, cx),
-            D::PlanningAttempt => self.close_planning_attempt(w, cx),
-            D::TaskResult => self.close_occurrence_result(w, cx),
-            D::AutomationSettings => self.close_automation_settings(w, cx),
-            D::AutomationPeriod => self.close_occurrence_result(w, cx),
+            D::PlanningAttempt => {
+                let _ = self.close_planning_attempt_overlay();
+            }
             D::ProjectRename => {
                 self.project_rename = None;
                 self.restore_dialog_opener(w, cx);
@@ -936,21 +771,6 @@ impl TaskApp {
             return false;
         }
         let same_form = match &ack.form {
-            PendingSavedExitForm::Automation {
-                input,
-                subject,
-                epoch,
-            } => {
-                let input_matches = self.automation_ui.creating
-                    && self.automation_ui.form_epoch == *epoch
-                    && self
-                        .automation_draft_input(cx)
-                        .ok()
-                        .as_ref()
-                        .is_some_and(|current| current == input);
-                let subject_exists = subject.is_none_or(|id| self.store.automation(id).is_some());
-                input_matches && subject_exists
-            }
             PendingSavedExitForm::Task {
                 task: _,
                 instance,
@@ -1087,16 +907,6 @@ impl TaskApp {
         self.request_exit(ExitTarget::CancelPlanning, w, cx);
     }
 
-    pub(crate) fn request_cancel_wizard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.request_exit(
-            ExitTarget::CancelWizard {
-                editing: self.automation_ui.editing,
-            },
-            w,
-            cx,
-        );
-    }
-
     pub(crate) fn request_cancel_task_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.request_exit(
             ExitTarget::Dismiss(crate::navigation_context::DismissibleSurface::TaskEditor),
@@ -1132,10 +942,6 @@ impl TaskApp {
                 ExitTarget::Dismiss(D::TaskEditor)
             } else if self.planning_attempt_overlay().is_some() {
                 ExitTarget::Dismiss(D::PlanningAttempt)
-            } else if self.period_overlay().is_some() {
-                ExitTarget::Dismiss(D::TaskResult)
-            } else if self.settings_overlay() {
-                ExitTarget::Dismiss(D::AutomationSettings)
             } else if self.project_rename.is_some() {
                 ExitTarget::Dismiss(D::ProjectRename)
             } else if self.topic_editor.is_some() {

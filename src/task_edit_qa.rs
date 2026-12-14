@@ -45,7 +45,6 @@ pub fn run() {
     pending_batch_rejects_stage(&root);
     scoped_undo_with_unrelated_work(&root);
     scoped_undo_blocks_on_relevant_run(&root);
-    automation_barrier_keeps_scoped_undo(&root);
     mixed_legacy_scoped_order(&root);
     println!("Task edit QA passed · {}", root.display());
 }
@@ -827,7 +826,6 @@ fn material_add_remove_undo_ui(root: &Path) {
             research_kind: None,
             sources: vec![],
             input_signature: String::new(),
-            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -1931,43 +1929,6 @@ fn scoped_undo_blocks_on_relevant_run(root: &Path) {
         assert_eq!(app.store.task(goal).unwrap().title, "Before relevant run");
         assert_eq!(app.undo.len(), 1, "conflicting scoped entry is retained");
         assert!(app.error.contains("Stop or finish work"));
-    })
-    .unwrap();
-    cx.update_window(handle, |_, w, _| w.remove_window())
-        .unwrap();
-}
-
-fn automation_barrier_keeps_scoped_undo(root: &Path) {
-    let directory = root.join("automation-barrier");
-    std::fs::create_dir_all(&directory).unwrap();
-    let (store, goal, _) = workspace(&directory);
-    let path = directory.join("workspace.sqlite3");
-    Storage::new(path.clone()).save(&store).unwrap();
-    let (mut cx, handle, app) = with_app(store, &path, |app, w, cx| {
-        begin_editor(app, goal, w, cx);
-        set_title(app, "Survives automation", w, cx);
-    });
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |app, cx| {
-            assert!(!app.request_save_draft(w, cx));
-        });
-        w.render_frame(cx);
-        w.click("research-save-impact-confirm", cx);
-        w.render_frame(cx);
-    })
-    .unwrap();
-    cx.update_window(handle, |_, w, cx| {
-        app.update(cx, |app, cx| {
-            app.invalidate_undo_for_automation();
-            assert_eq!(
-                app.undo.len(),
-                1,
-                "scoped entry is unaffected by automation"
-            );
-            app.undo_change(w, cx);
-        });
-        let app = app.read(cx);
-        assert_eq!(app.store.task(goal).unwrap().title, "Branched research");
     })
     .unwrap();
     cx.update_window(handle, |_, w, _| w.remove_window())

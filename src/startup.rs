@@ -63,7 +63,6 @@ impl TaskApp {
         if self.startup.workspace_pending.is_some() {
             return;
         }
-        self.cancel_automation_timer();
         self.workspace_required = true;
         self.startup.required = true;
         self.storage_error.clear();
@@ -83,7 +82,7 @@ impl TaskApp {
                 let storage =
                     crate::persistence::Storage::new(destination.join("workspace.sqlite3"));
                 let lock = storage.acquire_lock()?;
-                report("Loading managed Research and local Automations…");
+                report("Loading managed Research…");
                 let (session, store) =
                     crate::server_client::ServerSession::open_with_bootstrap_timeout(
                         config,
@@ -245,7 +244,6 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) {
         // An old workspace's clock must never dispatch into the new store.
-        self.cancel_automation_timer();
         self.workspace_required = true;
         self.startup.required = true;
         self.storage_error.clear();
@@ -522,7 +520,7 @@ impl TaskApp {
                         ),
                 )
                 .child(label(
-                    "Ordinary Research runs, storage and publishing are managed by the central server. Automations stay on this Mac.",
+                    "Research runs, storage and publishing are managed by the central server.",
                     cx,
                 ))
                 .child(label(

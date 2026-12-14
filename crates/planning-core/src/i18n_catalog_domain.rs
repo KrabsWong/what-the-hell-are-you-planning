@@ -72,20 +72,12 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "较新的评论已更改此对话。撤销会移除错误的评论。",
     ),
     (
-        "A planning run cannot carry an automation period link.",
-        "规划运行不能携带自动化时段链接。",
-    ),
-    (
         "A prerequisite result failed to load. Open it to retry.",
         "前置结果加载失败，请打开对应步骤重试。",
     ),
     (
         "A previous save is still waiting for its durable receipt. Its changes stay in the workspace and retry automatically.",
         "上一次保存仍在等待持久化回执。更改已保留在工作区中，并会自动重试。",
-    ),
-    (
-        "A previous stop could not be saved; automation recovery stays paused.",
-        "上一次停止未能保存；自动化恢复仍暂停。",
     ),
     (
         "A previous stop was requested · retry save to keep it from restarting",
@@ -121,22 +113,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "A run from this action is no longer available.",
         "此操作对应的运行已不可用。",
-    ),
-    (
-        "A run or automation period changed for this goal after the comment was prepared.",
-        "准备评论后，此目标的运行或自动化时段发生了变化。",
-    ),
-    (
-        "A run or automation period changed for this goal after the edit was prepared.",
-        "准备编辑后，此目标的运行或自动化时段发生了变化。",
-    ),
-    (
-        "A run or automation period changed for this goal after the edit. Undo would overwrite runtime history.",
-        "编辑后，此目标的运行或自动化时段发生了变化。撤销会覆盖运行历史。",
-    ),
-    (
-        "A run or automation period changed for this goal after the material was prepared.",
-        "准备资料后，此目标的运行或自动化时段发生了变化。",
     ),
     (
         "A run's research context changed after this action. Undo would overwrite newer context.",
@@ -178,20 +154,8 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "所有步骤均有最新的已完成结果。",
     ),
     (
-        "An automation-owned run must name its period.",
-        "自动化所有的运行必须指定其时段。",
-    ),
-    (
-        "An automation-owned step cannot use ordinary dispatch.",
-        "自动化所有的步骤不能使用普通调度。",
-    ),
-    (
         "An ordinary edit may not decrease the workspace identifier sequence.",
         "普通编辑不能减小工作区标识符序列。",
-    ),
-    (
-        "An ordinary regeneration cannot carry an automation period link.",
-        "普通重新生成不能携带自动化时段链接。",
     ),
     ("Analysis", "分析"),
     (
@@ -314,34 +278,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "Automatic retry is queued after a failure; waiting for the retry delay or an execution slot.",
         "失败后已排队自动重试；正在等待重试延迟或执行名额。",
     ),
-    (
-        "Automation lifecycle changes are saved as a separate operation.",
-        "自动化生命周期更改会作为单独操作保存。",
-    ),
-    ("Automation not found.", "未找到自动化。"),
-    (
-        "Automation period changes are saved as a separate operation.",
-        "自动化时段更改会作为单独操作保存。",
-    ),
-    ("Automation period not found.", "未找到自动化时段。"),
-    (
-        "Automation recovery is paused until the stop-intent file is resolved.",
-        "在停止意图文件处理完成前，自动化恢复已暂停。",
-    ),
-    (
-        "Automation recovery paused · resolve the stop-intent file before retrying",
-        "自动化恢复已暂停 · 重试前请处理停止意图文件",
-    ),
-    ("Automation saved locally", "自动化已保存到本地"),
-    (
-        "Automation steps are archived with their automation.",
-        "自动化步骤会随自动化一起归档。",
-    ),
-    (
-        "Automation topics cannot be published from Research.",
-        "自动化主题无法从 Research 发布。",
-    ),
-    ("Automations", "自动化"),
     ("Awaiting approval", "等待批准"),
     ("Awaiting planning", "等待规划"),
     ("Awaiting understanding", "等待理解"),
@@ -693,10 +629,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Finished with failures", "已完成但有失败项"),
     ("French", "法语"),
-    (
-        "Future triggers stopped; a running period can finish.",
-        "后续触发已停止；运行中的时段可以完成。",
-    ),
     ("Generate the research plan first.", "请先生成研究计划。"),
     (
         "Generate the research understanding for the current request first.",
@@ -824,10 +756,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ("Log cleanup preview", "日志清理预览"),
     ("Logged in", "已登录"),
     ("Low", "低"),
-    (
-        "Manual automation runs are not an ordinary edit.",
-        "手动运行自动化不属于普通编辑。",
-    ),
     ("Match request", "匹配请求"),
     ("Material removed", "资料已移除"),
     (
@@ -884,10 +812,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("No run identifier is available.", "没有可用的运行标识符。"),
     ("No run identifiers remain.", "没有可用的运行标识符。"),
-    (
-        "No runnable step remains for this automation period.",
-        "此自动化时段没有可运行的步骤。",
-    ),
     ("No steps planned yet.", "尚未规划任何步骤。"),
     ("None stated", "未说明"),
     ("Not a research goal.", "不是研究目标。"),
@@ -988,7 +912,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Page request failed", "页面请求失败"),
     ("Page verification stopped.", "页面验证已停止。"),
-    ("Partial period reports", "部分时段报告"),
     ("Pause after task", "任务后暂停"),
     ("Paused", "已暂停"),
     (
@@ -1000,7 +923,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "Pending dispatch discarded. Review the current research request or report and start again.",
         "待处理调度已丢弃。请查看当前研究请求或报告，然后重新开始。",
     ),
-    ("Period result · {}", "时段结果 · {}"),
     (
         "Permanently delete archived research?",
         "永久删除归档研究？",
@@ -1375,10 +1297,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "已保存的最终报告内容未加载。请重新打开工作区后重试。",
     ),
     (
-        "Saved. The automation remains paused.",
-        "已保存。自动化仍保持暂停。",
-    ),
-    (
         "Saved. The enabled version remains approved.",
         "已保存。已启用版本仍保持批准状态。",
     ),
@@ -1450,10 +1368,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "已请求停止 · 仍有 {} 个任务在收尾 · 已保存结果保留",
     ),
     ("Stop topic queue", "停止主题队列"),
-    (
-        "Stopped. The cancellation is saved and this period will not restart.",
-        "已停止。取消已保存，此时段不会重新启动。",
-    ),
     ("Stopping", "正在停止"),
     (
         "Stopping a run is not an ordinary edit.",
@@ -1504,62 +1418,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "The attachment storage location is unavailable.",
         "附件存储位置不可用。",
     ),
-    (
-        "The automation changed after this draft was prepared.",
-        "准备此草稿后，自动化发生了变化。",
-    ),
-    (
-        "The automation changed while waiting to save; copy it again from the current state.",
-        "等待保存时自动化发生了变化；请从当前状态重新复制。",
-    ),
-    ("The automation is already archived.", "该自动化已归档。"),
-    ("The automation is already enabled.", "该自动化已启用。"),
-    ("The automation is already paused.", "该自动化已暂停。"),
-    (
-        "The automation lifecycle changed after this enable was prepared.",
-        "准备此启用操作后，自动化生命周期发生了变化。",
-    ),
-    (
-        "The automation period already ended.",
-        "该自动化时段已结束。",
-    ),
-    (
-        "The automation period changed after this retry was prepared.",
-        "准备此重试后，自动化时段发生了变化。",
-    ),
-    (
-        "The automation period for this report is no longer available.",
-        "此报告对应的自动化时段已不可用。",
-    ),
-    (
-        "The automation period has expired and will not dispatch.",
-        "该自动化时段已过期，不会进行调度。",
-    ),
-    (
-        "The automation period is no longer available.",
-        "该自动化时段已不可用。",
-    ),
-    (
-        "The automation period is still checking a previous session.",
-        "该自动化时段仍在检查先前的会话。",
-    ),
-    (
-        "The automation period ownership is missing or ambiguous.",
-        "自动化时段的归属缺失或存在歧义。",
-    ),
-    (
-        "The automation request changed. Review its current understanding.",
-        "自动化请求已变化。请查看其当前理解。",
-    ),
-    (
-        "The automation text changed after this historical request was captured. Use Replan to generate and review a plan for the edited objective.",
-        "捕获此历史请求后，自动化文本发生了变化。请使用“重新规划”为编辑后的目标生成并审核计划。",
-    ),
-    (
-        "The automation text no longer matches the reviewed plan. Use Replan to generate and review a new plan.",
-        "自动化文本已与已审核计划不符。请使用“重新规划”生成并审核新计划。",
-    ),
-    ("The automation was removed.", "该自动化已移除。"),
     (
         "The cancellation intent retirement failed and will retry: {reason}",
         "取消意图的收尾失败，将重试：{reason}",
@@ -1619,28 +1477,12 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "已提交运行不是未启动的排队意图。",
     ),
     (
-        "The committed run is not linked to this automation period.",
-        "已提交运行未关联到此时段。",
-    ),
-    (
-        "The committed run is not the next eligible step of its period.",
-        "已提交运行不是其时段中下一个符合条件的步骤。",
-    ),
-    (
         "The committed run is older than the allowed start delay.",
         "已提交运行已超过允许的开始延迟。",
     ),
     (
         "The committed run's materials are unavailable: {error}",
         "已提交运行的资料不可用：{error}",
-    ),
-    (
-        "The committed run's task belongs to another automation period.",
-        "已提交运行的任务属于另一个自动化时段。",
-    ),
-    (
-        "The committed run's task belongs to another automation.",
-        "已提交运行的任务属于另一个自动化。",
     ),
     (
         "The committed run's task has no goal.",
@@ -1651,28 +1493,12 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "已提交运行的任务缺失。",
     ),
     (
-        "The dispatch changed while waiting to save; prepare it again from the current period.",
-        "等待保存时调度发生了变化；请从当前时段重新准备。",
-    ),
-    (
-        "The dispatch run does not belong to the selected automation period.",
-        "调度运行不属于所选自动化时段。",
-    ),
-    (
         "The dispatch run has an inconsistent queued lifecycle.",
         "调度运行的排队生命周期不一致。",
     ),
     (
         "The dispatch source changed while waiting to save; rebuild it from the current source.",
         "等待保存时调度来源发生了变化；请从当前来源重建。",
-    ),
-    (
-        "The dispatch task belongs to another automation period.",
-        "调度任务属于另一个自动化时段。",
-    ),
-    (
-        "The dispatch task belongs to another automation.",
-        "调度任务属于另一个自动化。",
     ),
     (
         "The dispatch task has no research owner.",
@@ -1849,10 +1675,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "新建主题现已包含工作。撤销不会移除它。",
     ),
     (
-        "The ordinary dispatch target has ambiguous automation ownership.",
-        "普通调度目标的自动化归属不明确。",
-    ),
-    (
         "The ordinary research step is waiting or blocked.",
         "普通研究步骤正在等待或已阻塞。",
     ),
@@ -1860,10 +1682,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "The owning goal is no longer available.",
         "所属目标已不可用。",
-    ),
-    (
-        "The period has ended; a background session from this step is still shutting down. It cannot extend the period.",
-        "时段已结束；此步骤的后台会话仍在关闭。它无法延长该时段。",
     ),
     (
         "The persistence worker is still unavailable; the exact dispatch intent is retained: {error}",
@@ -1912,16 +1730,8 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "公开站点 URL 必须使用 HTTPS。",
     ),
     (
-        "The regeneration run does not belong to this automation period.",
-        "重新生成运行不属于此自动化时段。",
-    ),
-    (
         "The regeneration run does not match its report source.",
         "重新生成运行与其报告来源不匹配。",
-    ),
-    (
-        "The regeneration task belongs to another automation period.",
-        "重新生成任务属于另一个自动化时段。",
     ),
     (
         "The regeneration task has no goal.",
@@ -2043,10 +1853,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "The reviewed plan is bound to a revision that does not carry its expected result. Use Replan to review a current plan.",
         "已审核计划绑定的版本不包含预期结果。请使用“重新规划”审核当前计划。",
-    ),
-    (
-        "The reviewed plan's project is no longer valid for this automation. Use Replan to review a current plan.",
-        "已审核计划的项目对此自动化已不再有效。请使用“重新规划”审核当前计划。",
     ),
     (
         "The reviewed plan's request history is missing. Use Replan to generate and review a current plan.",
@@ -2192,18 +1998,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "此次尝试在完成前已停止。请检查先前的会话，然后重试此步骤。",
     ),
     (
-        "This automation period is checking a previous session; confirm recovery before dispatching.",
-        "此自动化时段正在检查先前的会话；请在调度前确认恢复。",
-    ),
-    (
-        "This automation period is not active for the committed run.",
-        "此自动化时段对已提交运行不再活动。",
-    ),
-    (
-        "This edit would change protected automation, run, approval or history state.",
-        "此编辑会更改受保护的自动化、运行、批准或历史状态。",
-    ),
-    (
         "This field changed after the edit was prepared. Review the current value before applying.",
         "准备此编辑后该字段发生了变化。应用前请查看当前值。",
     ),
@@ -2238,10 +2032,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "This ordinary research step is not open for another attempt.",
         "此普通研究步骤不允许再次尝试。",
-    ),
-    (
-        "This planning request is no longer the automation's current revision.",
-        "此规划请求不再是自动化的当前版本。",
     ),
     (
         "This report has evidence gaps. Read the limitations and unverified items in the body before relying on its conclusions.",
@@ -2286,10 +2076,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "This step is already running or queued.",
         "此步骤已在运行或排队中。",
-    ),
-    (
-        "This step is not the next eligible step of its automation period.",
-        "此步骤不是其自动化时段中下一个符合条件的步骤。",
     ),
     (
         "This step needs attention. Open it to review the attempt.",
@@ -2438,22 +2224,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
         "[archive] 已请求停止；排队及后续工作已禁用。",
     ),
     (
-        "[automation] Cancelled before starting because its request was replaced, paused or archived.",
-        "[automation] 请求已被替换、暂停或归档，启动前已取消。",
-    ),
-    (
-        "[automation] Report regeneration for occurrence {} keeps its approved snapshot and time window",
-        "[automation] 时段 {} 的报告重新生成保留其已批准快照和时间窗口",
-    ),
-    (
-        "[automation] Stop requested before restart; the period was not replayed.",
-        "[automation] 重启前已请求停止；此时段未重放。",
-    ),
-    (
-        "[automation] User retried this period without resuming the unconfirmed previous session; no prior work was replayed.",
-        "[automation] 用户未恢复未确认的先前会话就重试了此时段；未重放任何先前工作。",
-    ),
-    (
         "[browser-handoff] Browser control remains with the user; continue research without browser access.",
         "[browser-handoff] 浏览器控制权仍由用户掌握；请在无浏览器访问权限的情况下继续研究。",
     ),
@@ -2524,10 +2294,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ("{count} {}", "{count} {}"),
     ("{message} · Undo is available", "{message} · 可用撤销"),
     ("{message} · {}", "{message} · {}"),
-    (
-        "{occurrences} period(s), {:.1} KB of detailed logs.",
-        "{occurrences} 个时段，{:.1} KB 详细日志。",
-    ),
     (
         "{owner_label} / {step_label}",
         "{owner_label} / {step_label}",
@@ -2622,10 +2388,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Completion notifications", "完成通知"),
     (
-        "Confirm the current research understanding and generate a plan before enabling this automation.",
-        "启用此自动化前，请先确认当前研究理解并生成计划。",
-    ),
-    (
         "Confirm the previous session before starting a duplicate run.",
         "启动重复运行前，请先确认先前的会话。",
     ),
@@ -2645,10 +2407,6 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Converting workspace paths…", "正在转换工作区路径…"),
     ("Copy report link", "复制报告链接"),
-    (
-        "Copying an automation creates a new identity and is not undoable.",
-        "复制自动化会创建新标识，且无法撤销。",
-    ),
     ("App updates", "应用更新"),
     ("Automatic update checks disabled", "自动更新检查已关闭"),
     ("Automatic update checks enabled", "自动更新检查已开启"),
@@ -2661,25 +2419,16 @@ pub static DOMAIN_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Missing topic", "缺少主题"),
     ("Plan", "计划"),
-    ("Notify when this automation finishes", "此自动化完成时通知"),
     ("Pushing to GitHub", "正在推送到 GitHub"),
     (
         "Sends a short completion summary to the configured channel. Global completion notifications must also be enabled in Settings > Publishing.",
         "向指定渠道发送简短的完成摘要。还需在 Settings > Publishing 中开启全局完成通知。",
-    ),
-    (
-        "The preference applies to future completed periods.",
-        "此偏好适用于之后完成的时段。",
     ),
     ("GitHub sync enabled", "GitHub 同步已开启"),
     ("GitHub sync disabled", "GitHub 同步已关闭"),
     (
         "Saving… GitHub sync preference.",
         "正在保存…GitHub 同步偏好。",
-    ),
-    (
-        "Publishes this automation's final report to the configured repository. Automatic publishing and a repository must also be enabled in Settings > Publishing.",
-        "将此自动化的最终报告发布到配置的仓库。还需在 Settings > Publishing 中开启自动发布并配置仓库。",
     ),
     ("Update to v{}", "更新至 v{}"),
     (

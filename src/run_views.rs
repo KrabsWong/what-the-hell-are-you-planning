@@ -264,7 +264,6 @@ impl TaskApp {
     fn run_content(&self, run: &AgentRun, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let result_presentation = crate::result_presentation::present_run(&self.store, run);
-        let automation_owned = run.automation_occurrence_id.is_some();
         let active = self.active_runs.iter().any(|a| a.id == run.id)
             || self.queued_runs.iter().any(|(id, _)| *id == run.id);
         let admission_pending = self.has_inflight_admission(run.id)
@@ -280,7 +279,6 @@ impl TaskApp {
             || admission_pending
             || run.status == "Recovering"
             || (self.server_research_mode()
-                && !automation_owned
                 && matches!(run.status.as_str(), "Queued" | "Running" | "Cancelling"));
         // Recovered OpenCode sessions have no local worker/queue entry, but still
         // need the same progress outline as runs launched by this app instance.
@@ -364,8 +362,6 @@ impl TaskApp {
         };
         let headline = if run.status == "Queued" && run.auto_retry_attempt > 0 {
             "Waiting to retry"
-        } else if run.status == "Queued" && automation_owned {
-            "Waiting for an automation slot"
         } else {
             headline
         };
@@ -426,17 +422,7 @@ impl TaskApp {
                     "Queued behind: {}. Starts automatically when this resource is free.",
                     conflicts.join("; ")
                 )
-            } else if automation_owned
-                && self.automation_slots_used() >= self.store.automation_concurrency_limit()
-            {
-                format!(
-                    "All {} automation slots are busy. This period is queued and will start automatically when an automation slot is free; research tasks continue independently.",
-                    self.store.automation_concurrency_limit()
-                )
-            } else if automation_owned {
-                "Waiting for this automation's previous period to finish. Research tasks are not affected.".into()
-            } else if !automation_owned
-                && self.research_slots_used() >= self.store.concurrency_limit()
+            } else if self.research_slots_used() >= self.store.concurrency_limit()
             {
                 format!(
                     "All {} research execution slots are busy. This task is queued and will start automatically when a research slot is free.",
@@ -476,7 +462,7 @@ impl TaskApp {
         let is_final_report = run.research_kind == Some(ResearchKind::Advise)
             && run.status == "Succeeded"
             && !self.store.task_is_archived(run.task_id);
-        let result_topic_info = (!planning && run.automation_occurrence_id.is_none())
+        let result_topic_info = (!planning)
             .then(|| {
                 self.store
                     .task_topic(run.task_id)
@@ -566,22 +552,14 @@ impl TaskApp {
             // for a live goal-owned run even though this client never added the
             // goal to its local sequence set.
             let can_pause_after_step = run_goal.is_some_and(|goal| {
-                self.research_sequences.contains(&goal)
-                    || (self.server_research_mode()
-                        && self.store.task(goal).is_some_and(|task| {
-                            !self.store.task_is_automation_owned(task)
-                        }))
+                self.research_sequences.contains(&goal) || self.server_research_mode()
             });
             if can_pause_after_step {
                 actions = actions.child(
                     quiet_button("pause-research", "Pause after this step").on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(goal) = run_goal {
-                                if this.server_research_mode()
-                                    && this.store.task(goal).is_some_and(|task| {
-                                        !this.store.task_is_automation_owned(task)
-                                    })
-                                {
+                                if this.server_research_mode() {
                                     // The server owns auto-advance, so the pause
                                     // must be requested there rather than only
                                     // dropped from this client's sequence set.
@@ -619,7 +597,7 @@ impl TaskApp {
                 || self.goal_busy(origin_task_id)
                 || self.task_running(id);
             let version_task =
-                if is_topic_level && !planning && run.automation_occurrence_id.is_none() {
+                if is_topic_level && !planning {
                     if !self.previous_version_entries(origin_task_id).is_empty() {
                         Some(origin_task_id)
                     } else if origin_task_id != id && !self.previous_version_entries(id).is_empty()

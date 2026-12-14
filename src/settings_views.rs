@@ -272,18 +272,6 @@ impl TaskApp {
         cx.notify();
     }
 
-    pub fn set_automation_concurrency(&mut self, limit: usize, cx: &mut Context<Self>) {
-        let limit = limit.clamp(1, crate::scheduler::MAX_CONCURRENT_RUNS);
-        if self.store.max_concurrent_automations() == limit {
-            return;
-        }
-        self.apply_scoped_settings(
-            crate::scoped_settings::SettingsChange::AutomationConcurrency(limit),
-            cx,
-        );
-        cx.notify();
-    }
-
     pub fn set_output_language(&mut self, language: OutputLanguage, cx: &mut Context<Self>) {
         if self.store.output_language() == language {
             return;
@@ -326,11 +314,7 @@ impl TaskApp {
             state.set_placeholder(crate::i18n::tr("Filter this list…"), window, cx)
         });
         self.global_search.update(cx, |state, cx| {
-            state.set_placeholder(
-                crate::i18n::tr("Search research and automations…"),
-                window,
-                cx,
-            )
+            state.set_placeholder(crate::i18n::tr("Search research…"), window, cx)
         });
         self.refresh_model_placeholders(window, cx);
         self.executable_input.update(cx, |state, cx| {
@@ -368,8 +352,6 @@ impl TaskApp {
                 cx,
             )
         });
-        self.automation_ui
-            .refresh_localized_placeholders(window, cx);
         self.refresh_publishing_inputs(window, cx);
     }
 
@@ -492,7 +474,7 @@ impl TaskApp {
             ("markdown", "1.0.0"),
             ("rusqlite (bundled)", "0.39"),
             ("serde / serde_json", "1"),
-            ("chrono / chrono-tz", "0.4 / 0.10"),
+            ("chrono", "0.4"),
             ("mermaid-rs-renderer", "0.3.1"),
             ("mermaid-ink-rs", "0.1.0"),
             ("mitex / typst", "0.2.4 / 0.15.1"),
@@ -641,10 +623,7 @@ impl TaskApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(selectable("Content")),
                 )
-                .child(label(
-                    "Applies to generated research and automation output.",
-                    cx,
-                ))
+                .child(label("Applies to generated research output.", cx))
                 .child(
                     row()
                         .flex_wrap()
@@ -810,37 +789,7 @@ impl TaskApp {
                         }))
                         .disabled(self.store.concurrency_limit() >= crate::scheduler::MAX_CONCURRENT_RUNS)
                         .on_click(cx.listener(|a, _, _, cx| a.set_execution_concurrency(a.store.concurrency_limit() + 1, cx)))))
-                .child(label("1–10 · Recommended 3 · Higher limits can increase rate-limit errors.", cx))
-                .child(div().text_sm().pt_2().child(selectable("Automation periods")))
-                .child(row()
-                    .child(tool_icon(
-                            "automation-concurrency-decrease",
-                            assets::IconName::Minus,
-                            "Decrease automation period limit",
-                        )
-                        .tooltip(crate::i18n::tr(if self.store.automation_concurrency_limit() <= 1 {
-                            "Minimum is 1."
-                        } else {
-                            "Decrease the limit. Running automation periods continue."
-                        }))
-                        .disabled(self.store.automation_concurrency_limit() <= 1)
-                        .on_click(cx.listener(|a, _, _, cx| a.set_automation_concurrency(a.store.automation_concurrency_limit().saturating_sub(1), cx))))
-                    .child(div().w_8().text_center().child(selectable(self.store.automation_concurrency_limit().to_string())))
-                    .child(tool_icon(
-                            "automation-concurrency-increase",
-                            assets::IconName::Plus,
-                            "Increase automation period limit",
-                        )
-                        .tooltip(crate::i18n::tr(if self.store.automation_concurrency_limit()
-                            >= crate::scheduler::MAX_CONCURRENT_RUNS
-                        {
-                            "Maximum is 10."
-                        } else {
-                            "Increase the limit."
-                        }))
-                        .disabled(self.store.automation_concurrency_limit() >= crate::scheduler::MAX_CONCURRENT_RUNS)
-                        .on_click(cx.listener(|a, _, _, cx| a.set_automation_concurrency(a.store.automation_concurrency_limit() + 1, cx)))))
-                .child(label("1–10 · Recommended 2 · Only running periods use a slot.", cx)))
+                .child(label("1–10 · Recommended 3 · Higher limits can increase rate-limit errors.", cx)))
             .when_some(self.workspace_root.as_ref(), |view, root| view.child(col().gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable("Workspace")))
                 .child(div().text_sm().child(selectable(root.to_string_lossy().into_owned())))))

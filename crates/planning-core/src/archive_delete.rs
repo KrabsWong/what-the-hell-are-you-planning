@@ -60,7 +60,7 @@ impl Store {
         let (name, topic, mut tasks) = match target {
             ArchiveTarget::Topic(id) => {
                 let topic = self.topic(id).ok_or("Topic no longer exists.")?;
-                if !topic.archived || topic.automation_id.is_some() {
+                if !topic.archived {
                     return Err("Only archived research topics can be permanently deleted.".into());
                 }
                 (
@@ -75,7 +75,7 @@ impl Store {
             }
             ArchiveTarget::Task(id) => {
                 let task = self.task(id).ok_or("Task no longer exists.")?;
-                if !self.task_is_archived(id) || task.automation_id.is_some() {
+                if !self.task_is_archived(id) {
                     return Err("Only archived research can be permanently deleted.".into());
                 }
                 if task
@@ -106,13 +106,6 @@ impl Store {
                 break;
             }
         }
-        if self
-            .tasks()
-            .iter()
-            .any(|task| tasks.contains(&task.id) && task.automation_id.is_some())
-        {
-            return Err("Automation-owned history cannot be deleted from Research Archive.".into());
-        }
         if tasks.iter().any(|id| !self.task_is_archived(*id)) {
             return Err("All related tasks must remain archived before deletion.".into());
         }
@@ -138,7 +131,7 @@ impl Store {
                 let Some(model) = self.topic(candidate) else {
                     continue;
                 };
-                if !model.archived || model.automation_id.is_some() {
+                if !model.archived {
                     continue;
                 }
                 let survives = self.tasks().iter().any(|task| {
@@ -171,9 +164,7 @@ impl Store {
             );
         }
         if self.research_requests().iter().any(|request| {
-            requests.contains(&request.id)
-                && (request.automation_id.is_some()
-                    || request.goal_ids.iter().any(|id| !tasks.contains(id)))
+            requests.contains(&request.id) && request.goal_ids.iter().any(|id| !tasks.contains(id))
         }) {
             return Err(
                 "The archived research shares a planning request with other research.".into(),

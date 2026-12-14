@@ -4,13 +4,10 @@ pub use planning_core::recovery_state::SessionCheck;
 
 use crate::app::TaskApp;
 use crate::batch::BatchState;
-use crate::domain::{AgentRun, Stage, Store};
+use crate::domain::{AgentRun, Stage};
 use crate::opencode;
-use crate::research::ResearchKind;
 use gpui_kit::*;
-use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::mpsc,
     time::{Duration, Instant},
@@ -23,18 +20,12 @@ impl TaskApp {
         }
         let active: Vec<u64> = self.active_runs.iter().map(|run| run.id).collect();
         let queued: Vec<u64> = self.queued_runs.iter().map(|(id, _)| *id).collect();
-        let stale: Vec<u64> = orphaned_running_ids(&self.store, &active, &queued)
-            .into_iter()
-            .filter(|id| {
-                !self.server_research_mode()
-                    || self
-                        .store
-                        .runs()
-                        .iter()
-                        .find(|run| run.id == *id)
-                        .is_some_and(|run| self.store.run_is_automation_owned(run))
-            })
-            .collect();
+        // Server-owned runs are reconciled by the server, never here.
+        let stale: Vec<u64> = if self.server_research_mode() {
+            Vec::new()
+        } else {
+            orphaned_running_ids(&self.store, &active, &queued)
+        };
         if stale.is_empty() {
             return;
         }
@@ -58,9 +49,11 @@ impl TaskApp {
 impl TaskApp {
     pub(crate) fn resume_request_understanding(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.server_research_mode()
-            && self.store.research_requests().iter().any(|request| {
-                request.id == id && !self.store.request_is_automation_owned(request)
-            })
+            && self
+                .store
+                .research_requests()
+                .iter()
+                .any(|request| request.id == id)
         {
             if let Some(topic) = self
                 .store
@@ -71,10 +64,7 @@ impl TaskApp {
             {
                 if let Err(error) = self.submit_server_command(
                     "Resuming understanding on the central server",
-                    crate::server_client::ServerCommand::Understand {
-                        topic,
-                        input: None,
-                    },
+                    crate::server_client::ServerCommand::Understand { topic, input: None },
                     cx,
                 ) {
                     self.error = error;
@@ -122,14 +112,16 @@ impl TaskApp {
         if self.recovery.receiver.is_some() {
             return;
         }
+        if self.server_research_mode() {
+            // Central-server runs are verified by the server.
+            self.recovery.next_check = None;
+            return;
+        }
         let runs: Vec<_> = self
             .store
             .runs()
             .iter()
             .filter(|run| self.store.is_recovery_candidate(run))
-            .filter(|run| {
-                !self.server_research_mode() || self.store.run_is_automation_owned(run)
-            })
             .cloned()
             .collect();
         if runs.is_empty() {
@@ -223,34 +215,6 @@ impl TaskApp {
             if !current {
                 continue;
             }
-            let expired_regeneration = self
-                .store
-                .runs()
-                .iter()
-                .find(|run| run.id == id)
-                .is_some_and(|run| {
-                    crate::automation_runtime::expired_regeneration(
-                        &self.store,
-                        run,
-                        Self::automation_now(),
-                    )
-                });
-            if expired_regeneration {
-                if let Some(run) = self.store.run_mut(id) {
-                    run.status = "Cancelled".into();
-                    run.ended_at = Some(opencode::timestamp());
-                    if !run.logs.iter().any(|line| line.contains("time limit")) {
-                        run.logs.push(
-                            "[automation] Recovered report regeneration exceeded its own time limit; the previous successful report is preserved."
-                                .into(),
-                        );
-                    }
-                }
-                self.recovery.checks.remove(&id);
-                self.persist_if_changed(true);
-                cx.notify();
-                continue;
-            }
             if let SessionCheck::Complete(output) = &check {
                 if let Some(run) = self.store.run_mut(id) {
                     run.output = output.clone();
@@ -293,9 +257,7 @@ impl TaskApp {
                     run.logs.push(message);
                 }
             }
-            let automation_check = check.clone();
             self.recovery.checks.insert(id, check);
-            self.apply_automation_recovery(id, &automation_check, cx);
             cx.notify();
         }
         if disconnected
@@ -333,119 +295,11 @@ impl TaskApp {
             cx.notify();
         }
     }
-    /// Session verification must advance the owning automation, not only update the
-    /// research step. Unknown stays blocked unless an explicit retry already exists.
-    fn apply_automation_recovery(
-        &mut self,
-        run_id: u64,
-        check: &SessionCheck,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(occurrence) = self
-            .store
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id)
-            .and_then(|run| run.automation_occurrence_id)
-        else {
-            return;
-        };
-        let now = Self::automation_now();
-        match check {
-            SessionCheck::Complete(_) => {
-                if let Err(error) = crate::automation_runtime::confirm_complete_recovery(
-                    &mut self.store,
-                    occurrence,
-                ) {
-                    self.error = format!("Automation recovery could not advance: {error}");
-                    self.store.mark_automation_attention(
-                        self.store
-                            .occurrence(occurrence)
-                            .map(|value| value.automation_id)
-                            .unwrap_or_default(),
-                        self.error.clone(),
-                    );
-                    self.persist_if_changed(true);
-                    cx.notify();
-                    return;
-                }
-                self.automation_after_run(occurrence, run_id, cx);
-            }
-            SessionCheck::Running => {
-                // A terminal period must never be reopened by a leftover session:
-                // it already ended (for example at its total time limit) and the
-                // session cannot extend it. Keep monitoring the run so the UI can
-                // report that it is still shutting down, but leave the period alone.
-                if self
-                    .store
-                    .occurrence(occurrence)
-                    .is_some_and(|value| value.status.is_terminal())
-                {
-                    if let Some(run) = self.store.run_mut(run_id) {
-                        let note = "[automation] The period already ended; its background session is still running and cannot extend the period.";
-                        if !run.logs.iter().any(|line| line == note) {
-                            run.logs.push(note.into());
-                        }
-                    }
-                    self.persist_if_changed(true);
-                    cx.notify();
-                    return;
-                }
-                if let Some(value) = self.store.occurrence_mut(occurrence)
-                    && value.status != crate::automation::OccurrenceStatus::Running
-                {
-                    let _ = value.transition(
-                        crate::automation::OccurrenceStatus::Running,
-                        Some(crate::automation::OccurrenceReason::new(
-                            crate::automation::SkipCode::VerificationRequired,
-                            "The original session is still running; monitoring without starting another run.",
-                        )),
-                    );
-                }
-                self.persist_if_changed(true);
-            }
-            SessionCheck::Stopped => {
-                let retry = crate::automation_runtime::reconcile_occurrence(
-                    &mut self.store,
-                    occurrence,
-                    crate::automation_runtime::SessionState::Stopped,
-                    now,
-                );
-                if let Ok(commit) = retry {
-                    self.persist_if_changed(true);
-                    if self.storage_error.is_empty() {
-                        for id in commit.retry {
-                            self.enqueue_automation_occurrence(id, cx);
-                        }
-                    }
-                }
-            }
-            SessionCheck::Checking => {}
-            SessionCheck::Unknown(_) => {
-                let retry = crate::automation_runtime::reconcile_occurrence(
-                    &mut self.store,
-                    occurrence,
-                    crate::automation_runtime::SessionState::Unknown,
-                    now,
-                );
-                if let Ok(commit) = retry {
-                    self.persist_if_changed(true);
-                    if self.storage_error.is_empty() {
-                        for id in commit.retry {
-                            self.enqueue_automation_occurrence(id, cx);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     fn recoverable_goal(&self, goal: u64) -> bool {
-        self.store.task(goal).is_some_and(|t| {
-            !self.store.task_is_archived(t.id)
-                && t.automation_id.is_none()
-                && t.stage == Stage::InProgress
-        }) && self.store.goal_execution_approved(goal)
+        self.store
+            .task(goal)
+            .is_some_and(|t| !self.store.task_is_archived(t.id) && t.stage == Stage::InProgress)
+            && self.store.goal_execution_approved(goal)
             && !self.store.goal_tasks_complete(goal)
             && !self.goal_busy(goal)
             && !self.store.tasks().iter().any(|t| {
@@ -458,8 +312,6 @@ impl TaskApp {
 #[cfg(test)]
 mod tests {
     use super::{SessionCheck, orphaned_running_ids, parse_transcript, request_matches};
-    use crate::automation::{AutomationPolicy, AutomationShape};
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::{Stage, Store};
     use serde_json::json;
     #[test]
@@ -532,38 +384,6 @@ mod tests {
         assert!(
             store.paused_planning_attempts().is_empty(),
             "a request that already produced goals is no longer paused planning"
-        );
-
-        let automation = store
-            .create_automation_draft(
-                1,
-                AutomationShape::Research,
-                "Filings".into(),
-                "Track filings".into(),
-                "A cited note".into(),
-                Schedule {
-                    spec: ScheduleSpec::Interval { minutes: 60 },
-                    timezone: "UTC".into(),
-                },
-                AutomationPolicy::default(),
-                None,
-                1,
-            )
-            .unwrap();
-        let automation_request = store
-            .create_automation_request(automation, 1, "Track filings", "A cited note")
-            .unwrap();
-        let mut automation_run = store.prepare_request_plan(automation_request).unwrap();
-        automation_run.status = "Interrupted".into();
-        let automation_run_id = automation_run.id;
-        store.push_run(automation_run);
-        store
-            .request_mut(automation_request)
-            .unwrap()
-            .planning_run_id = Some(automation_run_id);
-        assert!(
-            store.paused_planning_attempts().is_empty(),
-            "automation planning belongs under Automations, not Paused projects"
         );
     }
 

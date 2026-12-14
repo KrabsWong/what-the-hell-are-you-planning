@@ -13,11 +13,6 @@ impl TaskApp {
             .recover_notification_jobs(chrono::Utc::now().timestamp());
     }
 
-    pub(crate) fn recover_automation_notifications(&mut self) {
-        self.store
-            .recover_automation_notification_jobs(chrono::Utc::now().timestamp());
-    }
-
     pub(crate) fn retry_failed_notifications(&mut self, cx: &mut Context<Self>) -> usize {
         let now = chrono::Utc::now().timestamp();
         let mut retried = 0usize;
@@ -26,13 +21,6 @@ impl TaskApp {
                 .store
                 .notification_jobs()
                 .iter()
-                .filter(|job| {
-                    job.occurrence.is_none()
-                        && self
-                            .store
-                            .topic(job.topic)
-                            .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
-                })
                 .filter(|job| matches!(job.status.as_str(), JOB_FAILED | JOB_NEEDS_REVIEW))
                 .map(|job| job.id.clone())
                 .collect();
@@ -59,15 +47,7 @@ impl TaskApp {
                 continue;
             }
             if self.server_research_mode() {
-                let job = &self.store.notification_jobs()[index];
-                if job.occurrence.is_none()
-                    && self
-                        .store
-                        .topic(job.topic)
-                        .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
-                {
-                    continue;
-                }
+                continue;
             }
             let job = self
                 .store
@@ -177,8 +157,6 @@ impl TaskApp {
 mod tests {
     use crate::domain::Store;
     use super::*;
-    use crate::automation::{AutomationPolicy, AutomationShape};
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
 
     #[test]
     fn signature_matches_canonical_hmac_contract() {
@@ -220,9 +198,8 @@ mod tests {
         let job = NotificationJob {
             id: "job".into(),
             topic: 0,
-            occurrence: Some(1),
             status: JOB_PENDING.into(),
-            title: "Automation complete: Fuel".into(),
+            title: "Research complete: Fuel".into(),
             summary: "Short answer".into(),
             fingerprint: "f".repeat(64),
             url: String::new(),
@@ -238,7 +215,7 @@ mod tests {
         let params = value.get("params").unwrap();
         assert_eq!(
             params.get("title").unwrap().as_str(),
-            Some("✅ **Automation complete: Fuel**")
+            Some("✅ **Research complete: Fuel**")
         );
         assert_eq!(params.get("body").unwrap().as_str(), Some("Short answer"));
     }
@@ -248,7 +225,6 @@ mod tests {
         let mut store = Store::empty();
         store.enqueue_direct_topic_notification_job(
             7,
-            3,
             "Report".into(),
             "Answer".into(),
             "a".repeat(64),
@@ -260,7 +236,6 @@ mod tests {
         assert_eq!(store.notification_jobs()[0].topic, 7);
         store.enqueue_direct_topic_notification_job(
             7,
-            3,
             "Report".into(),
             "Answer".into(),
             "a".repeat(64),
@@ -272,14 +247,7 @@ mod tests {
     #[test]
     fn turning_sync_off_promotes_already_waiting_summaries() {
         let mut store = Store::empty();
-        store.enqueue_notification_job(
-            7,
-            Some(3),
-            "Report".into(),
-            "Answer".into(),
-            "a".repeat(64),
-            100,
-        );
+        store.enqueue_notification_job(7, "Report".into(), "Answer".into(), "a".repeat(64), 100);
         assert_eq!(store.notification_jobs()[0].status, JOB_WAITING);
         store.promote_waiting_topic_notifications(&[7]);
         assert_eq!(store.notification_jobs()[0].status, JOB_PENDING);
@@ -289,22 +257,8 @@ mod tests {
     #[test]
     fn jobs_dedupe_and_activate_only_after_online() {
         let mut store = Store::empty();
-        store.enqueue_notification_job(
-            7,
-            Some(3),
-            "Report".into(),
-            "Answer".into(),
-            "a".repeat(64),
-            100,
-        );
-        store.enqueue_notification_job(
-            7,
-            Some(3),
-            "Report".into(),
-            "Answer".into(),
-            "a".repeat(64),
-            100,
-        );
+        store.enqueue_notification_job(7, "Report".into(), "Answer".into(), "a".repeat(64), 100);
+        store.enqueue_notification_job(7, "Report".into(), "Answer".into(), "a".repeat(64), 100);
         assert_eq!(store.notification_jobs().len(), 1);
         let mut publication = Publication {
             path_prefix: String::new(),
@@ -327,74 +281,5 @@ mod tests {
             store.notification_jobs()[0].url,
             "https://report.krabs.wang/p/"
         );
-    }
-
-    #[test]
-    fn direct_automation_jobs_are_pending_without_publication() {
-        let mut store = Store::empty();
-        let fingerprint = direct_fingerprint(12, 34, "Short answer");
-        store.enqueue_direct_notification_job(
-            12,
-            34,
-            "Automation complete: Daily check".into(),
-            "Short answer".into(),
-            fingerprint.clone(),
-            100,
-        );
-        store.enqueue_direct_notification_job(
-            12,
-            34,
-            "Automation complete: Daily check".into(),
-            "Short answer".into(),
-            fingerprint,
-            100,
-        );
-        assert_eq!(store.notification_jobs().len(), 1);
-        let job = &store.notification_jobs()[0];
-        assert_eq!(job.topic, 0);
-        assert_eq!(job.occurrence, Some(12));
-        assert_eq!(job.status, JOB_PENDING);
-        assert!(job.url.is_empty());
-    }
-
-    #[test]
-    fn automation_notification_requires_both_switches() {
-        let mut store = Store::empty();
-        let project = store.projects()[0].id;
-        let id = store
-            .create_automation_draft(
-                project,
-                AutomationShape::Quick,
-                "Daily check".into(),
-                "Check a value".into(),
-                "One answer".into(),
-                Schedule {
-                    spec: ScheduleSpec::Daily {
-                        hour: 8,
-                        minute: 30,
-                    },
-                    timezone: "UTC".into(),
-                },
-                AutomationPolicy::default(),
-                None,
-                100,
-            )
-            .unwrap();
-
-        assert!(store.notification_config().enabled);
-        assert!(!store.automation_notification_enabled(id));
-
-        store
-            .automation_mut(id)
-            .unwrap()
-            .policy
-            .notify_on_completion = true;
-        assert!(store.automation_notification_enabled(id));
-
-        store.set_notification_config(NotificationConfig {
-            enabled: false,
-            destination: String::new(),
-        });
-        assert!(!store.automation_notification_enabled(id));
     }
 }

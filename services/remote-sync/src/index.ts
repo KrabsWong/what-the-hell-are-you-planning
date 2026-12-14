@@ -6,8 +6,6 @@ import type {
   D1DatabaseLike,
   D1PreparedStatementLike,
   Env,
-  LeaseAcquireRequest,
-  LeaseControlRequest,
   MigrateBatchRequest,
   SyncTable,
 } from "./types.ts";
@@ -16,8 +14,6 @@ const ID_EPOCH_MS = 1767225600000; // 2026-01-01T00:00:00Z
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_MIGRATE_BATCH_ROWS = 50;
 const MAX_MIGRATE_BATCH_BYTES = 409600;
-const DEFAULT_LEASE_TTL_SEC = 300;
-const MAX_LEASE_TTL_SEC = 3600;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const PRIMARY_KEY_BY_TABLE: Record<SyncTable, string> = {
@@ -27,9 +23,6 @@ const PRIMARY_KEY_BY_TABLE: Record<SyncTable, string> = {
   research_requests: "id",
   tasks: "id",
   policies: "stage",
-  automations: "id",
-  occurrence_snapshots: "hash",
-  automation_occurrences: "id",
   runs: "id",
   run_bodies: "run_id",
   publications: "id",
@@ -42,9 +35,6 @@ const VERIFY_TABLES: SyncTable[] = [
   "research_requests",
   "tasks",
   "policies",
-  "automations",
-  "occurrence_snapshots",
-  "automation_occurrences",
   "runs",
   "run_bodies",
   "publications",
@@ -159,7 +149,7 @@ function buildUpsertStatement(
     case "tasks":
       return db
         .prepare(
-          "INSERT OR REPLACE INTO tasks (position, id, project_id, topic_id, stage, archived, automation_id, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+          "INSERT OR REPLACE INTO tasks (position, id, project_id, topic_id, stage, archived, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(
           Number(row.position ?? 0),
@@ -170,9 +160,6 @@ function buildUpsertStatement(
             : Number(row.topic_id),
           String(row.stage ?? "Backlog"),
           Number(row.archived ?? 0),
-          row.automation_id === null || row.automation_id === undefined
-            ? null
-            : Number(row.automation_id),
           String(row.payload),
           rev,
         );
@@ -187,62 +174,15 @@ function buildUpsertStatement(
           String(row.payload),
           rev,
         );
-    case "automations":
-      return db
-        .prepare(
-          "INSERT OR REPLACE INTO automations (position, id, project_id, status, updated_at, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .bind(
-          Number(row.position ?? 0),
-          Number(row.id),
-          Number(row.project_id ?? 0),
-          String(row.status ?? "Draft"),
-          Number(row.updated_at ?? 0),
-          String(row.payload),
-          rev,
-        );
-    case "occurrence_snapshots":
-      return db
-        .prepare(
-          "INSERT OR REPLACE INTO occurrence_snapshots (hash, payload, refs) VALUES (?1, ?2, ?3)",
-        )
-        .bind(
-          String(row.hash),
-          String(row.payload),
-          Number(row.refs ?? 1),
-        );
-    case "automation_occurrences":
-      return db
-        .prepare(
-          "INSERT OR REPLACE INTO automation_occurrences (position, id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, trigger_key, snapshot_hash, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )
-        .bind(
-          Number(row.position ?? 0),
-          Number(row.id),
-          Number(row.automation_id),
-          String(row.status ?? ""),
-          Number(row.unread ?? 0),
-          Number(row.activity_utc ?? 0),
-          Number(row.activity_rank ?? 0),
-          Number(row.activity_seq ?? 0),
-          Number(row.reference_time ?? 0),
-          String(row.trigger_key ?? ""),
-          String(row.snapshot_hash ?? ""),
-          String(row.payload),
-          rev,
-        );
     case "runs":
       return db
         .prepare(
-          "INSERT OR REPLACE INTO runs (position, id, task_id, occurrence_id, status, research_kind, has_body, body_bytes, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+          "INSERT OR REPLACE INTO runs (position, id, task_id, status, research_kind, has_body, body_bytes, payload, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(
           Number(row.position ?? 0),
           Number(row.id),
           Number(row.task_id),
-          row.occurrence_id === null || row.occurrence_id === undefined
-            ? null
-            : Number(row.occurrence_id),
           String(row.status ?? "Queued"),
           row.research_kind === null || row.research_kind === undefined
             ? null
@@ -336,9 +276,6 @@ async function handleBootstrap(env: Env): Promise<Response> {
     researchRequests,
     tasks,
     policies,
-    automations,
-    snapshots,
-    occurrences,
     runs,
     publications,
   ] = await env.DB.batch([
@@ -354,22 +291,13 @@ async function handleBootstrap(env: Env): Promise<Response> {
       "SELECT position, id, owner_key, payload, rev FROM research_requests ORDER BY position ASC, id ASC",
     ),
     env.DB.prepare(
-      "SELECT position, id, project_id, topic_id, stage, archived, automation_id, payload, rev FROM tasks ORDER BY position ASC, id ASC",
+      "SELECT position, id, project_id, topic_id, stage, archived, payload, rev FROM tasks ORDER BY position ASC, id ASC",
     ),
     env.DB.prepare(
       "SELECT position, stage, payload, rev FROM policies ORDER BY position ASC, stage ASC",
     ),
     env.DB.prepare(
-      "SELECT position, id, project_id, status, updated_at, payload, rev FROM automations ORDER BY position ASC, id ASC",
-    ),
-    env.DB.prepare(
-      "SELECT hash, payload, refs FROM occurrence_snapshots ORDER BY hash ASC",
-    ),
-    env.DB.prepare(
-      "SELECT position, id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, trigger_key, snapshot_hash, payload, rev FROM automation_occurrences ORDER BY position ASC, id ASC",
-    ),
-    env.DB.prepare(
-      "SELECT position, id, task_id, occurrence_id, status, research_kind, has_body, body_bytes, payload, rev FROM runs ORDER BY position ASC, id ASC",
+      "SELECT position, id, task_id, status, research_kind, has_body, body_bytes, payload, rev FROM runs ORDER BY position ASC, id ASC",
     ),
     env.DB.prepare(
       "SELECT position, id, payload, rev FROM publications ORDER BY position ASC, id ASC",
@@ -388,9 +316,6 @@ async function handleBootstrap(env: Env): Promise<Response> {
     research_requests: researchRequests.results,
     tasks: tasks.results,
     policies: policies.results,
-    automations: automations.results,
-    occurrence_snapshots: snapshots.results,
-    automation_occurrences: occurrences.results,
     runs: runs.results,
     publications: publications.results,
   });
@@ -608,17 +533,7 @@ async function handleCommit(request: Request, env: Env): Promise<Response> {
   };
 
   const statements: D1PreparedStatementLike[] = [];
-  const snapshotPayloads = new Map<string, string>();
   for (const change of changes) {
-    if (change.table === "occurrence_snapshots") {
-      const hash = change.row.hash;
-      const payload = change.row.payload;
-      if (typeof hash !== "string" || typeof payload !== "string") {
-        return jsonResponse({ error: "Invalid occurrence snapshot" }, 400);
-      }
-      snapshotPayloads.set(hash, payload);
-      continue;
-    }
     const pk = PRIMARY_KEY_BY_TABLE[change.table];
     const keyVal = change.row[pk];
     if (typeof keyVal !== "string" && typeof keyVal !== "number") {
@@ -626,55 +541,6 @@ async function handleCommit(request: Request, env: Env): Promise<Response> {
         { error: `Missing primary key ${pk} for table ${change.table}` },
         400,
       );
-    }
-    if (change.table === "automation_occurrences") {
-      const nextHash = change.row.snapshot_hash;
-      const previous = await env.DB.prepare(
-        "SELECT snapshot_hash FROM automation_occurrences WHERE id = ?1",
-      )
-        .bind(keyVal)
-        .first<{ snapshot_hash: string }>();
-      if (typeof nextHash === "string") {
-        if (previous?.snapshot_hash === nextHash) {
-          const payload = snapshotPayloads.get(nextHash);
-          if (payload !== undefined) {
-            statements.push(
-              env.DB.prepare(
-                "UPDATE occurrence_snapshots SET payload=?1 WHERE hash=?2",
-              ).bind(payload, nextHash),
-            );
-          }
-        } else {
-          const payload = snapshotPayloads.get(nextHash);
-          if (payload === undefined) {
-            return jsonResponse(
-              { error: `Missing snapshot payload for ${nextHash}` },
-              400,
-            );
-          }
-          if (previous) {
-            statements.push(
-              env.DB.prepare(
-                "UPDATE occurrence_snapshots SET refs=refs-1 WHERE hash=?1",
-              ).bind(previous.snapshot_hash),
-            );
-            statements.push(
-              env.DB.prepare(
-                "DELETE FROM occurrence_snapshots WHERE hash=?1 AND refs<=0",
-              ).bind(previous.snapshot_hash),
-            );
-          }
-          statements.push(
-            env.DB.prepare(
-              "INSERT INTO occurrence_snapshots(hash,payload,refs) VALUES(?1,?2,1) ON CONFLICT(hash) DO UPDATE SET payload=excluded.payload, refs=refs+1",
-            ).bind(nextHash, payload),
-          );
-        }
-        changedSummary.upserts.push({
-          table: "occurrence_snapshots",
-          key: nextHash,
-        });
-      }
     }
     statements.push(buildUpsertStatement(env.DB, change.table, change.row, nextRev));
     changedSummary.upserts.push({ table: change.table, key: keyVal });
@@ -694,25 +560,6 @@ async function handleCommit(request: Request, env: Env): Promise<Response> {
     changedSummary.upserts.push({ table: "meta", key: entry.key });
   }
   for (const del of deletions) {
-    if (del.table === "automation_occurrences") {
-      const previous = await env.DB.prepare(
-        "SELECT snapshot_hash FROM automation_occurrences WHERE id = ?1",
-      )
-        .bind(del.key)
-        .first<{ snapshot_hash: string }>();
-      if (previous) {
-        statements.push(
-          env.DB.prepare(
-            "UPDATE occurrence_snapshots SET refs=refs-1 WHERE hash=?1",
-          ).bind(previous.snapshot_hash),
-        );
-        statements.push(
-          env.DB.prepare(
-            "DELETE FROM occurrence_snapshots WHERE hash=?1 AND refs<=0",
-          ).bind(previous.snapshot_hash),
-        );
-      }
-    }
     statements.push(buildDeleteStatement(env.DB, del.table, del.key));
     changedSummary.deletions.push({ table: del.table, key: del.key });
   }
@@ -786,152 +633,6 @@ async function handleRunBody(runIdRaw: string, env: Env): Promise<Response> {
     body: row.body,
     rev: Number(row.rev),
   });
-}
-
-interface OccurrencePageRow {
-  id: number;
-  automation_id: number;
-  status: string;
-  unread: number;
-  activity_utc: number;
-  activity_rank: number;
-  activity_seq: number;
-  reference_time: number;
-  payload: string;
-}
-
-async function handleAutomationActivity(
-  automationRaw: string,
-  url: URL,
-  env: Env,
-): Promise<Response> {
-  const automationId = Number(automationRaw);
-  if (!Number.isInteger(automationId) || automationId < 0) {
-    return jsonResponse({ error: "Invalid automation_id" }, 400);
-  }
-
-  const parseInteger = (name: string, fallback: number): number | null => {
-    const raw = url.searchParams.get(name);
-    if (raw === null || raw.length === 0) return fallback;
-    const parsed = Number(raw);
-    return Number.isInteger(parsed) ? parsed : null;
-  };
-  const limitRaw = parseInteger("limit", 50);
-  const cursorUtc = parseInteger("cursor_utc", 0);
-  const cursorRank = parseInteger("cursor_rank", 0);
-  const cursorId = parseInteger("cursor_id", 0);
-  const requestedWatermark = url.searchParams.get("watermark");
-  if (
-    limitRaw === null ||
-    cursorUtc === null ||
-    cursorRank === null ||
-    cursorId === null
-  ) {
-    return jsonResponse({ error: "Invalid history query" }, 400);
-  }
-  const limit = Math.min(Math.max(limitRaw, 1), 1000);
-  const meta = await readServerMeta(env.DB);
-  let watermark = meta.server_rev;
-  if (requestedWatermark !== null && requestedWatermark.length > 0) {
-    const parsed = Number(requestedWatermark);
-    if (!Number.isInteger(parsed) || parsed < 0) {
-      return jsonResponse({ error: "Invalid watermark" }, 400);
-    }
-    watermark = parsed;
-  }
-
-  const totals = await env.DB.batch<{ total: number; unread: number }>([
-    env.DB.prepare(
-      "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0) AS unread FROM automation_occurrences WHERE automation_id = ?1",
-    ).bind(automationId),
-  ]);
-  const total = Number(totals[0]?.results?.[0]?.total ?? 0);
-  const unread = Number(totals[0]?.results?.[0]?.unread ?? 0);
-
-  if (meta.server_rev > watermark) {
-    return jsonResponse({
-      contract: { kind: "invalidated", watermark, latest: meta.server_rev },
-      rows: [],
-      next: null,
-      total,
-      unread,
-      metrics: emptyPageMetrics(),
-    });
-  }
-
-  const hasCursor =
-    url.searchParams.has("cursor_utc") ||
-    url.searchParams.has("cursor_rank") ||
-    url.searchParams.has("cursor_id");
-  const sql = hasCursor
-    ? "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND rev <= ?2 AND (activity_utc, activity_rank, id) < (?3, ?4, ?5) ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?6"
-    : "SELECT id, automation_id, status, unread, activity_utc, activity_rank, activity_seq, reference_time, payload FROM automation_occurrences WHERE automation_id = ?1 AND rev <= ?2 ORDER BY activity_utc DESC, activity_rank DESC, id DESC LIMIT ?3";
-  const statement = hasCursor
-    ? env.DB.prepare(sql).bind(
-        automationId,
-        watermark,
-        cursorUtc,
-        cursorRank,
-        cursorId,
-        limit + 1,
-      )
-    : env.DB.prepare(sql).bind(automationId, watermark, limit + 1);
-  const result = await statement.all<OccurrencePageRow>();
-  const hasMore = result.results.length > limit;
-  const pageRows = hasMore ? result.results.slice(0, limit) : result.results;
-  const rows = pageRows.map((row) => {
-    let runIds: number[] = [];
-    try {
-      const payload = JSON.parse(row.payload) as { run_ids?: unknown };
-      if (Array.isArray(payload.run_ids)) {
-        runIds = payload.run_ids
-          .filter((value): value is number => Number.isInteger(value))
-          .map(Number);
-      }
-    } catch {
-      // A malformed historical payload must not hide the activity row.
-    }
-    return {
-      id: Number(row.id),
-      automation_id: Number(row.automation_id),
-      status: String(row.status),
-      unread: Number(row.unread) !== 0,
-      activity_utc: Number(row.activity_utc),
-      activity_rank: Number(row.activity_rank),
-      activity_seq: Number(row.activity_seq),
-      reference_time: Number(row.reference_time),
-      run_ids: runIds,
-    };
-  });
-  const next =
-    hasMore && rows.length > 0
-      ? {
-          activity_utc: rows[rows.length - 1].activity_utc,
-          activity_rank: rows[rows.length - 1].activity_rank,
-          id: rows[rows.length - 1].id,
-        }
-      : null;
-
-  return jsonResponse({
-    contract: { kind: "stable", watermark },
-    rows,
-    next,
-    total,
-    unread,
-    metrics: emptyPageMetrics(),
-  });
-}
-
-function emptyPageMetrics(): Record<string, number> {
-  return {
-    occurrence_rows: 0,
-    run_rows: 0,
-    fullscan_steps: 0,
-    page_vm_steps: 0,
-    total_count_vm_steps: 0,
-    unread_count_vm_steps: 0,
-    body_reads: 0,
-  };
 }
 
 async function handleAttachmentHead(
@@ -1054,145 +755,6 @@ async function handleAttachmentGet(
   return new Response(obj.body, { status: 200, headers });
 }
 
-function parseTtlSec(raw: unknown): number | null {
-  if (raw === undefined || raw === null) {
-    return DEFAULT_LEASE_TTL_SEC;
-  }
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
-    return null;
-  }
-  return Math.min(Math.max(Math.trunc(raw), 10), MAX_LEASE_TTL_SEC);
-}
-
-async function handleLeaseAcquire(
-  request: Request,
-  env: Env,
-): Promise<Response> {
-  let body: LeaseAcquireRequest;
-  try {
-    body = (await request.json()) as LeaseAcquireRequest;
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-  const automationId = Number(body.automation_id);
-  const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
-  const deviceId = Number(body.device_id);
-  const ttlSec = parseTtlSec(body.ttl_sec);
-  if (
-    !Number.isInteger(automationId) ||
-    !triggerKey ||
-    !Number.isInteger(deviceId) ||
-    deviceId < 1 ||
-    ttlSec === null
-  ) {
-    return jsonResponse({ error: "Invalid lease request" }, 400);
-  }
-
-  const existingOcc = await env.DB.prepare(
-    "SELECT id FROM automation_occurrences WHERE automation_id = ?1 AND trigger_key = ?2",
-  )
-    .bind(automationId, triggerKey)
-    .first<{ id: number }>();
-  if (existingOcc) {
-    return jsonResponse({
-      acquired: false,
-      reason: "occurrence_exists",
-      occurrence_id: Number(existingOcc.id),
-      holder_device_id: null,
-      expires_at: null,
-    });
-  }
-
-  const now = nowSec();
-  const expiresAt = now + ttlSec;
-  const [, readback] = await env.DB.batch<{ device_id: number; expires_at: number }>([
-    env.DB.prepare(
-      "INSERT INTO automation_leases (automation_id, trigger_key, device_id, expires_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(automation_id, trigger_key) DO UPDATE SET device_id = excluded.device_id, expires_at = excluded.expires_at WHERE automation_leases.expires_at <= ?5 OR automation_leases.device_id = excluded.device_id",
-    ).bind(automationId, triggerKey, deviceId, expiresAt, now),
-    env.DB.prepare(
-      "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
-    ).bind(automationId, triggerKey),
-  ]);
-
-  const current = readback?.results?.[0] ?? null;
-  const acquired = Number(current?.device_id) === deviceId;
-  return jsonResponse({
-    acquired,
-    holder_device_id: current ? Number(current.device_id) : null,
-    expires_at: current ? Number(current.expires_at) : null,
-  });
-}
-
-async function handleLeaseRenew(request: Request, env: Env): Promise<Response> {
-  let body: LeaseControlRequest;
-  try {
-    body = (await request.json()) as LeaseControlRequest;
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-  const automationId = Number(body.automation_id);
-  const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
-  const deviceId = Number(body.device_id);
-  const ttlSec = parseTtlSec(body.ttl_sec);
-  if (
-    !Number.isInteger(automationId) ||
-    !triggerKey ||
-    !Number.isInteger(deviceId) ||
-    deviceId < 1 ||
-    ttlSec === null
-  ) {
-    return jsonResponse({ error: "Invalid lease renew request" }, 400);
-  }
-
-  const expiresAt = nowSec() + ttlSec;
-  const [, readback] = await env.DB.batch<{ device_id: number; expires_at: number }>([
-    env.DB.prepare(
-      "UPDATE automation_leases SET expires_at = ?1 WHERE automation_id = ?2 AND trigger_key = ?3 AND device_id = ?4",
-    ).bind(expiresAt, automationId, triggerKey, deviceId),
-    env.DB.prepare(
-      "SELECT device_id, expires_at FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2",
-    ).bind(automationId, triggerKey),
-  ]);
-
-  const current = readback?.results?.[0] ?? null;
-  return jsonResponse({
-    renewed: Number(current?.device_id) === deviceId,
-    holder_device_id: current ? Number(current.device_id) : null,
-    expires_at: current ? Number(current.expires_at) : null,
-  });
-}
-
-async function handleLeaseRelease(
-  request: Request,
-  env: Env,
-): Promise<Response> {
-  let body: LeaseControlRequest;
-  try {
-    body = (await request.json()) as LeaseControlRequest;
-  } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-  const automationId = Number(body.automation_id);
-  const triggerKey = typeof body.trigger_key === "string" ? body.trigger_key : "";
-  const deviceId = Number(body.device_id);
-  if (
-    !Number.isInteger(automationId) ||
-    !triggerKey ||
-    !Number.isInteger(deviceId) ||
-    deviceId < 1
-  ) {
-    return jsonResponse({ error: "Invalid lease release request" }, 400);
-  }
-
-  await env.DB.prepare(
-    "DELETE FROM automation_leases WHERE automation_id = ?1 AND trigger_key = ?2 AND device_id = ?3",
-  )
-    .bind(automationId, triggerKey, deviceId)
-    .run();
-
-  return jsonResponse({ released: true });
-}
-
 async function handleMigrateBatch(
   request: Request,
   env: Env,
@@ -1311,11 +873,6 @@ export async function handleRequest(
     return handleRunBody(runBodyMatch[1], env);
   }
 
-  const activityMatch = path.match(/^\/v1\/automations\/(\d+)\/activity$/);
-  if (method === "GET" && activityMatch) {
-    return handleAutomationActivity(activityMatch[1], url, env);
-  }
-
   const attachmentMatch = path.match(/^\/v1\/attachments\/([0-9a-f]{64})$/);
   if (attachmentMatch) {
     const sha256 = attachmentMatch[1];
@@ -1328,16 +885,6 @@ export async function handleRequest(
     if (method === "GET") {
       return handleAttachmentGet(sha256, env);
     }
-  }
-
-  if (method === "POST" && path === "/v1/leases/acquire") {
-    return handleLeaseAcquire(request, env);
-  }
-  if (method === "POST" && path === "/v1/leases/renew") {
-    return handleLeaseRenew(request, env);
-  }
-  if (method === "POST" && path === "/v1/leases/release") {
-    return handleLeaseRelease(request, env);
   }
 
   if (method === "POST" && path === "/v1/migrate/batch") {

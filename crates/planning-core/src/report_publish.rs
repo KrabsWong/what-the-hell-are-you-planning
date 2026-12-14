@@ -101,39 +101,12 @@ impl Store {
         self.topic_publication_content(topic).ok()
     }
 
-    pub fn topic_share_content_with_mode(
-        &self,
-        topic: u64,
-        allow_automation: bool,
-    ) -> Option<(String, String)> {
-        self.topic_publication_content_with_mode(topic, allow_automation)
-            .ok()
-    }
-
     pub fn topic_publication_blocker(&self, topic_id: u64) -> Option<String> {
-        self.topic_publication_blocker_with_mode(topic_id, false)
-    }
-
-    pub fn topic_publication_blocker_with_mode(
-        &self,
-        topic_id: u64,
-        allow_automation: bool,
-    ) -> Option<String> {
         let Some(topic) = self.topics().iter().find(|topic| topic.id == topic_id) else {
             return Some("Choose an active research topic before publishing.".into());
         };
         if topic.archived {
             return Some("Restore this topic before publishing.".into());
-        }
-        if topic.automation_id.is_some() && !allow_automation {
-            return Some("Automation topics cannot be published from Research.".into());
-        }
-        if allow_automation {
-            if let Some(automation) = topic.automation_id {
-                if !self.automation_publish_enabled(automation) {
-                    return Some("GitHub sync is off for this automation. Enable it in the automation's Settings.".into());
-                }
-            }
         }
         if let Some(status) = self.topic_planning_status(topic.id) {
             return Some(format!(
@@ -266,16 +239,7 @@ impl Store {
     }
 
     pub fn topic_publication_content(&self, topic_id: u64) -> Result<(String, String), String> {
-        self.topic_publication_content_with_mode(topic_id, false)
-    }
-
-    pub fn topic_publication_content_with_mode(
-        &self,
-        topic_id: u64,
-        allow_automation: bool,
-    ) -> Result<(String, String), String> {
-        if let Some(blocker) = self.topic_publication_blocker_with_mode(topic_id, allow_automation)
-        {
+        if let Some(blocker) = self.topic_publication_blocker(topic_id) {
             return Err(blocker);
         }
         let topic = self
@@ -333,15 +297,5 @@ impl Store {
             }
         }
         Ok((topic.name.clone(), markdown))
-    }
-}
-
-impl Store {
-    /// GitHub sync is an explicit per-automation opt-in for Research periods.
-    /// Quick periods have no Topic or report, so the shape check is defensive.
-    pub fn automation_publish_enabled(&self, automation: u64) -> bool {
-        self.automation(automation).is_some_and(|definition| {
-            !definition.shape.is_quick() && definition.policy.sync_final_report
-        })
     }
 }

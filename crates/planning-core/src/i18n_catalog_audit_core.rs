@@ -33,20 +33,8 @@ pub static CORE_AUDIT_TRANSLATIONS: &[(&str, &str)] = &[
     ("No matching result is selected.", "未选择匹配结果。"),
     ("That result", "该结果"),
     ("{query} no longer exists.", "{query} 已不存在。"),
-    (
-        "Research titles, automation definitions and periods.",
-        "研究标题、自动化定义和时段。",
-    ),
     ("Close search", "关闭搜索"),
-    (
-        "Search across Research and Automations",
-        "跨研究和自动化搜索",
-    ),
     ("No matches", "无匹配项"),
-    (
-        "Type a title, automation name, period number or status.",
-        "输入标题、自动化名称、时段编号或状态。",
-    ),
     (
         "Nothing in {} matches that query. Try fewer words or choose All.",
         "{} 中没有与该查询匹配的内容。请减少关键词或选择“全部”。",

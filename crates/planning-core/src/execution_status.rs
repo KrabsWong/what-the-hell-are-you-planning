@@ -5,9 +5,6 @@ use crate::domain::Stage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionStatus {
     Running,
-    /// The period already ended, but a session from this step is still shutting
-    /// down. It cannot extend the period, so it must not read as live work.
-    Stopping,
     Queued,
     Retrying,
     Waiting,
@@ -20,9 +17,8 @@ pub enum ExecutionStatus {
 }
 
 impl ExecutionStatus {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Running,
-        Self::Stopping,
         Self::Queued,
         Self::Retrying,
         Self::Waiting,
@@ -36,7 +32,6 @@ impl ExecutionStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "Running",
-            Self::Stopping => "Stopping",
             Self::Queued => "Queued",
             Self::Retrying => "Retrying",
             Self::Waiting => "Waiting",
@@ -54,12 +49,7 @@ impl ExecutionStatus {
     pub fn shows_dot(self) -> bool {
         matches!(
             self,
-            Self::Running
-                | Self::Retrying
-                | Self::Stopping
-                | Self::Queued
-                | Self::Paused
-                | Self::Blocked
+            Self::Running | Self::Retrying | Self::Queued | Self::Paused | Self::Blocked
         )
     }
 }
@@ -75,9 +65,6 @@ impl ExecutionStatus {
                 "Automatic retry is queued after a failure; waiting for the retry delay or an execution slot."
             }
             Self::Waiting => "Waiting for prerequisite tasks to finish successfully.",
-            Self::Stopping => {
-                "The period has ended; a background session from this step is still shutting down. It cannot extend the period."
-            }
             Self::Ready => "Ready to run. Run the goal to continue.",
             Self::Paused => {
                 "The topic queue is paused. Review the queue message and continue when ready."
@@ -108,14 +95,6 @@ impl Store {
             .research
             .as_ref()
             .is_some_and(|r| r.kind == ResearchKind::Goal);
-        // Automation-owned steps share one eligibility source with dispatch.
-        // Definition state stays outside this result; a paused definition never
-        // turns an active period into an ordinary paused Research queue.
-        if !is_goal {
-            if let Some(eligibility) = self.automation_execution_eligibility(id) {
-                return eligibility.execution_status();
-            }
-        }
         // Goals aggregate real run records, rather than treating their workflow stage as activity.
         let ids = if is_goal {
             let mut ids = self.research_children(id);

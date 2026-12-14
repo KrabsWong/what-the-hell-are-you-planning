@@ -164,22 +164,10 @@ pub fn current_publication_index(publications: &[Publication], topic: u64) -> Op
     first
 }
 
-/// New reports are grouped by origin: ordinary research under `research/`,
-/// research automation periods under `automations/<id>/<occurrence>/`. Legacy
+/// New reports are grouped under the ordinary research prefix. Legacy
 /// publications keep their empty prefix and therefore their permanent root URL.
-pub fn publication_path_prefix(store: &Store, topic: u64) -> String {
-    let Some(automation_id) = store.topic(topic).and_then(|topic| topic.automation_id) else {
-        return "research".into();
-    };
-    let occurrence_id = store
-        .all_occurrences()
-        .iter()
-        .find(|occurrence| occurrence.research_topic_id == Some(topic))
-        .map(|occurrence| occurrence.id);
-    match occurrence_id {
-        Some(occurrence_id) => format!("automations/{automation_id}/{occurrence_id}"),
-        None => format!("automations/{automation_id}"),
-    }
+pub fn publication_path_prefix(_store: &Store, _topic: u64) -> String {
+    "research".into()
 }
 
 pub fn claim_publication(
@@ -719,22 +707,10 @@ mod tests {
             publication.url(),
             format!("https://report.krabs.wang/research/{}/", publication.id)
         );
-        publication.path_prefix = "automations/7/12".into();
-        assert_eq!(
-            publication.remote_dir(),
-            format!("automations/7/12/{}", publication.id)
-        );
-        assert_eq!(
-            publication.url(),
-            format!(
-                "https://report.krabs.wang/automations/7/12/{}/",
-                publication.id
-            )
-        );
     }
 
     #[test]
-    pub fn new_publications_are_grouped_by_origin_and_legacy_ones_keep_their_root() {
+    pub fn new_publications_use_the_research_prefix_and_legacy_ones_keep_their_root() {
         use super::{claim_publication, fingerprint};
         let config = PublishingConfig::default();
         let mut store = Store::empty();
@@ -770,28 +746,6 @@ mod tests {
                 "https://report.krabs.wang/research/{}/",
                 store.publications()[0].id
             )
-        );
-
-        let automation_topic = store.create_topic(1, "Automation").unwrap();
-        store.topic_mut(automation_topic).unwrap().automation_id = Some(42);
-        claim_publication(
-            &mut store,
-            automation_topic,
-            config,
-            "Automation".into(),
-            "Report".into(),
-            "automation-snapshot".into(),
-        )
-        .unwrap();
-        let automation = store
-            .publications()
-            .iter()
-            .find(|p| p.topic == automation_topic)
-            .unwrap();
-        assert_eq!(automation.path_prefix, "automations/42");
-        assert_eq!(
-            automation.remote_dir(),
-            format!("automations/42/{}", automation.id)
         );
     }
 }

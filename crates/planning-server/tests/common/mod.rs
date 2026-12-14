@@ -23,15 +23,12 @@ use tokio::net::TcpListener;
 
 pub const WORKER_TOKEN: &str = "fixture-worker-token";
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 7] = [
     "projects",
     "topics",
     "research_requests",
     "tasks",
     "policies",
-    "automations",
-    "occurrence_snapshots",
-    "automation_occurrences",
     "runs",
     "publications",
 ];
@@ -369,10 +366,6 @@ fn primary_key(table: &str, row: &Value) -> Option<String> {
             .get("stage")
             .and_then(Value::as_u64)
             .map(|value| value.to_string()),
-        "occurrence_snapshots" => row
-            .get("hash")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
         "run_bodies" => row
             .get("run_id")
             .and_then(Value::as_u64)

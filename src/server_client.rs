@@ -1,12 +1,9 @@
 //! Thin Research client for a central `planning-server`.
 //!
 //! The desktop never mutates ordinary Research locally in `storage_mode:
-//! "server"`. Commands are sent over HTTPS with an `Idempotency-Key`, state
-//! arrives over the WebSocket event stream, and device-local Automations keep
-//! using `automations.sqlite3` through `planning_core::server_storage`.
-//!
-//! Automation modules must not depend on this file: it is Research transport
-//! only.
+//! "server"`. Commands are sent over HTTPS with an `Idempotency-Key` and state
+//! arrives over the WebSocket event stream; `planning_core::server_storage` is
+//! the write boundary.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{InteractiveElement, IntoElement, ParentElement, Styled, px};
@@ -18,7 +15,6 @@ use planning_core::{
         ServerEvent, SettingsUpdate,
     },
     server_storage::ServerLocalSession,
-    sqlite_v4::SqliteV4,
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -1115,8 +1111,6 @@ pub struct ServerSession {
     pub data_dir: PathBuf,
     pub workspace: u64,
     pub rev: Arc<AtomicU64>,
-    pub local_automations_db: PathBuf,
-    pub local_automations_incarnation: u64,
     pub local_session: ServerLocalSession,
     pub capabilities: ServerCapabilities,
     commands: SyncSender<ServerCommandJob>,
@@ -1141,29 +1135,11 @@ impl ServerSession {
         let data_dir = config.data_dir();
         std::fs::create_dir_all(data_dir.join("cache"))
             .map_err(|error| format!("Cannot create server workspace cache: {error}"))?;
-        let mut server_store =
-            planning_core::sqlite_v4::store_from_bootstrap_json(&bootstrap.snapshot)?;
-        server_store.strip_automation_data();
-        planning_core::persistence_live::normalize_loaded(&mut server_store)?;
-        let server_store = server_store.into_durably_saved();
-
-        let local_db_path = data_dir.join("automations.sqlite3");
-        let (local_db, local_incarnation) =
-            SqliteV4::open_or_create_local_automations(&local_db_path, &data_dir)?;
-        let local_store = local_db.load_store_lazy()?;
-        drop(local_db);
-        let mut store = Store::merge_local_automations(server_store, &local_store)?;
+        let mut store = planning_core::sqlite_v4::store_from_bootstrap_json(&bootstrap.snapshot)?;
         planning_core::persistence_live::normalize_loaded(&mut store)?;
         let mut store = store.into_durably_saved();
         let device_id = config.device_id.max(1);
         store.set_remote_device_id(device_id, config.id_epoch_ms);
-        store.set_appearance(local_store.appearance());
-        store.set_liquid_glass(local_store.liquid_glass());
-        store.set_interface_language(local_store.interface_language());
-        store.set_last_active_project(local_store.last_active_project());
-        if !local_store.opencode_path().is_empty() {
-            store.set_opencode_path(local_store.opencode_path().clone());
-        }
         let workspace = synthetic_workspace();
         let cache_dir = data_dir.join("cache/attachments");
         planning_core::remote_storage::configure_attachment_transport(
@@ -1175,9 +1151,7 @@ impl ServerSession {
         let local_session = ServerLocalSession {
             data_dir: data_dir.clone(),
             workspace,
-            local_automations_db: local_db_path.clone(),
-            local_automations_incarnation: local_incarnation,
-            local_store: local_store.clone(),
+            local_store: store.clone(),
         };
         let rev = Arc::new(AtomicU64::new(bootstrap.server_rev));
         let discovery = Arc::new(Mutex::new(None));
@@ -1213,8 +1187,6 @@ impl ServerSession {
                 data_dir,
                 workspace,
                 rev,
-                local_automations_db: local_db_path,
-                local_automations_incarnation: local_incarnation,
                 local_session,
                 capabilities: bootstrap.server_capabilities,
                 commands,
@@ -1260,15 +1232,6 @@ impl ServerSession {
             self.rev.load(Ordering::Relaxed),
         )
     }
-
-    pub fn latest_automation_store(&self) -> Result<Store, String> {
-        let database = SqliteV4::open(
-            &self.local_automations_db,
-            &self.data_dir,
-            self.local_automations_incarnation,
-        )?;
-        database.load_store_lazy()
-    }
 }
 
 pub fn fetch_server_store(
@@ -1279,13 +1242,8 @@ pub fn fetch_server_store(
     let bootstrap = client
         .bootstrap()
         .map_err(|error| format!("Cannot refresh the central workspace: {error}"))?;
-    let temporary = data_dir.join(format!(
-        "cache/server-refresh-{}-{revision}.sqlite3",
-        std::process::id()
-    ));
-    let _ = data_dir;
+    let _ = (data_dir, revision);
     let mut store = planning_core::sqlite_v4::store_from_bootstrap_json(&bootstrap.snapshot)?;
-    store.strip_automation_data();
     planning_core::persistence_live::normalize_loaded(&mut store)?;
     Ok((
         bootstrap.server_rev,
@@ -1347,133 +1305,6 @@ pub fn preserve_machine_preferences(store: &mut Store, previous: &Store) {
     }
 }
 
-/// Merge a fresh server Research snapshot with the device-local Automations
-/// half while preserving unsaved local Automation edits.
-///
-/// `Store::merge_local_automations` consumes a durably-saved copy and therefore
-/// clears tracking. Any pending Automation changes that were still queued in the
-/// live store are replayed onto the merged copy so an incoming server patch can
-/// never silently drop them from the next local save.
-pub(crate) fn merge_server_research_store(
-    server_store: Store,
-    previous: &Store,
-) -> Result<Store, String> {
-    let local = previous.extract_automation_store();
-    let mut merged = Store::merge_local_automations(server_store, &local)?;
-    replay_local_automation_tracking(&mut merged, previous, &local);
-    Ok(merged)
-}
-
-fn replay_local_automation_tracking(merged: &mut Store, previous: &Store, local: &Store) {
-    use planning_core::persistence_journal::{
-        EntityChange, EntityKey, EntityPayload, MetadataDelta,
-    };
-    let is_local_publication = |id: &str| {
-        local
-            .publications()
-            .iter()
-            .any(|publication| publication.id == id)
-    };
-    let is_local_topic = |id: u64| local.topic(id).is_some();
-    let is_local_request = |id: u64| {
-        local
-            .research_requests()
-            .iter()
-            .any(|request| request.id == id)
-    };
-    let is_local_task = |id: u64| local.task(id).is_some();
-    let is_local_run = |id: u64| local.runs().iter().any(|run| run.id == id);
-    let is_local_key = |key: &EntityKey| match key {
-        EntityKey::Project(id) => local
-            .project(*id)
-            .is_some_and(|project| project.kind == planning_core::domain::ProjectKind::Automation),
-        EntityKey::Topic(id) => is_local_topic(*id),
-        EntityKey::ResearchRequest(id) => is_local_request(*id),
-        EntityKey::Task(id) => is_local_task(*id),
-        EntityKey::Run(id) => is_local_run(*id),
-        EntityKey::Automation(_) | EntityKey::Occurrence(_) => true,
-        EntityKey::Policy(_) => false,
-    };
-    if let Ok(changes) = previous.pending_entity_changes() {
-        for change in changes {
-            let keep = match &change {
-                EntityChange::Delete(key) => is_local_key(key),
-                EntityChange::Upsert(EntityPayload::Project(project)) => {
-                    project.kind == planning_core::domain::ProjectKind::Automation
-                }
-                EntityChange::Upsert(EntityPayload::Topic(topic)) => is_local_topic(topic.id),
-                EntityChange::Upsert(EntityPayload::ResearchRequest(request))
-                | EntityChange::EnsureResearchRequest(request) => is_local_request(request.id),
-                EntityChange::Upsert(EntityPayload::Task(task)) => is_local_task(task.id),
-                EntityChange::Upsert(EntityPayload::Run(run)) => is_local_run(run.id),
-                EntityChange::Upsert(EntityPayload::Automation(_))
-                | EntityChange::Upsert(EntityPayload::Occurrence(_)) => true,
-                EntityChange::Upsert(EntityPayload::Policy(_)) => false,
-                EntityChange::PlanRequestMapping { request_id, .. } => {
-                    is_local_request(*request_id)
-                }
-            };
-            if keep {
-                merged.apply_entity_change(&change);
-            }
-        }
-    }
-    for delta in previous.pending_metadata_deltas() {
-        match delta {
-            MetadataDelta::NextId(_)
-            | MetadataDelta::RunIdFloor(_)
-            | MetadataDelta::AutomationSchemaVersion(_)
-            | MetadataDelta::MaxConcurrentAutomations(_)
-            | MetadataDelta::OpenCodePath(_)
-            | MetadataDelta::Appearance(_)
-            | MetadataDelta::LiquidGlass(_)
-            | MetadataDelta::InterfaceLanguage(_)
-            | MetadataDelta::LastActiveProject(_)
-            | MetadataDelta::RecoverySnapshot(_) => {
-                merged.apply_live_metadata_delta(delta);
-            }
-            MetadataDelta::Publications(publications) => {
-                let local_publications: Vec<_> = publications
-                    .into_iter()
-                    .filter(|publication| is_local_publication(&publication.id))
-                    .collect();
-                if !local_publications.is_empty() {
-                    // Replace only the local entries; the merged copy still owns
-                    // the fresh server Research publications.
-                    let mut combined = merged.publications().to_vec();
-                    for publication in local_publications {
-                        match combined
-                            .iter_mut()
-                            .find(|existing| existing.id == publication.id)
-                        {
-                            Some(existing) => *existing = publication,
-                            None => combined.push(publication),
-                        }
-                    }
-                    merged.apply_live_metadata_delta(MetadataDelta::Publications(combined));
-                }
-            }
-            MetadataDelta::NotificationJobs(jobs) => {
-                let local_jobs: Vec<_> = jobs
-                    .into_iter()
-                    .filter(|job| job.occurrence.is_some() || is_local_topic(job.topic))
-                    .collect();
-                if !local_jobs.is_empty() {
-                    let mut combined = merged.notification_jobs().to_vec();
-                    for job in local_jobs {
-                        match combined.iter_mut().find(|existing| existing.id == job.id) {
-                            Some(existing) => *existing = job,
-                            None => combined.push(job),
-                        }
-                    }
-                    merged.apply_live_metadata_delta(MetadataDelta::NotificationJobs(combined));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // TaskApp integration (Research only)
 // ---------------------------------------------------------------------------
@@ -1489,8 +1320,7 @@ impl crate::app::TaskApp {
         }
     }
 
-    /// True when ordinary Research is owned by a central server. Automations
-    /// remain local and must not be routed through this client.
+    /// True when ordinary Research is owned by a central server.
     pub(crate) fn server_research_mode(&self) -> bool {
         matches!(self.research_backend(), ResearchBackend::Server)
     }
@@ -1508,7 +1338,7 @@ impl crate::app::TaskApp {
     pub(crate) fn server_guard_research(&self) -> Result<(), String> {
         if self.server_research_mode() && self.server_status != ServerConnectionStatus::Connected {
             return Err(
-                "Reconnecting to the central server. Research changes are paused; local Automations stay available."
+                "Reconnecting to the central server. Research changes are paused until it answers."
                     .into(),
             );
         }
@@ -1599,9 +1429,9 @@ impl crate::app::TaskApp {
             Err(error) => {
                 self.live_save_enabled = false;
                 self.storage_error = format!(
-                    "Local Automations persistence could not start. Research remains read-only until the worker reattaches: {error}"
+                    "Persistence could not start. Research remains read-only until the worker reattaches: {error}"
                 );
-                self.toast = "Automations are not being saved".into();
+                self.toast = "Changes are not being saved".into();
             }
         }
         let client = session.client.clone();
@@ -1620,14 +1450,9 @@ impl crate::app::TaskApp {
         self.server_attach = Some(session);
         self.storage = Some(storage);
         // The bootstrap is an authoritative server snapshot, not unsaved local
-        // work. Only later Automation edits may enter the local write queue.
+        // work.
         self.last_saved = self.store.clone();
-        let stop_ready = self.prepare_stop_recovery(cx);
-        if stop_ready {
-            self.recover_automations(cx);
-        } else {
-            self.cancel_automation_timer();
-        }
+        self.prepare_stop_recovery(cx);
     }
 
     fn start_server_event_pump(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -1848,13 +1673,7 @@ impl crate::app::TaskApp {
                 _ => None,
             }))
             .collect();
-        let mut merged = match merge_server_research_store(next, &previous) {
-            Ok(merged) => merged,
-            Err(error) => {
-                self.error = error;
-                return;
-            }
-        };
+        let mut merged = next;
         preserve_machine_preferences(&mut merged, &previous);
         self.server_applied_rev = patch.server_rev;
         self.store = merged;
@@ -1872,7 +1691,6 @@ impl crate::app::TaskApp {
         if !had_unsaved {
             self.last_saved = self.store.clone();
         }
-        self.automation_ui.clear_store_caches();
         // A finished or updated run changes task/step projections, collection
         // rows and lazily loaded result bodies. Drop them immediately so the
         // next frame reflects the server state without a restart.
@@ -1884,9 +1702,6 @@ impl crate::app::TaskApp {
             self.run_body_state.remove(&run_id);
         }
         self.reconcile_nav_after_store_change();
-        if !self.automation_timer_armed {
-            self.arm_automation_timer(_cx);
-        }
     }
 
     fn maybe_refresh_server_snapshot(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -1923,18 +1738,7 @@ impl crate::app::TaskApp {
                     Ok((rev, server_store, capabilities)) => {
                         let had_unsaved = this.store.has_tracked_changes();
                         let previous = this.store.clone();
-                        let mut merged = match merge_server_research_store(server_store, &previous)
-                        {
-                            Ok(merged) => merged,
-                            Err(error) => {
-                                this.error = error.clone();
-                                this.server_status_reason = Some(error);
-                                this.server_snapshot_pending = true;
-                                this.schedule_server_snapshot_retry();
-                                cx.notify();
-                                return;
-                            }
-                        };
+                        let mut merged = server_store;
                         preserve_machine_preferences(&mut merged, &previous);
                         this.server_applied_rev = rev;
                         if let Some(session) = this.server_attach.as_mut() {
@@ -1945,10 +1749,6 @@ impl crate::app::TaskApp {
                         if !had_unsaved {
                             this.last_saved = this.store.clone();
                         }
-                        if !this.automation_timer_armed {
-                            this.arm_automation_timer(cx);
-                        }
-                        this.automation_ui.clear_store_caches();
                         this.collection_cache.borrow_mut().take();
                         this.run_body_state.clear();
                         this.render_statuses.borrow_mut().clear();
@@ -2010,7 +1810,7 @@ impl crate::app::TaskApp {
             ServerConnectionStatus::Offline => (
                 crate::assets::IconName::CircleAlert,
                 colors.danger,
-                "Central server offline · local Automations remain available".to_owned(),
+                "Central server offline · Research is read-only".to_owned(),
             ),
         };
         gpui_kit::div()
@@ -2334,13 +2134,9 @@ mod tests {
             data_dir: data_dir.clone(),
             workspace: 7,
             rev: Arc::new(AtomicU64::new(3)),
-            local_automations_db: data_dir.join("automations.sqlite3"),
-            local_automations_incarnation: 0,
             local_session: ServerLocalSession {
                 data_dir,
                 workspace: 7,
-                local_automations_db: std::path::PathBuf::new(),
-                local_automations_incarnation: 0,
                 local_store,
             },
             capabilities: ServerCapabilities {
@@ -2372,38 +2168,6 @@ mod tests {
         let outcome = session.try_outcome().expect("outcome without an event");
         assert_eq!(outcome.label, "quiet outcome");
         assert!(session.try_outcome().is_none());
-    }
-
-    #[test]
-    fn merging_a_server_patch_preserves_unsaved_local_automation_edits() {
-        use crate::domain::{ProjectKind, Store};
-        use planning_core::persistence_journal::{EntityChange, EntityPayload};
-
-        let mut previous = Store::empty();
-        let directory = std::env::temp_dir().to_string_lossy().into_owned();
-        let project = previous
-            .ensure_automation_project(directory)
-            .expect("automation project");
-        let topic = previous
-            .create_topic(project, "Unsaved automation topic")
-            .expect("automation topic");
-        assert!(previous.has_tracked_changes());
-
-        let server_store = Store::empty().into_durably_saved();
-        let merged = merge_server_research_store(server_store, &previous).expect("merge");
-
-        assert_eq!(
-            merged.project(project).unwrap().kind,
-            ProjectKind::Automation
-        );
-        assert!(merged.topic(topic).is_some());
-        assert!(
-            merged.has_tracked_changes(),
-            "unsaved local automation edits must stay in the save queue"
-        );
-        assert!(merged.pending_entity_changes().unwrap().iter().any(|change| {
-            matches!(change, EntityChange::Upsert(EntityPayload::Topic(value)) if value.id == topic)
-        }));
     }
 
     #[test]

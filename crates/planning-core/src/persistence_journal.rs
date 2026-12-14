@@ -22,10 +22,6 @@
 
 use crate::appearance::Appearance;
 use crate::attachments::Attachment;
-use crate::automation::{
-    AutomationApproval, AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot,
-    AutomationPlanBinding, AutomationTemplate, TimeWindow,
-};
 use crate::domain::{AgentRun, Project, Stage, StagePolicy, Task, Topic};
 use crate::model_profiles::ModelProfile;
 use crate::notification::{NotificationConfig, NotificationJob};
@@ -44,8 +40,6 @@ pub enum WorkTable {
     ResearchRequests,
     Runs,
     Policies,
-    Automations,
-    Occurrences,
 }
 
 /// Stable identity of one changed entity. Policy rows have no numeric id, so the
@@ -60,8 +54,6 @@ pub enum EntityKey {
     ResearchRequest(u64),
     Run(u64),
     Policy(u8),
-    Automation(u64),
-    Occurrence(u64),
 }
 
 impl EntityKey {
@@ -77,8 +69,6 @@ impl EntityKey {
             Self::ResearchRequest(_) => WorkTable::ResearchRequests,
             Self::Run(_) => WorkTable::Runs,
             Self::Policy(_) => WorkTable::Policies,
-            Self::Automation(_) => WorkTable::Automations,
-            Self::Occurrence(_) => WorkTable::Occurrences,
         }
     }
 }
@@ -93,8 +83,6 @@ pub enum EntityPayload {
     ResearchRequest(ResearchRequest),
     Run(AgentRun),
     Policy(StagePolicy),
-    Automation(AutomationDefinition),
-    Occurrence(AutomationOccurrence),
 }
 
 impl EntityPayload {
@@ -106,8 +94,6 @@ impl EntityPayload {
             Self::ResearchRequest(request) => EntityKey::ResearchRequest(request.id),
             Self::Run(run) => EntityKey::Run(run.id),
             Self::Policy(policy) => EntityKey::policy(policy.stage),
-            Self::Automation(definition) => EntityKey::Automation(definition.id),
-            Self::Occurrence(occurrence) => EntityKey::Occurrence(occurrence.id),
         }
     }
 
@@ -121,8 +107,6 @@ impl EntityPayload {
             Self::ResearchRequest(request) => request_heap(request),
             Self::Run(run) => run_heap(run),
             Self::Policy(policy) => policy_heap(policy),
-            Self::Automation(definition) => automation_heap(definition),
-            Self::Occurrence(occurrence) => occurrence_heap(occurrence),
         }
     }
 }
@@ -200,9 +184,7 @@ pub enum MetadataDelta {
     LiquidGlass(bool),
     InterfaceLanguage(crate::i18n::InterfaceLanguage),
     LastActiveProject(Option<u64>),
-    AutomationSchemaVersion(u32),
     MaxConcurrentRuns(usize),
-    MaxConcurrentAutomations(usize),
     ResearchConfig(ResearchConfig),
     ModelProfiles(Vec<ModelProfile>),
     ActiveModelProfile(Option<String>),
@@ -228,9 +210,7 @@ impl MetadataDelta {
             Self::LiquidGlass(_) => "liquid_glass",
             Self::InterfaceLanguage(_) => "interface_language",
             Self::LastActiveProject(_) => "last_active_project",
-            Self::AutomationSchemaVersion(_) => "automation_schema_version",
             Self::MaxConcurrentRuns(_) => "max_concurrent_runs",
-            Self::MaxConcurrentAutomations(_) => "max_concurrent_automations",
             Self::ResearchConfig(_) => "research_config",
             Self::ModelProfiles(_) => "model_profiles",
             Self::ActiveModelProfile(_) => "active_model_profile",
@@ -929,10 +909,6 @@ fn text(value: usize, text: &String) -> usize {
     sat(value, text.capacity())
 }
 
-fn text_str(value: usize, text: &str) -> usize {
-    sat(value, text.len())
-}
-
 fn opt_text(value: usize, text: &Option<String>) -> usize {
     text.as_ref().map_or(value, |text| self::text(value, text))
 }
@@ -1034,140 +1010,10 @@ fn planning_owner(value: usize, owner: &Option<crate::domain::PlanningOwner>) ->
             let crate::domain::PlanningOwner {
                 request_id: _,
                 revision: _,
-                automation_id: _,
             } = owner;
             value
         }
     }
-}
-
-fn schedule(value: usize, schedule: &crate::automation_schedule::Schedule) -> usize {
-    let crate::automation_schedule::Schedule { spec: _, timezone } = schedule;
-    text(value, timezone)
-}
-
-fn template(value: usize, template: &AutomationTemplate) -> usize {
-    let AutomationTemplate {
-        goals,
-        window_rule: _,
-    } = template;
-    let mut value = slots::<crate::automation::AutomationGoal>(value, goals.capacity());
-    for goal in goals {
-        let crate::automation::AutomationGoal {
-            title,
-            brief,
-            steps,
-        } = goal;
-        value = text(value, title);
-        value = text(value, brief);
-        value = slots::<crate::automation::AutomationTemplateStep>(value, steps.capacity());
-        for step in steps {
-            let crate::automation::AutomationTemplateStep {
-                title,
-                instructions,
-                kind: _,
-                depends_on,
-            } = step;
-            value = text(value, title);
-            value = text(value, instructions);
-            value = slots::<usize>(value, depends_on.capacity());
-        }
-    }
-    value
-}
-
-fn approval(value: usize, approval: &Option<AutomationApproval>) -> usize {
-    match approval {
-        None => value,
-        Some(approval) => {
-            let AutomationApproval {
-                version: _,
-                approved_at: _,
-                template_signature,
-                schedule_signature,
-                plan_request_id: _,
-                plan_revision: _,
-                models,
-                agents,
-                materials,
-            } = approval;
-            let mut value = text(value, template_signature);
-            value = text(value, schedule_signature);
-            for model in models {
-                value = text(value, model);
-            }
-            value = opt_texts(value, agents);
-            self::materials(value, materials)
-        }
-    }
-}
-
-fn plan_binding(value: usize, binding: &Option<AutomationPlanBinding>) -> usize {
-    match binding {
-        None => value,
-        Some(binding) => {
-            let AutomationPlanBinding {
-                request_id: _,
-                revision: _,
-                project_id: _,
-                input_signature,
-            } = binding;
-            text(value, input_signature)
-        }
-    }
-}
-
-fn materials(value: usize, materials: &Vec<crate::automation::AutomationMaterial>) -> usize {
-    let mut value = slots::<crate::automation::AutomationMaterial>(value, materials.capacity());
-    for material in materials {
-        let crate::automation::AutomationMaterial {
-            task_id: _,
-            name,
-            signature,
-        } = material;
-        value = text(value, name);
-        value = text(value, signature);
-    }
-    value
-}
-
-fn time_window(value: usize, window: &TimeWindow) -> usize {
-    let TimeWindow { state } = window;
-    match state {
-        crate::automation::TimeWindowState::Unresolved { reason } => text_str(value, reason),
-        crate::automation::TimeWindowState::Resolved {
-            start_utc,
-            end_utc,
-            label,
-        } => {
-            let _ = (start_utc, end_utc);
-            text_str(value, label)
-        }
-    }
-}
-
-fn snapshot(value: usize, snapshot: &AutomationOccurrenceSnapshot) -> usize {
-    let AutomationOccurrenceSnapshot {
-        objective,
-        expected_result,
-        shape: _,
-        template,
-        models,
-        agents,
-        materials,
-        policy: _,
-        approval_version: _,
-        approval_signature,
-    } = snapshot;
-    let mut value = text(value, objective);
-    value = text(value, expected_result);
-    value = self::template(value, template);
-    for model in models {
-        value = text(value, model);
-    }
-    value = opt_texts(value, agents);
-    value = self::materials(value, materials);
-    text(value, approval_signature)
 }
 
 fn task_heap(task: &Task) -> usize {
@@ -1176,7 +1022,6 @@ fn task_heap(task: &Task) -> usize {
     let Task {
         id: _,
         created_at,
-        automation_id: _,
         title,
         description,
         project_id: _,
@@ -1207,7 +1052,6 @@ fn task_heap(task: &Task) -> usize {
 
 fn run_heap(run: &AgentRun) -> usize {
     let AgentRun {
-        automation_occurrence_id: _,
         planning_owner,
         deadline_at: _,
         auto_retry_attempt: _,
@@ -1255,84 +1099,6 @@ fn run_heap(run: &AgentRun) -> usize {
     text(value, input_signature)
 }
 
-fn automation_heap(definition: &AutomationDefinition) -> usize {
-    let AutomationDefinition {
-        id: _,
-        version: _,
-        project_id: _,
-        shape: _,
-        name,
-        objective,
-        expected_result,
-        schedule,
-        status: _,
-        template,
-        plan_binding,
-        approval,
-        policy: _,
-        cursor: _,
-        anchor: _,
-        consecutive_failures: _,
-        attention_reason,
-        created_at: _,
-        updated_at: _,
-    } = definition;
-    let mut value = size_of::<AutomationDefinition>();
-    value = text(value, name);
-    value = text(value, objective);
-    value = text(value, expected_result);
-    value = self::schedule(value, schedule);
-    if let Some(template) = template {
-        value = self::template(value, template);
-    }
-    value = self::plan_binding(value, plan_binding);
-    value = self::approval(value, approval);
-    opt_text(value, attention_reason)
-}
-
-fn occurrence_heap(occurrence: &AutomationOccurrence) -> usize {
-    let AutomationOccurrence {
-        id: _,
-        automation_id: _,
-        definition_version: _,
-        source: _,
-        trigger_key,
-        scheduled_for: _,
-        requested_at: _,
-        actual_started_at: _,
-        timezone,
-        reference_time: _,
-        data_window,
-        snapshot,
-        status: _,
-        reason,
-        research_goal_id: _,
-        research_goal_ids,
-        research_topic_id: _,
-        run_ids,
-        final_run_id: _,
-        unread: _,
-        skipped_count: _,
-        skipped_from: _,
-        skipped_to: _,
-        created_at: _,
-        deadline_at: _,
-        retry_requested_at: _,
-    } = occurrence;
-    let mut value = size_of::<AutomationOccurrence>();
-    value = text(value, trigger_key);
-    value = text(value, timezone);
-    value = time_window(value, data_window);
-    value = self::snapshot(value, snapshot);
-    if let Some(reason) = reason {
-        let crate::automation::OccurrenceReason { code: _, detail } = reason;
-        value = text(value, detail);
-    }
-    value = slots::<u64>(value, research_goal_ids.capacity());
-    value = slots::<u64>(value, run_ids.capacity());
-    value
-}
-
 fn policy_heap(policy: &StagePolicy) -> usize {
     let StagePolicy {
         stage: _,
@@ -1366,7 +1132,6 @@ fn project_heap(project: &Project) -> usize {
 fn topic_heap(topic: &Topic) -> usize {
     let Topic {
         replanned_from: _,
-        automation_id: _,
         id: _,
         project_id: _,
         name,
@@ -1428,7 +1193,6 @@ fn request_heap(request: &ResearchRequest) -> usize {
         id: _,
         project_id: _,
         topic_id: _,
-        automation_id: _,
         expected_result,
         revision: _,
         provisional_topic_name,
@@ -1549,9 +1313,7 @@ fn metadata_heap(delta: &MetadataDelta) -> usize {
         | MetadataDelta::LiquidGlass(_)
         | MetadataDelta::InterfaceLanguage(_)
         | MetadataDelta::LastActiveProject(_)
-        | MetadataDelta::AutomationSchemaVersion(_)
-        | MetadataDelta::MaxConcurrentRuns(_)
-        | MetadataDelta::MaxConcurrentAutomations(_) => size_of::<MetadataDelta>(),
+        | MetadataDelta::MaxConcurrentRuns(_) => size_of::<MetadataDelta>(),
         MetadataDelta::DefaultModel(text) | MetadataDelta::OpenCodePath(text) => {
             let value = size_of::<MetadataDelta>();
             self::text(value, text)
@@ -1617,9 +1379,6 @@ fn metadata_heap(delta: &MetadataDelta) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{AutomationPolicy, AutomationShape};
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
-    use crate::domain::Store;
     use std::collections::HashMap;
 
     const WORKSPACE: u64 = 7;
@@ -1629,7 +1388,6 @@ mod tests {
         Task {
             id,
             created_at: "2026-11-08T00:00:00Z".into(),
-            automation_id: None,
             title: title.into(),
             description: String::new(),
             project_id: 1,
@@ -1837,7 +1595,6 @@ mod tests {
                         project_id: 1,
                         name: "Research".into(),
                         archived: false,
-                        automation_id: None,
                         replanned_from: None,
                     }]),
                 ],
@@ -1852,74 +1609,6 @@ mod tests {
             journal.stage_with_metadata(Vec::new(), Vec::new(), Vec::new()),
             Err(JournalError::EmptyGroup)
         ));
-    }
-
-    #[test]
-    fn atomic_cursor_and_occurrence_group_is_one_indivisible_commit() {
-        let (automation, occurrence_id, definition, period) = atomic_automation_case();
-        let mut journal = ChangeJournal::new(WORKSPACE);
-        let group = stage(
-            &mut journal,
-            vec![
-                EntityChange::Upsert(EntityPayload::Automation(definition)),
-                EntityChange::Upsert(EntityPayload::Occurrence(period)),
-            ],
-        );
-        let mut coordinator = applying_coordinator(4);
-        coordinator.enqueue(group).unwrap();
-        assert!(matches!(coordinator.step(), StepOutcome::Committed { .. }));
-        assert_eq!(coordinator.sink().commits.len(), 1);
-        assert_eq!(coordinator.sink().state.len(), 2);
-        assert!(
-            coordinator
-                .sink()
-                .state
-                .contains_key(&EntityKey::Automation(automation))
-        );
-        assert!(
-            coordinator
-                .sink()
-                .state
-                .contains_key(&EntityKey::Occurrence(occurrence_id))
-        );
-    }
-
-    fn atomic_automation_case() -> (u64, u64, AutomationDefinition, AutomationOccurrence) {
-        let mut store = Store::empty();
-        store.project_at_mut(0).unwrap().directory = "/tmp/t14-s1a".into();
-        store.set_default_model("qa/automation".into());
-        store.research_config_mut().models = std::array::from_fn(|_| "qa/automation".into());
-        let schedule = Schedule {
-            spec: ScheduleSpec::Interval { minutes: 10 },
-            timezone: "UTC".into(),
-        };
-        let template = crate::automation_execution::build_quick_template(
-            "Check one value and cite it.",
-            "One short answer.",
-        )
-        .unwrap();
-        let automation = store
-            .create_automation_draft(
-                1,
-                AutomationShape::Quick,
-                "S1a".into(),
-                "Check one value and cite it.".into(),
-                "One short answer.".into(),
-                schedule,
-                AutomationPolicy::default(),
-                Some(template),
-                1_000,
-            )
-            .unwrap();
-        store.approve_and_enable(automation, vec![], 1_000).unwrap();
-        store.automation_mut(automation).unwrap().cursor = Some(2_000);
-        let occurrence = store
-            .request_manual_occurrence(automation, "s1a-atomic", 1_500)
-            .unwrap();
-        let occurrence_id = occurrence.id;
-        let definition = store.automation(automation).unwrap().clone();
-        let period = store.occurrence(occurrence_id).unwrap().clone();
-        (automation, occurrence_id, definition, period)
     }
 
     #[test]
@@ -1962,40 +1651,6 @@ mod tests {
             vec![1, 2]
         );
         assert_eq!(coordinator.sink().attempts, vec![1, 1, 2]);
-    }
-
-    #[test]
-    fn applying_sink_leaves_state_unchanged_when_the_atomic_group_fails() {
-        let (_, occurrence_id, definition, period) = atomic_automation_case();
-        let mut journal = ChangeJournal::new(WORKSPACE);
-        let mut coordinator = applying_coordinator(4);
-        coordinator.sink_mut().fail_once.push(1);
-        coordinator
-            .enqueue(stage(
-                &mut journal,
-                vec![
-                    EntityChange::Upsert(EntityPayload::Automation(definition)),
-                    EntityChange::Upsert(EntityPayload::Occurrence(period)),
-                ],
-            ))
-            .unwrap();
-        assert!(matches!(
-            coordinator.step(),
-            StepOutcome::Blocked { generation: 1, .. }
-        ));
-        assert!(coordinator.sink().state.is_empty());
-        assert!(matches!(
-            coordinator.retry(),
-            StepOutcome::Committed { generation: 1 }
-        ));
-        durable(&mut coordinator);
-        assert_eq!(coordinator.sink().state.len(), 2);
-        assert!(
-            coordinator
-                .sink()
-                .state
-                .contains_key(&EntityKey::Occurrence(occurrence_id))
-        );
     }
 
     #[test]
@@ -2119,11 +1774,7 @@ mod tests {
 
         let atomic = {
             let mut journal = ChangeJournal::new(WORKSPACE);
-            let (_, _, definition, period) = atomic_automation_case();
-            journal.stage(vec![
-                EntityChange::Upsert(EntityPayload::Automation(definition)),
-                EntityChange::Upsert(EntityPayload::Occurrence(period)),
-            ])
+            journal.stage(vec![task_upsert(2, "two"), task_upsert(3, "three")])
         }
         .unwrap();
         let mut budget = CommitCoordinator::new(
@@ -2253,23 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_template_and_metadata_spare_capacity_are_accounted() {
-        let (_, _, mut definition, _) = atomic_automation_case();
-        let mut goals = Vec::with_capacity(10_000);
-        goals.push(definition.template.as_ref().unwrap().goals[0].clone());
-        definition.template.as_mut().unwrap().goals = goals;
-        let mut journal = ChangeJournal::new(WORKSPACE);
-        let group = stage(
-            &mut journal,
-            vec![EntityChange::Upsert(EntityPayload::Automation(definition))],
-        );
-        let goal_slots = 10_000usize.saturating_mul(size_of::<crate::automation::AutomationGoal>());
-        assert!(
-            group.estimated_bytes() >= goal_slots,
-            "template goal capacity must be accounted: {} < {goal_slots}",
-            group.estimated_bytes()
-        );
-
+    fn nested_metadata_spare_capacity_is_accounted() {
         let mut topics = Vec::with_capacity(10_000);
         let mut large_name = String::with_capacity(1_000_000);
         large_name.push_str("large first topic");
@@ -2278,7 +1913,6 @@ mod tests {
             project_id: 1,
             name: large_name,
             archived: false,
-            automation_id: None,
             replanned_from: None,
         });
         topics.push(Topic {
@@ -2286,7 +1920,6 @@ mod tests {
             project_id: 1,
             name: "small last".into(),
             archived: false,
-            automation_id: None,
             replanned_from: None,
         });
         let mut metadata_journal = ChangeJournal::new(WORKSPACE);
@@ -2339,7 +1972,6 @@ mod tests {
             id: 1,
             project_id: 1,
             topic_id: None,
-            automation_id: None,
             expected_result: None,
             revision: 1,
             provisional_topic_name: None,
@@ -2361,7 +1993,6 @@ mod tests {
             id: 2,
             project_id: 1,
             topic_id: None,
-            automation_id: None,
             expected_result: None,
             revision: 1,
             provisional_topic_name: None,
@@ -2548,14 +2179,10 @@ mod tests {
 
     #[test]
     fn atomic_overflow_rejection_preserves_both_payloads() {
-        let (automation, occurrence_id, definition, period) = atomic_automation_case();
         let mut journal = ChangeJournal::new(WORKSPACE);
         let group = stage(
             &mut journal,
-            vec![
-                EntityChange::Upsert(EntityPayload::Automation(definition)),
-                EntityChange::Upsert(EntityPayload::Occurrence(period)),
-            ],
+            vec![task_upsert(1, "one"), task_upsert(2, "two")],
         );
         let mut coordinator = CommitCoordinator::new(RecordingSink::default(), WORKSPACE, 8, 64);
         let rejection = coordinator.enqueue(group.clone()).unwrap_err();
@@ -2563,10 +2190,7 @@ mod tests {
         assert_eq!(rejection.group.changes().len(), 2);
         assert_eq!(
             rejection.group.keys(),
-            vec![
-                EntityKey::Automation(automation),
-                EntityKey::Occurrence(occurrence_id)
-            ]
+            vec![EntityKey::Task(1), EntityKey::Task(2)]
         );
         assert_eq!(rejection.group, group);
         assert_eq!(coordinator.pending_generation(), 0);

@@ -256,12 +256,7 @@ pub fn scroll_native() {
         .runs()
         .iter()
         .rev()
-        .find(|r| {
-            r.project_plan.is_none()
-                && r.status == "Succeeded"
-                && !r.output.is_empty()
-                && !store.run_is_automation_owned(r)
-        })
+        .find(|r| r.project_plan.is_none() && r.status == "Succeeded" && !r.output.is_empty())
         .map(|r| r.id);
     let dark = std::env::var("PLANNING_SCROLL_DARK").as_deref() == Ok("1");
     let mode = if dark {
@@ -290,7 +285,6 @@ pub fn scroll_native() {
                 ("Sidebar", Scope::All, "sidebar-scroll"),
                 ("Research list", Scope::All, "collection-table-scroll"),
                 ("Model settings", Scope::Settings, "model-settings-scroll"),
-                ("Automation results", Scope::AutomationRuns, "automation-results-scroll"),
                 ("Research report", Scope::All, "research-result-scroll"),
             ] {
                 cx.update_window(handle, |_, w, cx| {
@@ -334,7 +328,6 @@ pub fn scroll_native() {
                                 let a = app.read(cx);
                                 match name {
                                     "Research list" => assert!(a.navigation.task_list_scroll.0.borrow().base_handle.offset().y < px(-100.)),
-                                    "Automation results" => assert!(a.automation_ui.result_list.scroll_px_offset_for_scrollbar().y.abs() > px(100.)),
                                     "Sidebar" => assert!(a.sidebar_scroll.offset().y < px(-100.)),
                                     "Model settings" => assert!(a.settings_scroll.offset().y < px(-100.)),
                                     "Research report" => assert!(a.result_scroll.offset().y < px(-100.)),
@@ -378,7 +371,6 @@ pub fn perf_baseline() {
             let topic_id = next_topic_id;
             store.push_topic(Topic {
                 replanned_from: None,
-                automation_id: None,
                 id: topic_id,
                 project_id,
                 name: format!("Topic {p}-{t}: Deep dive on market dynamics"),
@@ -390,7 +382,6 @@ pub fn perf_baseline() {
                 store.push_task(Task {
                     id: task_id,
                     created_at: "2026-12-01T00:00:00Z".into(),
-                    automation_id: None,
                     title: format!("Task {k} for topic {topic_id}"),
                     description: "Analyze primary filings and synthesize findings.".into(),
                     project_id,
@@ -409,7 +400,6 @@ pub fn perf_baseline() {
                 for r in 0..2 {
                     next_run_id += 1;
                     store.push_run(AgentRun {
-                        automation_occurrence_id: None,
                         planning_owner: None,
                         deadline_at: None,
                         auto_retry_attempt: 0,

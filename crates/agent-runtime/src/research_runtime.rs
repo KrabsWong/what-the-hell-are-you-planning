@@ -82,18 +82,9 @@ impl<'a> ResearchRuntime<'a> {
         }
     }
 
-    /// Research occupancy. Automation steps keep only their own automation pool
-    /// busy, even though both kinds share the same physical queue and resources.
+    /// Research occupancy.
     pub fn research_slots_used(&self, store: &Store) -> usize {
         research_slots_used(self.active_runs, store)
-    }
-
-    /// Automation occupancy: running periods plus any automation process still
-    /// recovering. Queued periods and periods waiting for a retry do not consume
-    /// a slot. Count once per occurrence so a period that is between steps still
-    /// holds the slot it already owns.
-    pub fn automation_slots_used(&self, store: &Store) -> usize {
-        automation_slots_used(self.active_runs, store)
     }
 
     /// Drain up to 128 events per active child. A browser block cancels the
@@ -193,77 +184,30 @@ impl<'a> ResearchRuntime<'a> {
     }
 }
 
-/// Current pool occupancy against the configured concurrency limits.
+/// Current pool occupancy against the configured concurrency limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotAdmission {
     pub research_full: bool,
-    pub automation_full: bool,
 }
 
-/// Whether the shared runtime can admit a run into either pool.
+/// Whether the shared runtime can admit a run.
 pub fn slot_admission(active: &[ActiveRun], store: &Store) -> SlotAdmission {
     SlotAdmission {
         research_full: research_slots_used(active, store) >= store.concurrency_limit(),
-        automation_full: automation_slots_used(active, store)
-            >= store.automation_concurrency_limit(),
     }
 }
 
-/// No work can be admitted while both pools are full.
 pub fn any_slot_available(active: &[ActiveRun], store: &Store) -> bool {
-    let admission = slot_admission(active, store);
-    !admission.research_full || !admission.automation_full
+    !slot_admission(active, store).research_full
 }
 
 pub fn research_slots_used(active: &[ActiveRun], store: &Store) -> usize {
-    let is_automation = |id: u64| {
-        store
-            .runs()
-            .iter()
-            .find(|run| run.id == id)
-            .is_some_and(|run| store.run_is_automation_owned(run))
-    };
-    active
-        .iter()
-        .filter(|active| !is_automation(active.id))
-        .count()
+    active.len()
         + store
             .runs()
             .iter()
-            .filter(|run| {
-                run.automation_occurrence_id.is_none()
-                    && run.status == "Recovering"
-                    && store.is_recovery_candidate(run)
-            })
+            .filter(|run| run.status == "Recovering" && store.is_recovery_candidate(run))
             .count()
-}
-
-pub fn automation_slots_used(active: &[ActiveRun], store: &Store) -> usize {
-    let mut occupied = std::collections::BTreeSet::new();
-    for occurrence in store.all_occurrences() {
-        if occurrence.status == planning_core::automation::OccurrenceStatus::Running {
-            occupied.insert(occurrence.id);
-        }
-    }
-    for run in active.iter() {
-        if let Some(occurrence) = store
-            .runs()
-            .iter()
-            .find(|candidate| candidate.id == run.id)
-            .and_then(|run| run.automation_occurrence_id)
-        {
-            occupied.insert(occurrence);
-        }
-    }
-    for run in store.runs() {
-        if run.status == "Recovering"
-            && store.is_recovery_candidate(run)
-            && let Some(occurrence) = run.automation_occurrence_id
-        {
-            occupied.insert(occurrence);
-        }
-    }
-    occupied.len()
 }
 
 /// Convenience wrapper for hosts that do not need the drained details.
@@ -295,7 +239,7 @@ pub fn drain_collect(
 
 pub const MAX_RUN_LOGS: usize = 16;
 
-const ALLOWED_RUN_LOG_PREFIXES: [&str; 14] = [
+const ALLOWED_RUN_LOG_PREFIXES: [&str; 13] = [
     "[error]",
     "[stream error]",
     "[stderr]",
@@ -304,7 +248,6 @@ const ALLOWED_RUN_LOG_PREFIXES: [&str; 14] = [
     "[browser]",
     "[browser-handoff]",
     "[research]",
-    "[automation]",
     "[process]",
     "[interrupted]",
     "[recovery]",
@@ -419,7 +362,6 @@ mod tests {
 
     fn run() -> AgentRun {
         AgentRun {
-            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,

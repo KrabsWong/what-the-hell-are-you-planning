@@ -865,44 +865,10 @@ pub fn policy_from(
     )
 }
 
-pub fn automation_new() -> TrackedVec<crate::automation::AutomationDefinition> {
-    TrackedVec::new(
-        |definition| EntityKey::Automation(definition.id),
-        |definition| EntityPayload::Automation(definition.clone()),
-    )
-}
-
-pub fn occurrence_new() -> TrackedVec<crate::automation::AutomationOccurrence> {
-    TrackedVec::new(
-        |occurrence| EntityKey::Occurrence(occurrence.id),
-        |occurrence| EntityPayload::Occurrence(occurrence.clone()),
-    )
-}
-
 pub fn run_new() -> TrackedVec<crate::domain::AgentRun> {
     TrackedVec::new(
         |run| EntityKey::Run(run.id),
         |run| EntityPayload::Run(run.clone()),
-    )
-}
-
-pub fn automation_from(
-    items: Vec<crate::automation::AutomationDefinition>,
-) -> Result<TrackedVec<crate::automation::AutomationDefinition>, String> {
-    TrackedVec::from_vec(
-        items,
-        |definition| EntityKey::Automation(definition.id),
-        |definition| EntityPayload::Automation(definition.clone()),
-    )
-}
-
-pub fn occurrence_from(
-    items: Vec<crate::automation::AutomationOccurrence>,
-) -> Result<TrackedVec<crate::automation::AutomationOccurrence>, String> {
-    TrackedVec::from_vec(
-        items,
-        |occurrence| EntityKey::Occurrence(occurrence.id),
-        |occurrence| EntityPayload::Occurrence(occurrence.clone()),
     )
 }
 
@@ -925,7 +891,6 @@ mod tests {
         Task {
             id,
             created_at: String::new(),
-            automation_id: None,
             title: title.into(),
             description: String::new(),
             project_id: 1,

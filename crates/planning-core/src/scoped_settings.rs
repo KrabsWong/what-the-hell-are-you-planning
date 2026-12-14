@@ -5,7 +5,6 @@ use crate::domain::Store;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsChange {
     ExecutionConcurrency(usize),
-    AutomationConcurrency(usize),
     Appearance(crate::appearance::Appearance),
     LiquidGlass(bool),
     InterfaceLanguage(crate::i18n::InterfaceLanguage),
@@ -36,15 +35,6 @@ pub fn apply_settings_change(
             let before = store.max_concurrent_runs();
             store.set_max_concurrent_runs(limit);
             SettingsChange::ExecutionConcurrency(before)
-        }
-        SettingsChange::AutomationConcurrency(limit) => {
-            let limit = limit.clamp(1, crate::scheduler::MAX_CONCURRENT_RUNS);
-            if store.max_concurrent_automations() == limit {
-                return Err(SettingsError::NoChange);
-            }
-            let before = store.max_concurrent_automations();
-            store.set_max_concurrent_automations(limit);
-            SettingsChange::AutomationConcurrency(before)
         }
         SettingsChange::LiquidGlass(enabled) => {
             if store.liquid_glass() == enabled {
@@ -89,11 +79,6 @@ pub fn undo_settings_change(store: &mut Store, undo: &SettingsUndo) -> Result<()
     match undo.before {
         SettingsChange::ExecutionConcurrency(limit) => {
             store.set_max_concurrent_runs(limit.clamp(1, crate::scheduler::MAX_CONCURRENT_RUNS));
-        }
-        SettingsChange::AutomationConcurrency(limit) => {
-            store.set_max_concurrent_automations(
-                limit.clamp(1, crate::scheduler::MAX_CONCURRENT_RUNS),
-            );
         }
         SettingsChange::LiquidGlass(enabled) => store.set_liquid_glass(enabled),
         SettingsChange::Appearance(mode) => {
@@ -164,14 +149,11 @@ mod tests {
     fn settings_undo_restores_only_the_changed_limit() {
         let mut store = Store::empty();
         store.set_max_concurrent_runs(3);
-        store.set_max_concurrent_automations(2);
         let undo =
             apply_settings_change(&mut store, SettingsChange::ExecutionConcurrency(5)).unwrap();
         assert_eq!(store.max_concurrent_runs(), 5);
-        assert_eq!(store.max_concurrent_automations(), 2);
         undo_settings_change(&mut store, &undo).unwrap();
         assert_eq!(store.max_concurrent_runs(), 3);
-        assert_eq!(store.max_concurrent_automations(), 2);
     }
 
     #[test]

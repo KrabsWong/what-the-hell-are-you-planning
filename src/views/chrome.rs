@@ -510,7 +510,7 @@ impl TaskApp {
                 .small()
                 .h(px(24.))
                 .px_2()
-                .tooltip(crate::i18n::tr("Search all research and automations · ⌘K"))
+                .tooltip(crate::i18n::tr("Search all research · ⌘K"))
                 .on_click(cx.listener(|app, _, w, cx| app.focus_search(w, cx))),
         );
         commands.into_any_element()
@@ -558,45 +558,14 @@ impl TaskApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        // Automations lead the sidebar: it is the app's scheduled-work domain,
-        // separate from the Research domain below it.
-        let automation_count = self
-            .store
-            .automations()
-            .iter()
-            .filter(|automation| {
-                !matches!(
-                    automation.status,
-                    crate::automation::DefinitionStatus::Archived
-                )
-            })
-            .count();
-        let automation_periods = self.store.all_occurrences().len();
-        side = side
-            .child(section("Automations", cx))
-            .child(self.automation_child_nav(
-                "all-automations",
-                "All automations",
-                Scope::Automations,
-                automation_count,
-                cx,
-            ))
-            .child(self.automation_child_nav(
-                "automation-results",
-                "Automation results",
-                Scope::AutomationRuns,
-                automation_periods,
-                cx,
-            ))
-            .child(section("Research", cx));
+        // Research is the app's primary domain: All research, projects and the
+        // Archive share one navigation group.
+        side = side.child(section("Research", cx));
         let mut count = 0usize;
         let mut project_counts: std::collections::HashMap<u64, usize> =
             std::collections::HashMap::new();
         for t in self.store.tasks() {
-            if t.parent_id.is_none()
-                && t.automation_id.is_none()
-                && !self.store.task_is_archived(t.id)
-            {
+            if t.parent_id.is_none() && !self.store.task_is_archived(t.id) {
                 count += 1;
                 if !matches!(t.stage, Stage::Done | Stage::Cancelled) {
                     *project_counts.entry(t.project_id).or_insert(0) += 1;
@@ -726,7 +695,7 @@ impl TaskApp {
                     .store
                     .topics()
                     .iter()
-                    .filter(|t| t.project_id == pid && !t.archived && t.automation_id.is_none())
+                    .filter(|t| t.project_id == pid && !t.archived)
                     .map(|t| Some(t.id))
                     .collect();
                 // Topic IDs increase monotonically at creation, including legacy topics.
@@ -952,9 +921,8 @@ impl TaskApp {
             }
         }
         side = side.child(projects_block);
-        // Archive only covers ordinary research tasks and goals. Keep it in
-        // the Research group so a long sidebar never makes it look like a
-        // child of the Automations section.
+        // Archive covers ordinary research tasks and goals. Keep it in the
+        // Research group so a long sidebar keeps one navigation structure.
         side = side
             .child(
                 col().w_full().mt_3().child(self.nav(
@@ -964,11 +932,7 @@ impl TaskApp {
                     self.store
                         .tasks()
                         .iter()
-                        .filter(|t| {
-                            t.automation_id.is_none()
-                                && t.parent_id.is_none()
-                                && self.store.task_is_archived(t.id)
-                        })
+                        .filter(|t| t.parent_id.is_none() && self.store.task_is_archived(t.id))
                         .count(),
                     cx,
                 )),
@@ -1035,17 +999,15 @@ impl TaskApp {
             Scope::Project(_) | Scope::Topic(_) => assets::IconName::Folder,
             Scope::Archive => assets::IconName::Archive,
             Scope::Research => assets::IconName::Search,
-            Scope::Automations => assets::IconName::Clock,
-            Scope::AutomationRuns => assets::IconName::ChartNoAxesCombined,
             Scope::Settings => assets::IconName::Settings,
         };
         button(id, "")
             .ghost()
             .accessibility_label(crate::i18n::tr(title.to_string()))
             .tooltip(crate::i18n::tr(if scope == Scope::All {
-                "Research tasks and goals across your projects. Automations are in their own section below.".to_string()
+                "Research tasks and goals across your projects.".to_string()
             } else if scope == Scope::Archive {
-                "Archived research tasks and goals. Automation definitions are archived from their own page.".to_string()
+                "Archived research tasks and goals.".to_string()
             } else { title.to_string() }))
             .w_full()
             .h_8()
@@ -1087,155 +1049,12 @@ impl TaskApp {
             .into_any_element()
     }
 
-    fn automation_child_nav(
-        &self,
-        id: &'static str,
-        title: &str,
-        scope: Scope,
-        count: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = palette(cx);
-        let active = self.sidebar_scope() == scope;
-        let icon = match scope {
-            Scope::AutomationRuns => assets::IconName::ChartNoAxesCombined,
-            _ => assets::IconName::Clock,
-        };
-        button(id, "")
-            .ghost()
-            .accessibility_label(crate::i18n::tr(title.to_string()))
-            .tooltip(crate::i18n::tr(if scope == Scope::AutomationRuns {
-                "All automation periods, newest execution first".to_string()
-            } else {
-                "Automation definitions and their schedules".to_string()
-            }))
-            .w_full()
-            .h_8()
-            .px_3()
-            .custom(sidebar_variant(active, cx).hover(rgb(colors.hover).into()))
-            .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
-            .child(
-                row()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        gpui_kit::component::Icon::new(icon)
-                            .size(px(20.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_sm()
-                            .child(selectable(title.to_string())),
-                    )
-                    .child(label(
-                        if count > 0 {
-                            count.to_string()
-                        } else {
-                            String::new()
-                        },
-                        cx,
-                    )),
-            )
-            .on_click(
-                cx.listener(move |app, _, window, cx| app.request_scope(scope.clone(), window, cx)),
-            )
-            .into_any_element()
-    }
-
     pub(crate) fn navigation_path(&self) -> (Vec<(String, String, CrumbTarget)>, String) {
-        // The automation list is its own top-level section. It must not borrow
-        // Research's "All research" crumb (and Back must not lead there).
-        if self.scope() == Scope::Automations
-            && !self.automation_ui.creating
-            && self.automation_ui.selected.is_none()
-            && self.selected().is_none()
-            && self.task_result_context().is_none()
-        {
-            return (vec![], crate::i18n::tr_string("Automations"));
-        }
-        // A new automation is created from the Automations list; it is not a
-        // child of Research's All either.
-        if self.scope() == Scope::Automations
-            && self.automation_ui.creating
-            && self.automation_ui.editing.is_none()
-        {
-            return (
-                vec![(
-                    "location-automations".into(),
-                    crate::i18n::tr_string("Automations"),
-                    CrumbTarget::View(Scope::Automations),
-                )],
-                "New automation".into(),
-            );
-        }
-        // Editing an existing automation belongs to its detail page, not to the
-        // Automations list. Back and the breadcrumb return to that page.
-        if self.scope() == Scope::Automations
-            && self.automation_ui.creating
-            && let Some(id) = self.automation_ui.editing
-            && let Some(definition) = self.store.automation(id)
-        {
-            return (
-                vec![
-                    (
-                        "location-automations".into(),
-                        crate::i18n::tr_string("Automations"),
-                        CrumbTarget::View(Scope::Automations),
-                    ),
-                    (
-                        "location-automation".into(),
-                        definition.name.clone(),
-                        CrumbTarget::Automation(id),
-                    ),
-                ],
-                "Edit automation".into(),
-            );
-        }
         // Settings is a workspace-level destination reached from the workspace
         // menu, not a child of Research. Back uses an explicit return frame when
         // one exists; the structural trail has no All-research parent.
         if self.settings_page() {
             return (vec![], crate::i18n::tr_string("Settings"));
-        }
-        // Automation results are a child of Automations, not of Research. A step
-        // opened from a period keeps its own task path below.
-        if self.scope() == Scope::AutomationRuns
-            && self.selected().is_none()
-            && self.task_result_context().is_none()
-        {
-            return (
-                vec![(
-                    "location-automations".into(),
-                    crate::i18n::tr_string("Automations"),
-                    CrumbTarget::View(Scope::Automations),
-                )],
-                crate::i18n::tr_string("Automation results"),
-            );
-        }
-        // An automation detail sits under Automations, so the app-level Back
-        // returns to the list instead of jumping straight to All.
-        if self.scope() == Scope::Automations
-            && !self.automation_ui.creating
-            && self.selected().is_none()
-            && self.task_result_context().is_none()
-            && let Some(id) = self.automation_ui.selected
-            && let Some(definition) = self.store.automation(id)
-        {
-            return (
-                vec![(
-                    "location-automations".into(),
-                    crate::i18n::tr_string("Automations"),
-                    CrumbTarget::View(Scope::Automations),
-                )],
-                definition.name.clone(),
-            );
         }
         let mut links = vec![];
         let result = self.task_result_context().is_some();
@@ -1249,9 +1068,7 @@ impl TaskApp {
             .or_else(|| run.map(|r| r.task_id))
             .and_then(|id| self.store.task(id));
         let mut current = self.title();
-        if (self.scope() != Scope::All || task.is_some())
-            && !task.is_some_and(|task| task.automation_id.is_some())
-        {
+        if self.scope() != Scope::All || task.is_some() {
             links.push((
                 "location-all".into(),
                 crate::i18n::tr_string("All research"),
@@ -1259,37 +1076,6 @@ impl TaskApp {
             ));
         }
         if let Some(task) = task {
-            if let Some(automation) = task.automation_id {
-                links.push((
-                    "location-automations".into(),
-                    crate::i18n::tr_string("Automations"),
-                    CrumbTarget::View(Scope::Automations),
-                ));
-                if let Some(definition) = self.store.automation(automation) {
-                    links.push((
-                        "location-automation".into(),
-                        definition.name.clone(),
-                        CrumbTarget::AutomationDetail(definition.id),
-                    ));
-                }
-                let goal = task.research.as_ref().map(|research| research.goal_id);
-                if let Some(occurrence) = self.store.all_occurrences().iter().find(|occurrence| {
-                    goal.is_some_and(|goal| {
-                        occurrence.research_goal_id == Some(goal)
-                            || occurrence.research_goal_ids.contains(&goal)
-                    })
-                }) {
-                    links.push((
-                        format!("location-automation-period-{}", occurrence.id),
-                        format!("Period {}", occurrence.id),
-                        CrumbTarget::AutomationResult {
-                            automation,
-                            occurrence: occurrence.id,
-                        },
-                    ));
-                }
-                return (links, self.task_location_label(task));
-            }
             if let Some(project) = self
                 .store
                 .projects()
@@ -1412,19 +1198,6 @@ impl TaskApp {
                                 CrumbTarget::Task(id) => {
                                     ExitTarget::Structural(NT::ResearchTaskResult(*id))
                                 }
-                                CrumbTarget::Automation(id) => {
-                                    ExitTarget::Structural(NT::AutomationSettings(*id))
-                                }
-                                CrumbTarget::AutomationDetail(id) => {
-                                    ExitTarget::Structural(NT::AutomationDetail(*id))
-                                }
-                                CrumbTarget::AutomationResult {
-                                    automation,
-                                    occurrence,
-                                } => ExitTarget::Structural(NT::AutomationPeriod {
-                                    automation: *automation,
-                                    occurrence: *occurrence,
-                                }),
                             };
                             a.request_exit(target, w, cx);
                         })),

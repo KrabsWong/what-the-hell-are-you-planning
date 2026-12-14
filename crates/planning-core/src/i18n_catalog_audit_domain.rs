@@ -54,11 +54,6 @@ pub static DOMAIN_AUDIT_TRANSLATIONS: &[(&str, &str)] = &[
         "Topic queue paused at task {id}: {reason} · {}",
         "主题队列在任务 {id} 处暂停：{reason} · {}",
     ),
-    ("Automation occurrence approved", "自动化时段已批准"),
-    (
-        "Automation occurrence approved · {}",
-        "自动化时段已批准 · {}",
-    ),
     ("Backlog → Todo", "待办池 → 待办"),
     ("Backlog → Todo · {}", "待办池 → 待办 · {}"),
     ("Backlog → In progress", "待办池 → 进行中"),
@@ -189,18 +184,6 @@ pub static DOMAIN_AUDIT_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("{} · Current · {}", "{} · 当前 · {}"),
     ("{} · Queued · {}", "{} · 已排队 · {}"),
-    (
-        "Paused · Future triggers stopped; a running period can finish.",
-        "已暂停 · 后续触发已停止；运行中的时段可以完成。",
-    ),
-    (
-        "Log cleanup completed · {occurrences} period(s), {:.1} KB of detailed logs.",
-        "日志清理已完成 · {occurrences} 个时段，{:.1} KB 详细日志。",
-    ),
-    (
-        "Log cleanup preview · {occurrences} period(s), {:.1} KB of detailed logs.",
-        "日志清理预览 · {occurrences} 个时段，{:.1} KB 详细日志。",
-    ),
     (
         "No changes · The task details already match this edit.",
         "无更改 · 任务详情已与此编辑一致。",
@@ -543,10 +526,6 @@ pub static DOMAIN_AUDIT_TRANSLATIONS: &[(&str, &str)] = &[
         "无法写入策略 {stage}：{error}",
     ),
     (
-        "cannot write automation {}: {error}",
-        "无法写入自动化 {}：{error}",
-    ),
-    (
         "run body length exceeds SQLite INTEGER range",
         "运行正文长度超出 SQLite INTEGER 范围",
     ),
@@ -559,12 +538,7 @@ pub static DOMAIN_AUDIT_TRANSLATIONS: &[(&str, &str)] = &[
         "cannot write run body {}: {error}",
         "无法写入运行正文 {}：{error}",
     ),
-    ("occurrence {} has no snapshot", "时段 {} 没有快照"),
     ("cannot write snapshot: {error}", "无法写入快照：{error}"),
-    (
-        "cannot write occurrence {}: {error}",
-        "无法写入时段 {}：{error}",
-    ),
     (
         "cannot read metadata collection {field}: {error}",
         "无法读取元数据集合 {field}：{error}",

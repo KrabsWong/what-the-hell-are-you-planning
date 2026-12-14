@@ -87,7 +87,6 @@ fn claim_before_spawn_survives_crash_without_a_launch_record() {
     assert_eq!(status.signal(), Some(libc::SIGABRT), "child was not abrupt");
     let path = root.join("workspace.sqlite3");
     assert_eq!(count(&path, "runs"), 1);
-    assert_eq!(count(&path, "automation_occurrences"), 0);
     assert!(
         !root.join("launches.log").exists(),
         "no process was started before the claim crash"

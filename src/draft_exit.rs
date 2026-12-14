@@ -9,7 +9,6 @@
 //! must come from a real save entry point: a decision proceeds only after a
 //! confirmed save, never on "no error observed".
 
-use crate::automation_views::AutomationDraft;
 use crate::navigation_context::{DismissibleSurface, NavigationTarget};
 
 /// A surface that can hold user input the user did not commit yet.
@@ -18,12 +17,7 @@ pub(crate) enum DraftSurface {
     TaskEdit {
         task: u64,
     },
-    /// `editing` is `Some(id)` for an existing definition, `None` for a new one.
-    AutomationWizard {
-        editing: Option<u64>,
-    },
-    /// The project research request composer, topic replan and automation
-    /// request composer.
+    /// The project research request composer and topic replan request composer.
     PlanningRequest,
     /// The inline composer on the Market research page. Preserved as a page
     /// draft (destination + text).
@@ -44,15 +38,12 @@ pub(crate) enum DraftClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecisionSurface {
     TaskEdit { task: u64 },
-    AutomationWizard { editing: Option<u64> },
     PlanningRequest,
 }
 
 pub(crate) fn draft_class(surface: DraftSurface) -> DraftClass {
     match surface {
-        DraftSurface::TaskEdit { .. }
-        | DraftSurface::AutomationWizard { .. }
-        | DraftSurface::PlanningRequest => DraftClass::Decision,
+        DraftSurface::TaskEdit { .. } | DraftSurface::PlanningRequest => DraftClass::Decision,
         DraftSurface::ResearchComposer => DraftClass::Preserved,
     }
 }
@@ -60,9 +51,6 @@ pub(crate) fn draft_class(surface: DraftSurface) -> DraftClass {
 pub(crate) fn decision_surface(surface: DraftSurface) -> Option<DecisionSurface> {
     match surface {
         DraftSurface::TaskEdit { task } => Some(DecisionSurface::TaskEdit { task }),
-        DraftSurface::AutomationWizard { editing } => {
-            Some(DecisionSurface::AutomationWizard { editing })
-        }
         DraftSurface::PlanningRequest => Some(DecisionSurface::PlanningRequest),
         DraftSurface::ResearchComposer => None,
     }
@@ -81,16 +69,6 @@ pub(crate) struct TaskEditValues {
 /// Any difference in a task-editor field is unsaved user input.
 pub(crate) fn task_edit_dirty(stored: &TaskEditValues, current: &TaskEditValues) -> bool {
     stored != current
-}
-
-/// A whole automation form, including the reviewed plan. `AutomationDraft`
-/// excludes the wizard step, so moving between steps is not dirt. The caller
-/// must rebase the baseline when the wizard accepts a plan for its own attempt.
-pub(crate) fn automation_draft_dirty(
-    baseline: &AutomationDraft,
-    current: &AutomationDraft,
-) -> bool {
-    baseline != current
 }
 
 /// Text draft comparison used by the planning composer and the Market research
@@ -127,9 +105,6 @@ pub(crate) enum ExitTarget {
     Recent {
         task: u64,
         surface: crate::navigation_context::RecentSurface,
-    },
-    CancelWizard {
-        editing: Option<u64>,
     },
     CancelPlanning,
 }
@@ -196,17 +171,14 @@ pub(crate) fn resolve_decision(
 pub(crate) fn decision_title(surface: DecisionSurface) -> &'static str {
     match surface {
         DecisionSurface::TaskEdit { .. } => "Save this task edit?",
-        DecisionSurface::AutomationWizard { .. } => "Save this automation draft?",
         DecisionSurface::PlanningRequest => "Save this research request?",
     }
 }
 
-/// The primary label states exactly what Save does. The automation wording is
-/// intentionally "Save draft and continue": saving never enables or runs.
+/// The primary label states exactly what Save does.
 pub(crate) fn save_action_label(surface: DecisionSurface) -> &'static str {
     match surface {
         DecisionSurface::TaskEdit { .. } => "Save changes and continue",
-        DecisionSurface::AutomationWizard { .. } => "Save draft and continue",
         DecisionSurface::PlanningRequest => "Save request and continue",
     }
 }
@@ -227,9 +199,6 @@ pub(crate) fn blocking_message(surface: DecisionSurface) -> &'static str {
         DecisionSurface::TaskEdit { .. } => {
             "Finish, save or discard the open task edit before opening a search result."
         }
-        DecisionSurface::AutomationWizard { .. } => {
-            "Finish, save or discard the automation draft before opening a search result."
-        }
         DecisionSurface::PlanningRequest => {
             "Finish, save or discard the research request before opening a search result."
         }
@@ -243,9 +212,6 @@ pub(crate) fn decision_explanation(surface: DecisionSurface) -> &'static str {
         DecisionSurface::TaskEdit { .. } => {
             "These edits exist only in this form. Save them, discard them, or stay here."
         }
-        DecisionSurface::AutomationWizard { .. } => {
-            "These fields exist only in this form. Saving stores a draft and never enables or runs the automation."
-        }
         DecisionSurface::PlanningRequest => {
             "This request exists only in this form. Save it for later, discard it, or stay here. Generating a plan is a separate action."
         }
@@ -255,15 +221,6 @@ pub(crate) fn decision_explanation(surface: DecisionSurface) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::AutomationShape;
-    use crate::automation_schedule::CatchUp;
-    use crate::automation_views::AutomationDraftDefaults;
-
-    fn baseline() -> AutomationDraft {
-        AutomationDraft::new(&AutomationDraftDefaults {
-            timezone: "Asia/Shanghai".into(),
-        })
-    }
 
     fn task_values() -> TaskEditValues {
         TaskEditValues {
@@ -301,60 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_dirty_covers_shape_schedule_policy_and_plan() {
-        let base = baseline();
-        assert!(!automation_draft_dirty(&base, &base.clone()));
-
-        let mut changed = base.clone();
-        changed.shape = AutomationShape::Research;
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.kind = crate::automation_views::AutomationKind::Interval;
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.interval_in_hours = true;
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.catch_up = CatchUp::SkipAll;
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.weekdays = [false; 7];
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.timezone = "UTC".into();
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.timeout = "45".into();
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.objective = "New objective".into();
-        assert!(automation_draft_dirty(&base, &changed));
-
-        let mut changed = base.clone();
-        changed.plan = Some(crate::automation_execution::build_template("Plan", "Output").unwrap());
-        assert!(automation_draft_dirty(&base, &changed));
-    }
-
-    #[test]
-    fn a_rebased_plan_is_not_dirt() {
-        let mut base = baseline();
-        let plan = crate::automation_execution::build_template("Plan", "Output").unwrap();
-        base.plan = Some(plan.clone());
-        let mut current = base.clone();
-        current.name = "Named".into();
-        assert!(automation_draft_dirty(&base, &current));
-        current.name.clear();
-        assert!(!automation_draft_dirty(&base, &current));
-    }
-
-    #[test]
     fn text_drafts_ignore_whitespace_but_detect_real_edits() {
         assert!(!text_draft_dirty("", "  \n"));
         assert!(!text_draft_dirty("Prefilled", "Prefilled  "));
@@ -366,10 +269,6 @@ mod tests {
     fn decision_classes_match_the_approved_policy() {
         assert_eq!(
             draft_class(DraftSurface::TaskEdit { task: 1 }),
-            DraftClass::Decision
-        );
-        assert_eq!(
-            draft_class(DraftSurface::AutomationWizard { editing: None }),
             DraftClass::Decision
         );
         assert_eq!(
@@ -386,15 +285,15 @@ mod tests {
     #[test]
     fn save_never_proceeds_without_a_confirmed_result() {
         let pending = PendingExit {
-            surface: DecisionSurface::AutomationWizard { editing: None },
-            target: ExitTarget::Navigate(NavigationTarget::AutomationList),
+            surface: DecisionSurface::TaskEdit { task: 1 },
+            target: ExitTarget::Navigate(NavigationTarget::SettingsPage),
             error: None,
             notice: None,
             from_search: false,
         };
         assert_eq!(
             resolve_decision(&pending, ExitDecision::Save, SaveOutcome::Saved),
-            DecisionOutcome::Proceed(ExitTarget::Navigate(NavigationTarget::AutomationList))
+            DecisionOutcome::Proceed(ExitTarget::Navigate(NavigationTarget::SettingsPage))
         );
         assert_eq!(
             resolve_decision(
@@ -418,7 +317,7 @@ mod tests {
         }
         assert_eq!(
             resolve_decision(&pending, ExitDecision::Discard, SaveOutcome::Saved),
-            DecisionOutcome::Proceed(ExitTarget::Navigate(NavigationTarget::AutomationList))
+            DecisionOutcome::Proceed(ExitTarget::Navigate(NavigationTarget::SettingsPage))
         );
         assert_eq!(
             resolve_decision(&pending, ExitDecision::Stay, SaveOutcome::Saved),
@@ -428,10 +327,6 @@ mod tests {
 
     #[test]
     fn action_labels_are_explicit_and_english() {
-        assert_eq!(
-            save_action_label(DecisionSurface::AutomationWizard { editing: Some(1) }),
-            "Save draft and continue"
-        );
         assert_eq!(
             save_action_label(DecisionSurface::TaskEdit { task: 1 }),
             "Save changes and continue"
@@ -444,16 +339,12 @@ mod tests {
         assert_eq!(stay_action_label(), "Stay");
         for surface in [
             DecisionSurface::TaskEdit { task: 1 },
-            DecisionSurface::AutomationWizard { editing: None },
             DecisionSurface::PlanningRequest,
         ] {
             assert!(!decision_title(surface).is_empty());
             assert!(!decision_explanation(surface).is_empty());
             assert!(!blocking_message(surface).is_empty());
         }
-        assert!(
-            blocking_message(DecisionSurface::AutomationWizard { editing: None })
-                .contains("automation draft")
-        );
+        assert!(blocking_message(DecisionSurface::TaskEdit { task: 1 }).contains("task edit"));
     }
 }

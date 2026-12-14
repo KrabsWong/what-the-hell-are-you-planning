@@ -51,7 +51,6 @@ fn build_realistic_store(
             let topic_id = next_topic_id;
             store.push_topic(Topic {
                 replanned_from: None,
-                automation_id: None,
                 id: topic_id,
                 project_id,
                 name: format!("Topic {p}-{t}: Deep dive on market dynamics"),
@@ -63,7 +62,6 @@ fn build_realistic_store(
                 store.push_task(Task {
                     id: task_id,
                     created_at: "2026-12-01T00:00:00Z".into(),
-                    automation_id: None,
                     title: format!("Task {k} for topic {topic_id}"),
                     description: "Analyze primary filings and synthesize findings.".into(),
                     project_id,
@@ -83,7 +81,6 @@ fn build_realistic_store(
                     next_run_id += 1;
                     let run_id = next_run_id;
                     let run = AgentRun {
-                        automation_occurrence_id: None,
                         planning_owner: None,
                         deadline_at: None,
                         auto_retry_attempt: 0,
@@ -147,7 +144,7 @@ async fn perf_baseline_full_stack() {
 
     // 1. Store::clone + lookups
     let t_clone = Instant::now();
-    let mut cloned = store.clone();
+    let cloned = store.clone();
     let clone_elapsed = t_clone.elapsed();
     let t_lookup = Instant::now();
     let mut found = 0usize;
@@ -167,17 +164,7 @@ async fn perf_baseline_full_stack() {
         clone_elapsed, lookup_elapsed
     );
 
-    // 2. Store::merge_local_automations
-    let local_auto = Store::empty();
-    let t_merge = Instant::now();
-    let _merged = Store::merge_local_automations(cloned, &local_auto).unwrap();
-    eprintln!(
-        "[baseline] Store::merge_local_automations: {:?}",
-        t_merge.elapsed()
-    );
-    cloned = store.clone();
-
-    // 3. Server bootstrap::snapshot_json serialization
+    // 2. Server bootstrap::snapshot_json serialization
     let t_snap = Instant::now();
     let snap = bootstrap::snapshot_json(&cloned);
     let snap_bytes = serde_json::to_vec(&snap).unwrap();
@@ -207,7 +194,7 @@ async fn perf_baseline_full_stack() {
     for (i, task) in cloned.tasks().iter().enumerate() {
         changes.push(json!({
             "table": "tasks",
-            "row": { "id": task.id, "position": i, "project_id": task.project_id, "topic_id": task.topic_id, "stage": task.stage.key(), "archived": task.archived, "automation_id": task.automation_id, "payload": serde_json::to_string(task).unwrap() }
+            "row": { "id": task.id, "position": i, "project_id": task.project_id, "topic_id": task.topic_id, "stage": task.stage.key(), "archived": task.archived, "payload": serde_json::to_string(task).unwrap() }
         }));
     }
     for (i, run) in cloned.runs().iter().enumerate() {
@@ -215,7 +202,7 @@ async fn perf_baseline_full_stack() {
         let output = val.as_object_mut().and_then(|o| o.remove("output")).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
         changes.push(json!({
             "table": "runs",
-            "row": { "id": run.id, "position": i, "task_id": run.task_id, "occurrence_id": run.automation_occurrence_id, "status": run.status, "research_kind": run.research_kind.map(|k| k.label()), "has_body": !output.is_empty(), "body_bytes": output.len(), "payload": val.to_string() }
+            "row": { "id": run.id, "position": i, "task_id": run.task_id, "status": run.status, "research_kind": run.research_kind.map(|k| k.label()), "has_body": !output.is_empty(), "body_bytes": output.len(), "payload": val.to_string() }
         }));
         if !output.is_empty() {
             changes.push(json!({

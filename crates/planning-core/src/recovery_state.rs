@@ -27,7 +27,6 @@ impl Store {
         let mut projects: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for task in self.tasks() {
             if self.task_is_archived(task.id)
-                || task.automation_id.is_some()
                 || task.stage.is_closed()
                 || task.parent_id.is_some()
                 || !task
@@ -63,7 +62,6 @@ impl Store {
             .iter()
             .filter(|run| {
                 run.project_plan.is_some()
-                    && !self.run_is_automation_owned(run)
                     && !self.run_is_archived(run)
                     && matches!(run.status.as_str(), "Interrupted" | "Recovering")
                     && self.planning_attempt_is_current(run.id)

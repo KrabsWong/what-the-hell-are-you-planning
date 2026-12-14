@@ -51,7 +51,6 @@ fn archived_topic_deletion_cascades_lazy_results_and_all_planning_attempts() {
         planning.planning_owner = Some(PlanningOwner {
             request_id: request,
             revision: 1,
-            automation_id: None,
         });
         planning_ids.push(planning.id);
         store.push_run(planning);
@@ -215,21 +214,6 @@ fn archive_deletion_refuses_active_and_recoverable_runs_without_mutation() {
         assert!(store.task(goal).is_some());
         assert_eq!(store.runs().len(), 1);
     }
-}
-
-#[test]
-fn archive_deletion_refuses_automation_owned_targets_and_descendants() {
-    let (mut store, topic, goal, steps) = fixture();
-    store.set_topic_archived(topic, true).unwrap();
-    store.task_mut(goal).unwrap().automation_id = Some(99);
-    assert!(store.archive_deletion(ArchiveTarget::Task(goal)).is_err());
-    store.task_mut(goal).unwrap().automation_id = None;
-    store.task_mut(steps[0]).unwrap().automation_id = Some(99);
-    assert!(store.archive_deletion(ArchiveTarget::Task(goal)).is_err());
-    assert!(store.archive_deletion(ArchiveTarget::Topic(topic)).is_err());
-    store.task_mut(steps[0]).unwrap().automation_id = None;
-    store.topic_mut(topic).unwrap().automation_id = Some(99);
-    assert!(store.archive_deletion(ArchiveTarget::Topic(topic)).is_err());
 }
 
 #[test]

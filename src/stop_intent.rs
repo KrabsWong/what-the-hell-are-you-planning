@@ -1,11 +1,11 @@
-//! Best-effort durable stop intent for the T13 S1 emergency-stop exception.
+//! Best-effort durable stop intent for runs the user explicitly stopped.
 //!
 //! This is deliberately a small workspace-local sidecar rather than a new Store
-//! field or a second execution engine. It records only occurrence/run identity,
-//! so it stays portable and survives a normal workspace save failure. A malformed
-//! or unsupported file is reported; the app stays viewable, but automation
-//! recovery/admission is paused until the file is resolved. Mutations never
-//! rewrite a file whose version is newer than this build understands.
+//! field or a second execution engine. It records only the run identity, so it
+//! stays portable and survives a normal workspace save failure. A malformed or
+//! unsupported file is reported; the app stays viewable, but recovery is paused
+//! until the file is resolved. Mutations never rewrite a file whose version is
+//! newer than this build understands.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,9 +16,9 @@ const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StopRecord {
-    pub occurrence: u64,
+    /// The stopped run. A record with no matching run is simply retired.
     #[serde(default)]
-    pub run_ids: Vec<u64>,
+    pub run_id: u64,
     pub requested_at: i64,
     #[serde(default)]
     pub reason: String,
@@ -56,7 +56,7 @@ pub(crate) fn load(workspace_root: &Path) -> (Vec<StopRecord>, Option<String>) {
             return (
                 Vec::new(),
                 Some(format!(
-                    "Automation recovery is paused because the stop-intent file is malformed: {error}"
+                    "Run recovery is paused because the stop-intent file is malformed: {error}"
                 )),
             );
         }
@@ -65,7 +65,7 @@ pub(crate) fn load(workspace_root: &Path) -> (Vec<StopRecord>, Option<String>) {
         return (
             Vec::new(),
             Some(format!(
-                "Automation recovery is paused because stop intents come from a newer application version (version {}).",
+                "Run recovery is paused because stop intents come from a newer application version (version {}).",
                 file.version
             )),
         );
@@ -73,21 +73,24 @@ pub(crate) fn load(workspace_root: &Path) -> (Vec<StopRecord>, Option<String>) {
     (file.records, None)
 }
 
-/// Record or replace the intent for one occurrence. Atomic within the workspace.
+/// Record or replace the intent for one run. Atomic within the workspace.
+///
+/// Run cancellation stores this record so an interrupted save can never restart
+/// the stopped run after a relaunch.
+#[allow(dead_code)]
 pub(crate) fn record(workspace_root: &Path, record: &StopRecord) -> Result<(), String> {
     let mut file = read_file(workspace_root)?;
     file.version = VERSION;
-    file.records
-        .retain(|value| value.occurrence != record.occurrence);
+    file.records.retain(|value| value.run_id != record.run_id);
     file.records.push(record.clone());
     write_file(workspace_root, &file)
 }
 
-/// Clear one occurrence after a durable stop or a terminal resolution.
-pub(crate) fn clear(workspace_root: &Path, occurrence: u64) -> Result<(), String> {
+/// Clear one run after a durable stop or a terminal resolution.
+pub(crate) fn clear(workspace_root: &Path, run_id: u64) -> Result<(), String> {
     let mut file = read_file(workspace_root)?;
     file.version = VERSION;
-    file.records.retain(|value| value.occurrence != occurrence);
+    file.records.retain(|value| value.run_id != run_id);
     write_file(workspace_root, &file)
 }
 
@@ -190,8 +193,7 @@ mod tests {
         assert!(empty.is_empty());
         assert!(error.is_none());
         let record = StopRecord {
-            occurrence: 7,
-            run_ids: vec![3, 4],
+            run_id: 7,
             requested_at: 1_000,
             reason: "user stop".into(),
         };
@@ -215,8 +217,7 @@ mod tests {
     fn write_completes_atomically_without_leaving_a_temporary_file() {
         let root = directory();
         let record = StopRecord {
-            occurrence: 9,
-            run_ids: vec![5],
+            run_id: 9,
             requested_at: 2_000,
             reason: "qa".into(),
         };
@@ -239,11 +240,10 @@ mod tests {
     fn mutation_never_down_converts_or_rewrites_a_future_journal() {
         let root = directory();
         fs::create_dir_all(journal_path(&root).parent().unwrap()).unwrap();
-        let original = br#"{"version":99,"unknown_future_field":{"keep":true},"records":[{"occurrence":1,"run_ids":[2],"requested_at":1,"reason":"future"}]}"#;
+        let original = br#"{"version":99,"unknown_future_field":{"keep":true},"records":[{"run_id":1,"requested_at":1,"reason":"future"}]}"#;
         fs::write(journal_path(&root), original).unwrap();
         let record = StopRecord {
-            occurrence: 7,
-            run_ids: vec![3],
+            run_id: 7,
             requested_at: 2_000,
             reason: "must not write".into(),
         };
@@ -268,12 +268,21 @@ mod tests {
 
         fs::write(
             journal_path(&root),
-            br#"{"version":99,"records":[{"occurrence":1}]}"#,
+            br#"{"version":99,"records":[{"run_id":1}]}"#,
         )
         .unwrap();
         let (records, error) = load(&root);
         assert!(records.is_empty());
         assert!(error.is_some());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_record_without_a_run_identity_deserializes_to_zero() {
+        // Files written by an older build carry a different identity field; they
+        // must load without blocking startup and are retired by reconciliation.
+        let record: StopRecord =
+            serde_json::from_str(r#"{"requested_at":5,"reason":"legacy"}"#).unwrap();
+        assert_eq!(record.run_id, 0);
     }
 }

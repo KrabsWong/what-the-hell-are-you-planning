@@ -252,11 +252,9 @@ impl TaskApp {
             .tasks()
             .iter()
             .filter(|t| {
-                t.automation_id.is_none()
-                    && self
-                        .store
-                        .task_topic(t.id)
-                        .is_some_and(|t| t.id == dialog.topic)
+                self.store
+                    .task_topic(t.id)
+                    .is_some_and(|t| t.id == dialog.topic)
             })
             .count();
         let blockers = self

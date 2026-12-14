@@ -314,7 +314,6 @@ fn is_transient_progress_toast(message: &str) -> bool {
                 | "Report publication · Pushed · verifying live page"
         )
         || trimmed == "Deleting archived research…"
-        || (trimmed.contains("research running") && trimmed.contains("automation running"))
 }
 
 fn infer_toast_tone(message: &str) -> NoticeTone {
@@ -363,21 +362,6 @@ impl TaskApp {
                 let tone = infer_toast_tone(&self.toast);
                 let message = self.toast.clone();
                 self.push_floating_toast(tone, message, cx);
-            }
-        }
-        if self.automation_ui.feedback != self.last_floating_automation_feedback {
-            self.last_floating_automation_feedback = self.automation_ui.feedback.clone();
-            if let Some(feedback) = &self.automation_ui.feedback {
-                match feedback {
-                    Ok(message) if !is_transient_progress_toast(message) => {
-                        self.push_floating_toast(NoticeTone::Success, message.clone(), cx);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let err = error.clone();
-                        self.push_floating_toast(NoticeTone::Danger, err, cx);
-                    }
-                }
             }
         }
     }
@@ -648,7 +632,6 @@ impl Render for TaskApp {
         // here because the pump has no Window.
         self.apply_deferred_ui(window, cx);
         self.apply_pending_result_navigation(window, cx);
-        self.apply_pending_period(window, cx);
         self.sync_floating_toasts(cx);
         if self.navigation.pending_saved_exit.is_some() {
             let weak = cx.weak_entity();
@@ -846,8 +829,6 @@ impl Render for TaskApp {
                     && this.planning_destination.is_none()
                     && this.planning_destination_error.is_none()
                     && this.directory_project.is_none()
-                    && !this.settings_overlay()
-                    && this.period_overlay().is_none()
                 {
                     this.request_back(w, cx);
                     cx.stop_propagation();
@@ -1127,17 +1108,6 @@ impl Render for TaskApp {
                     .focus_trap("project-focus", &self.modal_focus),
             );
         }
-        if self.settings_overlay() {
-            root = root.child(self.automation_settings_dialog(cx));
-        }
-        if self.period_overlay().is_some() {
-            root = root.child(self.retained_automation_result(cx));
-        } else {
-            self.automation_result_surface = None;
-        }
-        if self.planning_attempt_overlay().is_some() {
-            root = root.child(self.planning_attempt_dialog(cx));
-        }
         // Global search is the topmost surface. Opening it from a dialog must not
         // dismiss that dialog; Escape closes only the search overlay.
         if self.global_search_ui.open {
@@ -1150,20 +1120,6 @@ impl Render for TaskApp {
         root.into_any_element()
     }
 }
-pub(crate) fn stage_color_for_definition(
-    status: crate::automation::DefinitionStatus,
-    cx: &App,
-) -> u32 {
-    let colors = palette(cx);
-    match status {
-        crate::automation::DefinitionStatus::Enabled => colors.success,
-        crate::automation::DefinitionStatus::Paused => colors.warning,
-        crate::automation::DefinitionStatus::Draft => colors.secondary,
-        crate::automation::DefinitionStatus::NeedsAttention => colors.danger,
-        crate::automation::DefinitionStatus::Archived => colors.muted,
-    }
-}
-
 fn append_children(tasks: &[Task], id: u64, collapsed: &[u64], out: &mut Vec<Task>) {
     for t in tasks.iter().filter(|t| t.parent_id == Some(id)) {
         out.push(t.clone());
@@ -1197,7 +1153,7 @@ mod tests {
             split_toast_lines("Request saved · review the research understanding when ready"),
             ("Request saved", Some("review the research understanding when ready"))
         );
-        assert_eq!(split_toast_lines("Automation enabled"), ("Automation enabled", None));
+        assert_eq!(split_toast_lines("Project archived"), ("Project archived", None));
     }
 
     #[test]

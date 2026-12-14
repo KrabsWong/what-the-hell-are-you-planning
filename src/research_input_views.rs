@@ -19,12 +19,7 @@ use gpui_kit::*;
 pub(crate) fn edit_impact_note(app: &TaskApp, id: u64, cx: &App) -> Option<AnyElement> {
     let task = app.store.task(id)?;
     let colors = palette(cx);
-    let (heading, body) = if crate::research_input::automation_owned_task(&app.store, id) {
-        (
-            "Automation period input",
-            "Period execution inputs are frozen. Edit the automation definition and replan future periods; labels and due date remain metadata.",
-        )
-    } else if task.research.is_some() {
+    let (heading, body) = if task.research.is_some() {
         (
             "Research input",
             "Title, description, project, comments and materials change the research input. Moving the stage to Backlog or Cancelled withdraws approval as a lifecycle action. Labels and due date are presentation metadata.",

@@ -163,7 +163,6 @@ struct SettingsDelta {
     model_profiles: Option<(Vec<ModelProfile>, Vec<ModelProfile>)>,
     active_model_profile: Option<(Option<String>, Option<String>)>,
     max_concurrent_runs: Option<(usize, usize)>,
-    max_concurrent_automations: Option<(usize, usize)>,
     appearance: Option<(Appearance, Appearance)>,
     report_publishing: Option<(PublishingConfig, PublishingConfig)>,
     notification_config: Option<(NotificationConfig, NotificationConfig)>,
@@ -192,10 +191,6 @@ impl SettingsDelta {
         check!(model_profiles, &store.model_profiles().to_vec());
         check!(active_model_profile, store.active_model_profile());
         check!(max_concurrent_runs, &store.max_concurrent_runs());
-        check!(
-            max_concurrent_automations,
-            &store.max_concurrent_automations()
-        );
         check!(appearance, &store.appearance());
         check!(report_publishing, store.report_publishing());
         check!(notification_config, store.notification_config());
@@ -220,9 +215,6 @@ impl SettingsDelta {
         if let Some((before, _)) = &self.max_concurrent_runs {
             store.set_max_concurrent_runs(*before);
         }
-        if let Some((before, _)) = &self.max_concurrent_automations {
-            store.set_max_concurrent_automations(*before);
-        }
         if let Some((before, _)) = &self.appearance {
             store.set_appearance(*before);
         }
@@ -245,7 +237,6 @@ struct SettingsBefore {
     model_profiles: Vec<ModelProfile>,
     active_model_profile: Option<String>,
     max_concurrent_runs: usize,
-    max_concurrent_automations: usize,
     appearance: Appearance,
     report_publishing: PublishingConfig,
     notification_config: NotificationConfig,
@@ -260,7 +251,6 @@ impl SettingsBefore {
             model_profiles: store.model_profiles().to_vec(),
             active_model_profile: store.active_model_profile().clone(),
             max_concurrent_runs: store.max_concurrent_runs(),
-            max_concurrent_automations: store.max_concurrent_automations(),
             appearance: store.appearance(),
             report_publishing: store.report_publishing().clone(),
             notification_config: store.notification_config().clone(),
@@ -280,10 +270,6 @@ impl SettingsBefore {
             model_profiles: field!(model_profiles, &store.model_profiles().to_vec()),
             active_model_profile: field!(active_model_profile, store.active_model_profile()),
             max_concurrent_runs: field!(max_concurrent_runs, &store.max_concurrent_runs()),
-            max_concurrent_automations: field!(
-                max_concurrent_automations,
-                &store.max_concurrent_automations()
-            ),
             appearance: field!(appearance, &store.appearance()),
             report_publishing: field!(report_publishing, store.report_publishing()),
             notification_config: field!(notification_config, store.notification_config()),
@@ -1266,7 +1252,6 @@ fn invert_settings(delta: &SettingsDelta) -> SettingsDelta {
         model_profiles: swap(&delta.model_profiles),
         active_model_profile: swap(&delta.active_model_profile),
         max_concurrent_runs: swap(&delta.max_concurrent_runs),
-        max_concurrent_automations: swap(&delta.max_concurrent_automations),
         appearance: swap(&delta.appearance),
         report_publishing: swap(&delta.report_publishing),
         notification_config: swap(&delta.notification_config),
@@ -2087,7 +2072,6 @@ mod tests {
             research_kind: None,
             sources: Vec::new(),
             input_signature: String::new(),
-            automation_occurrence_id: None,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -2134,7 +2118,6 @@ mod tests {
             store.push_task(Task {
                 id,
                 created_at: String::new(),
-                automation_id: None,
                 title: format!("Step {index}"),
                 description: format!("Step {index}"),
                 project_id: 1,
@@ -2240,7 +2223,6 @@ mod tests {
             id: 1,
             project_id: 1,
             topic_id: Some(topic),
-            automation_id: None,
             expected_result: None,
             revision: 1,
             provisional_topic_name: None,
@@ -2260,7 +2242,7 @@ mod tests {
         });
         fresh.research_config_mut().models = store.research_config().models.clone();
         fresh.set_default_model(store.default_model().clone());
-        let mut store = match fresh.with_loaded_tracked(runs, Vec::new(), Vec::new()) {
+        let mut store = match fresh.with_loaded_tracked(runs) {
             Ok(restored) => restored,
             Err((_, error)) => panic!("scale fixture failed: {error}"),
         };
@@ -2373,7 +2355,7 @@ mod tests {
         }
         fresh.research_config_mut().models = store.research_config().models.clone();
         fresh.set_default_model(store.default_model().clone());
-        store = match fresh.with_loaded_tracked(runs, Vec::new(), Vec::new()) {
+        store = match fresh.with_loaded_tracked(runs) {
             Ok(restored) => restored,
             Err((_, error)) => panic!("large history fixture failed: {error}"),
         };

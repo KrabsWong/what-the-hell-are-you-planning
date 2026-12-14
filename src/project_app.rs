@@ -506,11 +506,7 @@ impl TaskApp {
         start: bool,
         cx: &mut Context<Self>,
     ) -> RequestCaptureOutcome {
-        let project_is_automation = self
-            .store
-            .project(project)
-            .is_some_and(|project| project.kind == crate::domain::ProjectKind::Automation);
-        if self.server_research_mode() && !project_is_automation {
+        if self.server_research_mode() {
             if input.trim().is_empty() {
                 let error = "Describe the research you need before generating a plan.".to_string();
                 self.error = error.clone();
@@ -697,7 +693,7 @@ impl TaskApp {
                 .store
                 .research_requests()
                 .iter()
-                .any(|request| request.id == id && !self.store.request_is_automation_owned(request))
+                .any(|request| request.id == id)
         {
             let Some(topic) = self
                 .store
@@ -806,7 +802,6 @@ impl TaskApp {
             .find(|request| request.id == id)
             .cloned()
             && self.server_research_mode()
-            && !self.store.request_is_automation_owned(&request)
         {
             let Some(topic) = request.topic_id else {
                 self.error = "This research request has no topic on the central server.".into();
@@ -900,24 +895,8 @@ impl TaskApp {
                     crate::app::LaunchIntent::RequestPlan { request_id: id },
                     cx,
                 );
-                if (self.store.runs().iter().any(|r| r.id == run_id)
-                    || self.has_inflight_admission(run_id))
-                    && let Some(automation) = self
-                        .store
-                        .research_requests()
-                        .iter()
-                        .find(|r| r.id == id)
-                        .and_then(|r| r.automation_id)
-                {
-                    self.automation_ui.planning_automation = Some(automation);
-                    self.automation_ui.planning_run = Some(run_id);
-                }
                 if navigate && let Some(dispatch) = dispatch {
-                    if dispatch.automation_owned {
-                        self.open_run_progress(dispatch);
-                    } else {
-                        self.show_task_result(dispatch.run_id, cx);
-                    }
+                    self.show_task_result(dispatch.run_id, cx);
                 }
                 if !self.store.runs().iter().any(|r| r.id == run_id) {
                     self.store.request_mut(id).unwrap().planning_run_id = None;
@@ -931,35 +910,15 @@ impl TaskApp {
         }
     }
 
-    pub fn finalize_project_plan(&mut self, index: usize, cx: Option<&mut Context<Self>>) {
+    pub fn finalize_project_plan(&mut self, index: usize, _cx: Option<&mut Context<Self>>) {
         let run = self.store.runs()[index].clone();
         let project = run.project_plan.unwrap();
         if run.status != "Succeeded" {
-            if let Some(automation) = self
-                .store
-                .request_for_run(run.id)
-                .and_then(|request| request.automation_id)
-                && self.automation_ui.planning_automation == Some(automation)
-            {
-                self.automation_ui.planning_automation = None;
-                self.automation_ui.planning_run = None;
-                self.automation_ui.feedback = Some(Err(
-                    "Planning failed. The draft is unchanged; retry planning against the same request."
-                        .into(),
-                ));
-            }
             return;
         }
         let mut understood_request = None;
-        let mut planned_automation = None;
-        let plan_automation = self
-            .store
-            .request_for_run(run.id)
-            .and_then(|request| request.automation_id);
         let result = if let Some(request) = self.store.request_for_run(run.id) {
             let request_id = request.id;
-            let automation = request.automation_id;
-            let request_revision = request.revision;
             if self.store.request_plan_signature(request_id).ok().as_ref()
                 != Some(&run.input_signature)
             {
@@ -968,7 +927,7 @@ impl TaskApp {
                     .unwrap()
                     .status = "Stale".into();
                 Err("Research destination changed during planning. Review the saved request and generate again.".into())
-            } else if (automation.is_some() || request.understanding_required)
+            } else if request.understanding_required
                 && !self.store.planning_attempt_is_current(run.id)
             {
                 self.store
@@ -980,24 +939,9 @@ impl TaskApp {
                 self.store
                     .apply_request_understanding(request_id, &run.output)
                     .map(|_| {
-                        understood_request = Some((request_id, automation));
+                        understood_request = Some(request_id);
                         vec![]
                     })
-            } else if let Some(automation) = automation {
-                // The reviewed plan becomes the frozen template for this automation.
-                // No topic or goal is created here; each period instantiates them.
-                let applied = self.store.apply_automation_template(
-                    automation,
-                    request_id,
-                    request_revision,
-                    &run.input_signature,
-                    &run.output,
-                    chrono::Utc::now().timestamp(),
-                );
-                if applied.is_ok() {
-                    planned_automation = Some(automation);
-                }
-                applied.map(|_| vec![])
             } else if !request.goal_ids.is_empty() {
                 self.store.regenerate_request_plan(request_id, &run.output)
             } else {
@@ -1025,20 +969,9 @@ impl TaskApp {
         };
         match result {
             Ok(ids) => {
-                if let Some((_, automation)) = understood_request {
+                if understood_request.is_some() {
                     self.toast =
                         "Research understanding ready · confirm it before generating goals".into();
-                    self.error.clear();
-                    if let (Some(automation), Some(cx)) = (automation, cx) {
-                        self.automation_understanding_ready(automation, run.id, cx);
-                    }
-                    return;
-                }
-                // A plan is a durable external result, not part of a UI undo entry.
-                if let Some(automation) = planned_automation {
-                    if let Some(cx) = cx {
-                        self.automation_plan_ready(automation, run.id, cx);
-                    }
                     self.error.clear();
                     return;
                 }
@@ -1056,17 +989,6 @@ impl TaskApp {
                 stored.logs.push(format!("[project planning] {e}"));
                 self.error = e;
                 self.toast = "Project plan rejected · review output and retry".into();
-                // Do not leave a saved draft stuck on "Planning…" after the
-                // planner fails.
-                if let Some(automation) = plan_automation
-                    && self.automation_ui.planning_automation == Some(automation)
-                {
-                    self.automation_ui.planning_automation = None;
-                    self.automation_ui.planning_run = None;
-                    self.automation_ui.feedback = Some(Err(
-                        "Planning failed. Open the draft and retry planning.".into(),
-                    ));
-                }
             }
         }
     }
@@ -1080,12 +1002,7 @@ impl TaskApp {
         else {
             return;
         };
-        if self.server_research_mode()
-            && self
-                .store
-                .task(goal)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             let topic = self
                 .store
                 .task(goal)
@@ -1095,7 +1012,6 @@ impl TaskApp {
                 && self.store.tasks().iter().any(|task| {
                     task.topic_id == Some(topic)
                         && task.stage == Stage::Backlog
-                        && task.automation_id.is_none()
                         && task.research.as_ref().is_some_and(|research| {
                             research.kind == crate::research::ResearchKind::Goal
                         })

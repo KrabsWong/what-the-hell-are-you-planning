@@ -27,7 +27,6 @@ Because `planning-server` already owns the authoritative `Store`, `Engine`, `Eve
 
 ### Non-goals
 
-- Controlling macOS-local Automations (`ProjectKind::Automation`) from Telegram. Automations remain strictly local to macOS per `docs/solutions/SOLUTION_CENTRAL_SERVER.md`.
 - Multi-user/multi-tenant bot hosting, public group-chat moderation, or per-user OAuth.
 - Streaming every `RunTextDelta` token to Telegram (which would hit Telegram Bot API rate limits); Telegram receives milestone state transitions and concise summaries, with full output available via `/report` (`sendDocument`) or the macOS UI.
 - Enabling `ego(lite)` browser execution from Telegram; server runs always keep `browser_enabled = false`.
@@ -197,3 +196,4 @@ Implemented in this order:
 - **2026-12-07 (drill-down UX)**: Enhanced `/projects` to display each project's topics inline (with direct topic buttons), enhanced `/topic <id>` and `cb:topic:<topic_id>` to automatically display available reports and publication metadata below, and enhanced `/report [run_id]` / `cb:report:<run_id>` to include the corresponding publication delivery URL (`Publication::url()`).
 - **2026-12-07 (`@BotFather`-style menu navigation)**: Simplified `/projects` to list only projects (no inline topics clutter); clicking a project edits the menu in place (`edit_message_text`) to show its topics with a `« Back to Projects` (`nav:projects`) button; clicking a topic edits the menu in place to show its reports with `« Back to Topics` (`nav:topics:<project_id>`) and `« Back to Projects` buttons.
 - **2026-12-08**: Completed the drill-down contract: the topic overview now includes the topic status, `/report` delivery carries a `« Back to Topic` button, and `tests/telegram_bot.rs` asserts projects-only `/projects`, in-place project/topic edits, both back-navigation paths, and report delivery navigation.
+- **2026-12-14**: Removed the scheduled-task non-goal because the product no longer models scheduled tasks. The bot remains limited to ordinary Research lifecycle operations.

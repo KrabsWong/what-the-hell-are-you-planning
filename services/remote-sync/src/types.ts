@@ -51,9 +51,6 @@ export type SyncTable =
   | "research_requests"
   | "tasks"
   | "policies"
-  | "automations"
-  | "occurrence_snapshots"
-  | "automation_occurrences"
   | "runs"
   | "run_bodies"
   | "publications";
@@ -81,18 +78,4 @@ export interface MigrateBatchRequest {
   table: SyncTable;
   rows: Array<Record<string, unknown>>;
   bump_rev?: boolean;
-}
-
-export interface LeaseAcquireRequest {
-  automation_id: number;
-  trigger_key: string;
-  device_id: number;
-  ttl_sec?: number;
-}
-
-export interface LeaseControlRequest {
-  automation_id: number;
-  trigger_key: string;
-  device_id: number;
-  ttl_sec?: number;
 }

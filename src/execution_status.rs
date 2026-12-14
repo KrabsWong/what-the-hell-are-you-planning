@@ -36,7 +36,6 @@ impl ExecutionStatusUi for ExecutionStatus {
         use gpui_kit::assets::IconName;
         match self {
             Self::Running | Self::Stage(Stage::InProgress) => IconName::CircleDot,
-            Self::Stopping => IconName::Loader,
             Self::Queued => IconName::ListOrdered,
             Self::Retrying => IconName::RotateCw,
             Self::Waiting => IconName::Clock,
@@ -51,7 +50,7 @@ impl ExecutionStatusUi for ExecutionStatus {
     /// Shared colored dot indicator with ripple animation for active states.
     ///
     /// Used everywhere execution status is displayed (sidebar tree, task detail
-    /// headers, step lists, recovery, automation runs, and attempt history) so
+    /// headers, step lists, recovery, and attempt history) so
     /// status semantics stay visually uniform across the entire application.
     fn status_dot(
         self,
@@ -68,7 +67,6 @@ impl ExecutionStatusUi for ExecutionStatus {
         let ripple_ms: Option<u64> = match self {
             Self::Running => Some(1500),
             Self::Retrying => Some(1100),
-            Self::Stopping => Some(1800),
             _ => None,
         };
         let core = div().size(px(dot_size)).rounded_full().bg(rgb(color));
@@ -134,7 +132,6 @@ impl ExecutionStatusUi for ExecutionStatus {
         let p = crate::appearance::palette(cx);
         match self {
             Self::Running | Self::Retrying => p.warning,
-            Self::Stopping => p.muted,
             Self::Blocked => p.danger,
             Self::Done => p.success,
             Self::Queued => p.accent,

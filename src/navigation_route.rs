@@ -9,7 +9,7 @@
 //! explicit user commands.
 //!
 //! The type system removes mutually exclusive destinations. Referential
-//! validity (a task/automation/occurrence/run still exists) is validated
+//! validity (a task/run still exists) is validated
 //! atomically before any mutation, so a rejected command leaves the state
 //! byte-for-byte unchanged.
 
@@ -25,8 +25,6 @@ pub(crate) type ProjectId = u64;
 pub(crate) type TopicId = u64;
 pub(crate) type TaskId = u64;
 pub(crate) type RunId = u64;
-pub(crate) type AutomationId = u64;
-pub(crate) type OccurrenceId = u64;
 pub(crate) type RequestId = u64;
 
 /// Hard upper bound. The grammar below only admits shorter stacks; the bound
@@ -44,8 +42,6 @@ pub(crate) enum DataScope {
     Topic(TopicId),
     Archive,
     MarketResearch,
-    Automations,
-    AutomationResults,
     Settings,
 }
 
@@ -65,23 +61,15 @@ pub(crate) enum SettingsSection {
     About,
 }
 
-/// What owns a result page. Automation planning attempts stay T23-owned
-/// history and are never admitted through an ownerless page.
+/// What owns a result page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResultOwner {
-    /// An ordinary research task's report. The task must not be automation-owned.
+    /// An ordinary research task's report.
     Task(TaskId),
     /// A Goal report or one of its ordinary child-step reports. The goal is a
     /// TaskId; the selected run may belong to the goal itself or to a child.
     Goal { goal: TaskId },
-    /// An automation step's report. All three identities are explicit.
-    AutomationTask {
-        automation: AutomationId,
-        occurrence: OccurrenceId,
-        task: TaskId,
-    },
-    /// A pending/completed ordinary research-request plan. Automation requests
-    /// are excluded; T23 owns automation planning-attempt history.
+    /// A pending/completed ordinary research-request plan.
     PlanningProgress { request: RequestId },
 }
 
@@ -194,57 +182,8 @@ impl SettingsPage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AutomationResultsPage {
-    filter: Option<AutomationId>,
-    history_limit: usize,
-}
 
-impl AutomationResultsPage {
-    pub(crate) fn new(filter: Option<AutomationId>, history_limit: usize) -> Self {
-        Self {
-            filter,
-            history_limit,
-        }
-    }
-    pub(crate) fn filter(&self) -> Option<AutomationId> {
-        self.filter
-    }
-    pub(crate) fn history_limit(&self) -> usize {
-        self.history_limit
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AutomationDetailPage {
-    automation: AutomationId,
-}
-
-impl AutomationDetailPage {
-    pub(crate) fn new(automation: AutomationId) -> Self {
-        Self { automation }
-    }
-    pub(crate) fn automation(&self) -> AutomationId {
-        self.automation
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AutomationEditorPage {
-    editing: Option<AutomationId>,
-}
-
-impl AutomationEditorPage {
-    pub(crate) fn new(editing: Option<AutomationId>) -> Self {
-        Self { editing }
-    }
-    pub(crate) fn editing(&self) -> Option<AutomationId> {
-        self.editing
-    }
-}
-
-/// The persistent page. Exactly one variant is the destination; a period is a
-/// typed overlay over an explicit Detail/Results base, not a fourth page flag.
+/// The persistent page. Exactly one variant is the destination.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Route {
     ResearchList(ResearchListPage),
@@ -252,10 +191,6 @@ pub(crate) enum Route {
     ResearchResult(ResearchResultPage),
     MarketResearch,
     Settings(SettingsPage),
-    AutomationList,
-    AutomationResults(AutomationResultsPage),
-    AutomationDetail(AutomationDetailPage),
-    AutomationEditor(AutomationEditorPage),
 }
 
 impl Route {
@@ -277,15 +212,6 @@ impl Route {
     pub(crate) fn research_result(owner: ResultOwner, run: Option<RunId>) -> Self {
         Self::ResearchResult(ResearchResultPage::new(owner, ResultSelection { run }))
     }
-    pub(crate) fn automation_detail(automation: AutomationId) -> Self {
-        Self::AutomationDetail(AutomationDetailPage::new(automation))
-    }
-    pub(crate) fn automation_editor(editing: Option<AutomationId>) -> Self {
-        Self::AutomationEditor(AutomationEditorPage::new(editing))
-    }
-    pub(crate) fn automation_results(filter: Option<AutomationId>, limit: usize) -> Self {
-        Self::AutomationResults(AutomationResultsPage::new(filter, limit))
-    }
 
     /// Projection used by sidebar/collection code during migration. It is
     /// derived, read-only and never stored beside the route.
@@ -303,13 +229,10 @@ impl Route {
                 Scope::Topic(id) => DataScope::Topic(*id),
                 Scope::Archive => DataScope::Archive,
                 Scope::Research => DataScope::MarketResearch,
-                Scope::Automations | Scope::AutomationRuns => DataScope::Automations,
                 Scope::Settings => DataScope::Settings,
             },
             Self::ResearchResult(page) => match page.owner() {
-                ResultOwner::Task(task)
-                | ResultOwner::Goal { goal: task }
-                | ResultOwner::AutomationTask { task, .. } => store
+                ResultOwner::Task(task) | ResultOwner::Goal { goal: task } => store
                     .task(task)
                     .map(|task| DataScope::Project(task.project_id))
                     .unwrap_or(DataScope::All),
@@ -322,9 +245,6 @@ impl Route {
             },
             Self::MarketResearch => DataScope::MarketResearch,
             Self::Settings(_) => DataScope::Settings,
-            Self::AutomationList => DataScope::Automations,
-            Self::AutomationResults(_) => DataScope::AutomationResults,
-            Self::AutomationDetail(_) | Self::AutomationEditor(_) => DataScope::Automations,
         }
     }
 
@@ -332,9 +252,7 @@ impl Route {
         match self {
             Self::ResearchTask(page) => Some(page.task()),
             Self::ResearchResult(page) => match page.owner() {
-                ResultOwner::Task(task)
-                | ResultOwner::Goal { goal: task }
-                | ResultOwner::AutomationTask { task, .. } => Some(task),
+                ResultOwner::Task(task) | ResultOwner::Goal { goal: task } => Some(task),
                 _ => None,
             },
             _ => None,
@@ -348,12 +266,7 @@ impl Route {
     /// The route this returns may still be rejected by `NavState::new` when an
     /// owner has disappeared (deleted project/topic); callers fall back to a
     /// valid route rather than keeping a contradictory page.
-    pub(crate) fn for_scope(
-        scope: &Scope,
-        all_status: AllStatus,
-        results_filter: Option<AutomationId>,
-        history_limit: usize,
-    ) -> Route {
+    pub(crate) fn for_scope(scope: &Scope, all_status: AllStatus) -> Route {
         use ResearchScope::*;
         match scope {
             Scope::All => Self::research_list(All, all_status),
@@ -361,8 +274,6 @@ impl Route {
             Scope::Topic(id) => Self::research_list(Topic(*id), all_status),
             Scope::Archive => Self::research_list(Archive, all_status),
             Scope::Research => Self::MarketResearch,
-            Scope::Automations => Self::AutomationList,
-            Scope::AutomationRuns => Self::automation_results(results_filter, history_limit.max(1)),
             Scope::Settings => Self::Settings(SettingsPage::new(SettingsSection::General)),
         }
     }
@@ -374,9 +285,9 @@ impl Route {
             Self::ResearchList(page) => research_scope_legacy(page.scope()),
             Self::ResearchTask(page) => page.base().clone(),
             Self::ResearchResult(page) => match page.owner() {
-                ResultOwner::Task(task)
-                | ResultOwner::Goal { goal: task }
-                | ResultOwner::AutomationTask { task, .. } => legacy_scope_for_task(store, task),
+                ResultOwner::Task(task) | ResultOwner::Goal { goal: task } => {
+                    legacy_scope_for_task(store, task)
+                }
                 ResultOwner::PlanningProgress { request } => store
                     .research_requests()
                     .iter()
@@ -386,10 +297,6 @@ impl Route {
             },
             Self::MarketResearch => Scope::Research,
             Self::Settings(_) => Scope::Settings,
-            Self::AutomationList | Self::AutomationDetail(_) | Self::AutomationEditor(_) => {
-                Scope::Automations
-            }
-            Self::AutomationResults(_) => Scope::AutomationRuns,
         }
     }
 }
@@ -415,7 +322,6 @@ fn legacy_scope_for_task(store: &Store, task: TaskId) -> Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditorTarget {
     Task(TaskId),
-    Automation { editing: Option<AutomationId> },
     PlanningRequest,
 }
 
@@ -425,13 +331,6 @@ pub(crate) enum Overlay {
     PlanningComposer,
     TaskEditor {
         task: TaskId,
-    },
-    AutomationSettings {
-        automation: AutomationId,
-    },
-    AutomationPeriod {
-        automation: AutomationId,
-        occurrence: OccurrenceId,
     },
     PlanningAttempt {
         run: RunId,
@@ -468,8 +367,6 @@ pub(crate) enum OverlayKind {
     Search,
     PlanningComposer,
     TaskEditor,
-    AutomationSettings,
-    AutomationPeriod,
     PlanningAttempt,
     ResearchImpactReview,
     PreviousVersions,
@@ -500,8 +397,6 @@ impl Overlay {
             Self::Search => OverlayKind::Search,
             Self::PlanningComposer => OverlayKind::PlanningComposer,
             Self::TaskEditor { .. } => OverlayKind::TaskEditor,
-            Self::AutomationSettings { .. } => OverlayKind::AutomationSettings,
-            Self::AutomationPeriod { .. } => OverlayKind::AutomationPeriod,
             Self::PlanningAttempt { .. } => OverlayKind::PlanningAttempt,
             Self::ResearchImpactReview { .. } => OverlayKind::ResearchImpactReview,
             Self::PreviousVersions { .. } => OverlayKind::PreviousVersions,
@@ -531,19 +426,6 @@ impl Overlay {
             _ => None,
         }
     }
-}
-
-/// Where a period dialog sits. This is explicit so a period can never be
-/// reconstructed later from a stale `scope`/`selected_run` combination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PeriodBase {
-    Detail {
-        automation: AutomationId,
-    },
-    Results {
-        filter: Option<AutomationId>,
-        history_limit: usize,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,11 +458,6 @@ pub(crate) enum Destination {
         task: TaskId,
         surface: TaskSurface,
     },
-    Period {
-        base: PeriodBase,
-        automation: AutomationId,
-        occurrence: OccurrenceId,
-    },
     Recent {
         task: TaskId,
         surface: RecentSurface,
@@ -592,8 +469,6 @@ pub(crate) enum ScrollKey {
     TaskList,
     Topic,
     TaskDetail,
-    AutomationDetail,
-    PeriodBody,
     Settings,
     Result,
     Dialog,
@@ -638,7 +513,6 @@ pub(crate) struct ReturnFrame {
 pub(crate) struct PageState {
     pub query: String,
     pub all_status: AllStatus,
-    pub results_filter: Option<AutomationId>,
     pub history_limit: usize,
     pub settings_tab: SettingsSection,
 }
@@ -648,7 +522,6 @@ impl Default for PageState {
         Self {
             query: String::new(),
             all_status: AllStatus::All,
-            results_filter: None,
             history_limit: 20,
             settings_tab: SettingsSection::General,
         }
@@ -901,23 +774,6 @@ impl NavState {
                 self.push_overlay_internal(store, overlay)?;
                 Ok(false)
             }
-            Destination::Period {
-                base,
-                automation,
-                occurrence,
-            } => {
-                let route = route_for_period(store, base, automation, occurrence)?;
-                let captured = self.begin_destination(mode, scroll, None);
-                self.route = route;
-                self.push_overlay_internal(
-                    store,
-                    Overlay::AutomationPeriod {
-                        automation,
-                        occurrence,
-                    },
-                )?;
-                Ok(captured)
-            }
         }
     }
 
@@ -972,14 +828,14 @@ impl NavState {
         let mut next = self.overlays.clone();
         next.push(overlay);
         validate_overlay_stack(&self.route, &next)?;
-        validate_overlay_owners(&self.route, &next, store)?;
+        validate_overlay_owners(&next, store)?;
         self.overlays = next;
         Ok(())
     }
 
     /// Atomically close any settings/period overlay and open one planning
-    /// attempt over the attempt's owning automation detail. A stale or foreign
-    /// run is rejected without changing the current route, overlays or draft.
+    /// attempt over the current route. A stale or non-planning run is rejected
+    /// without changing the current route, overlays or draft.
     pub(crate) fn with_planning_attempt(
         &self,
         store: &Store,
@@ -991,49 +847,12 @@ impl NavState {
             .iter()
             .find(|value| value.id == run)
             .ok_or_else(|| NavReject::missing("run", run))?;
-        let mut candidate = self.clone();
-        match value
-            .planning_owner
-            .as_ref()
-            .and_then(|owner| owner.automation_id)
-        {
-            None => {
-                // Legacy/ambiguous automation-project history is readable only
-                // from the Automations list, never over a concrete automation.
-                let legacy = store
-                    .unassigned_legacy_planning_runs()
-                    .iter()
-                    .any(|value| value.id == run);
-                if !legacy || !matches!(candidate.route, Route::AutomationList) {
-                    return Err(NavReject::InvalidOwnership {
-                        reason: "ambiguous planning attempt belongs to the Automations list",
-                    });
-                }
-            }
-            Some(automation) => {
-                if store.automation(automation).is_none() {
-                    return Err(NavReject::missing("automation", automation));
-                }
-                match &candidate.route {
-                    Route::AutomationDetail(page) if page.automation() != automation => {
-                        return Err(NavReject::InvalidOwnership {
-                            reason: "planning attempt belongs to another automation",
-                        });
-                    }
-                    Route::AutomationResults(page)
-                        if page.filter().is_some_and(|filter| filter != automation) =>
-                    {
-                        return Err(NavReject::InvalidOwnership {
-                            reason: "planning attempt belongs to another automation",
-                        });
-                    }
-                    Route::AutomationDetail(_) | Route::AutomationResults(_) => {}
-                    _ => candidate.route = Route::automation_detail(automation),
-                }
-            }
+        if value.planning_owner.is_none() {
+            return Err(NavReject::InvalidOwnership {
+                reason: "run is not a planning attempt",
+            });
         }
-        candidate.remove_overlay(store, OverlayKind::AutomationSettings)?;
-        candidate.remove_overlay(store, OverlayKind::AutomationPeriod)?;
+        let mut candidate = self.clone();
         candidate.push_overlay_internal(store, Overlay::PlanningAttempt { run, from_settings })?;
         Ok(candidate)
     }
@@ -1223,25 +1042,6 @@ impl NavState {
         }
     }
 
-    pub(crate) fn set_results_filter(
-        &mut self,
-        store: &Store,
-        filter: Option<AutomationId>,
-        history_limit: usize,
-    ) -> Result<(), NavReject> {
-        let mut candidate = self.clone();
-        match &mut candidate.route {
-            Route::AutomationResults(page) => {
-                page.filter = filter;
-                page.history_limit = history_limit;
-            }
-            _ => return Err(NavReject::InvalidRoute),
-        }
-        candidate.validate(store)?;
-        *self = candidate;
-        Ok(())
-    }
-
     pub(crate) fn set_settings_tab(&mut self, tab: SettingsSection) -> Result<(), NavReject> {
         match &mut self.route {
             Route::Settings(page) => {
@@ -1255,7 +1055,7 @@ impl NavState {
     fn validate(&self, store: &Store) -> Result<(), NavReject> {
         validate_route(&self.route, store)?;
         validate_overlay_stack(&self.route, &self.overlays)?;
-        validate_overlay_owners(&self.route, &self.overlays, store)
+        validate_overlay_owners(&self.overlays, store)
     }
 }
 
@@ -1301,55 +1101,10 @@ fn route_for_recent(
 }
 
 fn result_owner_for_task(store: &Store, task: TaskId) -> Result<ResultOwner, NavReject> {
-    let value = store
+    store
         .task(task)
         .ok_or_else(|| NavReject::missing("task", task))?;
-    if let Some(automation) = value.automation_id {
-        let (_, occurrence) =
-            store
-                .automation_period_for_task(task)
-                .ok_or(NavReject::InvalidOwnership {
-                    reason: "automation step has no period",
-                })?;
-        Ok(ResultOwner::AutomationTask {
-            automation,
-            occurrence,
-            task,
-        })
-    } else {
-        Ok(ResultOwner::Task(task))
-    }
-}
-
-fn route_for_period(
-    store: &Store,
-    base: PeriodBase,
-    automation: AutomationId,
-    occurrence: OccurrenceId,
-) -> Result<Route, NavReject> {
-    let definition = store
-        .automation(automation)
-        .ok_or_else(|| NavReject::missing("automation", automation))?;
-    let value = store
-        .occurrence(occurrence)
-        .ok_or_else(|| NavReject::missing("occurrence", occurrence))?;
-    if value.automation_id != automation {
-        return Err(NavReject::InvalidOwnership {
-            reason: "period does not belong to automation",
-        });
-    }
-    match base {
-        PeriodBase::Detail { automation: base } if base == automation => {
-            Ok(Route::automation_detail(definition.id))
-        }
-        PeriodBase::Detail { .. } => Err(NavReject::InvalidOwnership {
-            reason: "period base detail names another automation",
-        }),
-        PeriodBase::Results {
-            filter,
-            history_limit,
-        } => Ok(Route::automation_results(filter, history_limit)),
-    }
+    Ok(ResultOwner::Task(task))
 }
 
 fn validate_route(route: &Route, store: &Store) -> Result<(), NavReject> {
@@ -1382,35 +1137,6 @@ fn validate_route(route: &Route, store: &Store) -> Result<(), NavReject> {
         Route::ResearchResult(page) => validate_result_page(page, store),
         Route::MarketResearch => Ok(()),
         Route::Settings(_) => Ok(()),
-        Route::AutomationList => Ok(()),
-        Route::AutomationResults(page) => {
-            if let Some(filter) = page.filter()
-                && store.automation(filter).is_none()
-            {
-                return Err(NavReject::missing("automation", filter));
-            }
-            if page.history_limit() == 0 {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "results history limit must be positive",
-                });
-            }
-            Ok(())
-        }
-        Route::AutomationDetail(page) => {
-            if store.automation(page.automation()).is_none() {
-                Err(NavReject::missing("automation", page.automation()))
-            } else {
-                Ok(())
-            }
-        }
-        Route::AutomationEditor(page) => {
-            if let Some(automation) = page.editing() {
-                if store.automation(automation).is_none() {
-                    return Err(NavReject::missing("automation", automation));
-                }
-            }
-            Ok(())
-        }
     }
 }
 
@@ -1424,74 +1150,19 @@ fn validate_result_page(page: &ResearchResultPage, store: &Store) -> Result<(), 
 
 fn validate_result_owner(owner: ResultOwner, store: &Store) -> Result<(), NavReject> {
     match owner {
-        ResultOwner::Task(task) => {
-            let value = store
+        ResultOwner::Task(task) | ResultOwner::Goal { goal: task } => {
+            store
                 .task(task)
                 .ok_or_else(|| NavReject::missing("task", task))?;
-            if value.automation_id.is_some() {
-                Err(NavReject::InvalidOwnership {
-                    reason: "an automation task needs an explicit period owner",
-                })
-            } else {
-                Ok(())
-            }
-        }
-        ResultOwner::Goal { goal } => {
-            let value = store
-                .task(goal)
-                .ok_or_else(|| NavReject::missing("task", goal))?;
-            if value.automation_id.is_some() {
-                Err(NavReject::InvalidOwnership {
-                    reason: "an automation task needs an explicit period owner",
-                })
-            } else {
-                Ok(())
-            }
-        }
-        ResultOwner::AutomationTask {
-            automation,
-            occurrence,
-            task,
-        } => {
-            if store.automation(automation).is_none() {
-                return Err(NavReject::missing("automation", automation));
-            }
-            let value = store
-                .occurrence(occurrence)
-                .ok_or_else(|| NavReject::missing("occurrence", occurrence))?;
-            if value.automation_id != automation {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "period does not belong to automation",
-                });
-            }
-            let task_value = store
-                .task(task)
-                .ok_or_else(|| NavReject::missing("task", task))?;
-            if task_value.automation_id != Some(automation) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "task is not owned by the automation",
-                });
-            }
-            if store.automation_period_for_task(task) != Some((automation, occurrence)) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "task is not in the named period",
-                });
-            }
             Ok(())
         }
         ResultOwner::PlanningProgress { request } => {
-            let value = store
+            store
                 .research_requests()
                 .iter()
                 .find(|value| value.id == request)
                 .ok_or_else(|| NavReject::missing("request", request))?;
-            if value.automation_id.is_some() {
-                Err(NavReject::InvalidOwnership {
-                    reason: "automation planning is T23-owned history",
-                })
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
     }
 }
@@ -1509,19 +1180,9 @@ fn validate_result_run(owner: ResultOwner, run: RunId, store: &Store) -> Result<
                     reason: "run belongs to another task",
                 });
             }
-            if store.run_is_automation_owned(value) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "automation run cannot use a task-only result owner",
-                });
-            }
             Ok(())
         }
         ResultOwner::Goal { goal } => {
-            if store.run_is_automation_owned(value) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "automation run cannot use a goal result owner",
-                });
-            }
             if value.task_id != goal && store.owning_research_goal(value.task_id) != Some(goal) {
                 return Err(NavReject::InvalidOwnership {
                     reason: "run does not belong to the named goal",
@@ -1529,39 +1190,7 @@ fn validate_result_run(owner: ResultOwner, run: RunId, store: &Store) -> Result<
             }
             Ok(())
         }
-        ResultOwner::AutomationTask {
-            automation,
-            occurrence,
-            task,
-        } => {
-            if value.task_id != task {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "run belongs to another task",
-                });
-            }
-            if value.automation_occurrence_id != Some(occurrence) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "run does not belong to the named period",
-                });
-            }
-            if store.automation_period_for_task(task) != Some((automation, occurrence)) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "task/period identity no longer matches",
-                });
-            }
-            if !store.run_is_automation_owned(value) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "named period run is not automation-owned",
-                });
-            }
-            Ok(())
-        }
         ResultOwner::PlanningProgress { request } => {
-            if store.run_is_automation_owned(value) {
-                return Err(NavReject::InvalidOwnership {
-                    reason: "automation planning is T23-owned history",
-                });
-            }
             if store.request_for_run(value.id).map(|value| value.id) != Some(request) {
                 return Err(NavReject::InvalidOwnership {
                     reason: "run is not the named request planning attempt",
@@ -1628,11 +1257,6 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
                     return Err(NavReject::InvalidStack);
                 }
             }
-            EditorTarget::Automation { .. } => {
-                if !matches!(base, Route::AutomationEditor(_)) || roots != 0 {
-                    return Err(NavReject::InvalidStack);
-                }
-            }
         }
     }
 
@@ -1687,9 +1311,7 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
     if let Some(kind) = root_kind {
         let view_only = matches!(
             kind,
-            OverlayKind::AutomationSettings
-                | OverlayKind::AutomationPeriod
-                | OverlayKind::PlanningAttempt
+            OverlayKind::PlanningAttempt
                 | OverlayKind::PreviousVersions
                 | OverlayKind::ProjectRename
                 | OverlayKind::TopicEditor
@@ -1721,42 +1343,18 @@ impl EditorTarget {
 fn validate_overlay_base(base: &Route, overlay: Overlay) -> Result<(), NavReject> {
     match overlay {
         Overlay::TaskEditor { .. } => Ok(()),
-        Overlay::AutomationSettings { automation } => match base {
-            Route::AutomationDetail(page) if page.automation() == automation => Ok(()),
-            _ => Err(NavReject::InvalidStack),
-        },
-        Overlay::AutomationPeriod {
-            automation,
-            occurrence: _,
-        } => match base {
-            Route::AutomationDetail(page) if page.automation() == automation => Ok(()),
-            Route::AutomationResults(_) => Ok(()),
-            _ => Err(NavReject::InvalidStack),
-        },
-        Overlay::PlanningAttempt { .. } => match base {
-            Route::AutomationDetail(_) | Route::AutomationList | Route::AutomationResults(_) => {
-                Ok(())
-            }
-            _ => Err(NavReject::InvalidStack),
-        },
+        Overlay::PlanningAttempt { .. } => Ok(()),
         Overlay::PreviousVersions { task, .. } => match base {
             Route::ResearchTask(page) if page.task() == task => Ok(()),
             Route::ResearchResult(page) => match page.owner() {
                 ResultOwner::Task(owner) if owner == task => Ok(()),
                 ResultOwner::Goal { goal: owner } if owner == task => Ok(()),
-                ResultOwner::AutomationTask { task: owner, .. } if owner == task => Ok(()),
                 _ => Err(NavReject::InvalidStack),
             },
             _ => Err(NavReject::InvalidStack),
         },
         Overlay::ResearchImpactReview { .. } => Ok(()),
-        Overlay::DraftDecision { .. } => match base {
-            Route::ResearchTask(_)
-            | Route::AutomationEditor(_)
-            | Route::AutomationDetail(_)
-            | Route::AutomationList => Ok(()),
-            _ => Ok(()),
-        },
+        Overlay::DraftDecision { .. } => Ok(()),
         Overlay::Search
         | Overlay::PlanningComposer
         | Overlay::ProjectRename { .. }
@@ -1767,11 +1365,7 @@ fn validate_overlay_base(base: &Route, overlay: Overlay) -> Result<(), NavReject
     }
 }
 
-fn validate_overlay_owners(
-    base: &Route,
-    overlays: &[Overlay],
-    store: &Store,
-) -> Result<(), NavReject> {
+fn validate_overlay_owners(overlays: &[Overlay], store: &Store) -> Result<(), NavReject> {
     for overlay in overlays {
         match overlay {
             Overlay::TaskEditor { task } | Overlay::ResearchImpactReview { task } => {
@@ -1779,64 +1373,12 @@ fn validate_overlay_owners(
                     return Err(NavReject::missing("task", *task));
                 }
             }
-            Overlay::AutomationSettings { automation } => {
-                if store.automation(*automation).is_none() {
-                    return Err(NavReject::missing("automation", *automation));
-                }
-            }
-            Overlay::AutomationPeriod {
-                automation,
-                occurrence,
-            } => {
-                if store.automation(*automation).is_none() {
-                    return Err(NavReject::missing("automation", *automation));
-                }
-                let value = store
-                    .occurrence(*occurrence)
-                    .ok_or_else(|| NavReject::missing("occurrence", *occurrence))?;
-                if value.automation_id != *automation {
-                    return Err(NavReject::InvalidOwnership {
-                        reason: "period does not belong to automation",
-                    });
-                }
-            }
             Overlay::PlanningAttempt { run, .. } => {
-                let value = store
+                store
                     .runs()
                     .iter()
                     .find(|value| value.id == *run)
                     .ok_or_else(|| NavReject::missing("run", *run))?;
-                match value
-                    .planning_owner
-                    .as_ref()
-                    .and_then(|owner| owner.automation_id)
-                {
-                    None => {
-                        let legacy = store
-                            .unassigned_legacy_planning_runs()
-                            .iter()
-                            .any(|value| value.id == *run);
-                        if legacy && matches!(base, Route::AutomationList) {
-                            Ok(())
-                        } else {
-                            Err(NavReject::InvalidOwnership {
-                                reason: "ambiguous planning attempt belongs to the Automations list",
-                            })
-                        }
-                    }
-                    Some(automation) => match base {
-                        Route::AutomationDetail(page) if page.automation() == automation => Ok(()),
-                        Route::AutomationResults(page)
-                            if page.filter().is_none_or(|filter| filter == automation) =>
-                        {
-                            Ok(())
-                        }
-                        Route::AutomationList => Ok(()),
-                        _ => Err(NavReject::InvalidOwnership {
-                            reason: "planning attempt belongs to another automation",
-                        }),
-                    },
-                }?
             }
             Overlay::PreviousVersions { task, run } => {
                 if store.task(*task).is_none() {
@@ -1879,13 +1421,6 @@ fn validate_overlay_owners(
                 EditorTarget::Task(task) => {
                     if store.task(*task).is_none() {
                         return Err(NavReject::missing("task", *task));
-                    }
-                }
-                EditorTarget::Automation { editing } => {
-                    if let Some(automation) = editing
-                        && store.automation(*automation).is_none()
-                    {
-                        return Err(NavReject::missing("automation", *automation));
                     }
                 }
                 EditorTarget::PlanningRequest => {}
@@ -1978,34 +1513,14 @@ fn structural_parent(route: &Route, store: &Store) -> Option<Route> {
                     })
                     .unwrap_or_else(|| Route::research_list(ResearchScope::All, AllStatus::All)),
             ),
-            ResultOwner::AutomationTask { task, .. } => Some(Route::research_task(task)),
             ResultOwner::PlanningProgress { .. } => None,
         },
         Route::MarketResearch | Route::Settings(_) => None,
-        Route::AutomationList => None,
-        Route::AutomationResults(_) => Some(Route::AutomationList),
-        Route::AutomationDetail(_page) => Some(Route::AutomationList),
-        Route::AutomationEditor(page) => page
-            .editing()
-            .map(Route::automation_detail)
-            .or(Some(Route::AutomationList)),
     }
 }
 
 fn validate_frame(mut frame: ReturnFrame, store: &Store) -> Restored {
     let mut notice = None;
-    if let Route::AutomationResults(page) = &mut frame.route {
-        if let Some(filter) = page.filter
-            && store.automation(filter).is_none()
-        {
-            page.filter = None;
-            notice = Some("That automation filter is no longer available.".into());
-        }
-        if page.history_limit == 0 {
-            page.history_limit = 20;
-            notice = Some("The saved history limit was invalid; the default was restored.".into());
-        }
-    }
     if validate_route(&frame.route, store).is_err() {
         let fallback = match &frame.route {
             Route::ResearchList(ResearchListPage {
@@ -2013,17 +1528,9 @@ fn validate_frame(mut frame: ReturnFrame, store: &Store) -> Restored {
                 ..
             }) => Route::research_list(ResearchScope::All, AllStatus::All),
             Route::ResearchTask(_) => Route::research_list(ResearchScope::All, AllStatus::All),
-            Route::ResearchResult(page) => match page.owner() {
-                ResultOwner::Task(_)
-                | ResultOwner::Goal { .. }
-                | ResultOwner::AutomationTask { .. } => {
-                    Route::research_list(ResearchScope::All, AllStatus::All)
-                }
-                ResultOwner::PlanningProgress { .. } => {
-                    Route::research_list(ResearchScope::All, AllStatus::All)
-                }
-            },
-            Route::AutomationDetail(_) | Route::AutomationEditor(_) => Route::AutomationList,
+            Route::ResearchResult(_) => {
+                Route::research_list(ResearchScope::All, AllStatus::All)
+            }
             _ => Route::research_list(ResearchScope::All, AllStatus::All),
         };
         frame.route = fallback;
@@ -2044,7 +1551,7 @@ fn validate_frame(mut frame: ReturnFrame, store: &Store) -> Restored {
 
     while !frame.overlays.is_empty()
         && (validate_overlay_stack(&frame.route, &frame.overlays).is_err()
-            || validate_overlay_owners(&frame.route, &frame.overlays, store).is_err())
+            || validate_overlay_owners(&frame.overlays, store).is_err())
     {
         frame.overlays.pop();
         notice = Some("Part of the previous page is no longer available.".into());
@@ -2055,10 +1562,6 @@ fn validate_frame(mut frame: ReturnFrame, store: &Store) -> Restored {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{
-        AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::{Project, ProjectKind, Stage};
 
     fn base_store() -> Store {
@@ -2080,23 +1583,16 @@ mod tests {
     }
 
     fn run(store: &mut Store, task: TaskId, status: &str, output: &str) -> RunId {
-        push_run(store, task, None, status, output)
+        push_run(store, task, status, output)
     }
 
-    fn push_run(
-        store: &mut Store,
-        task: TaskId,
-        occurrence: Option<OccurrenceId>,
-        status: &str,
-        output: &str,
-    ) -> RunId {
+    fn push_run(store: &mut Store, task: TaskId, status: &str, output: &str) -> RunId {
         let id = store.runs().iter().map(|value| value.id).max().unwrap_or(0) + 1;
         let task_title = store
             .task(task)
             .map(|value| value.title.clone())
             .unwrap_or_default();
         store.push_run(crate::domain::AgentRun {
-            automation_occurrence_id: occurrence,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -2127,86 +1623,14 @@ mod tests {
         id
     }
 
-    fn template() -> crate::automation::AutomationTemplate {
-        crate::automation_execution::build_template("Track public filings", "A cited note").unwrap()
-    }
-
-    fn automation(store: &mut Store, name: &str) -> AutomationId {
-        store
-            .create_automation_draft(
-                1,
-                AutomationShape::Research,
-                name.into(),
-                "Track public filings".into(),
-                "A cited note".into(),
-                Schedule {
-                    spec: ScheduleSpec::Daily {
-                        hour: 8,
-                        minute: 30,
-                    },
-                    timezone: "Asia/Shanghai".into(),
-                },
-                AutomationPolicy::default(),
-                Some(template()),
-                1_000,
-            )
-            .expect("automation")
-    }
-
-    fn planning_run(store: &mut Store, automation: Option<AutomationId>) -> RunId {
+    fn planning_run(store: &mut Store) -> RunId {
         let task = task(store, "Planning task");
-        let id = push_run(store, task, None, "Running", "");
+        let id = push_run(store, task, "Running", "");
         store.run_mut(id).unwrap().planning_owner = Some(crate::domain::PlanningOwner {
             request_id: 1,
             revision: 1,
-            automation_id: automation,
         });
         id
-    }
-
-    fn period(store: &mut Store, automation: AutomationId, scheduled: i64) -> OccurrenceId {
-        let definition = store.automation(automation).expect("definition").clone();
-        let occurrence = AutomationOccurrence {
-            id: store.next_occurrence_id().unwrap(),
-            automation_id: automation,
-            definition_version: definition.version,
-            source: crate::automation::TriggerSource::Scheduled,
-            trigger_key: crate::automation::scheduled_trigger_key(automation, scheduled),
-            scheduled_for: Some(scheduled),
-            requested_at: None,
-            actual_started_at: Some(scheduled + 60),
-            timezone: definition.schedule.timezone.clone(),
-            reference_time: scheduled,
-            data_window: crate::automation::TimeWindow::unresolved("test window"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: definition.objective.clone(),
-                expected_result: definition.expected_result.clone(),
-                shape: Some(definition.shape),
-                template: definition.template.clone().unwrap(),
-                models: ["test/plan", "test/collect", "test/analyze", "test/advise"]
-                    .map(String::from),
-                agents: Default::default(),
-                materials: vec![],
-                policy: definition.policy.clone(),
-                approval_version: definition.version,
-                approval_signature: "test approval".into(),
-            },
-            status: crate::automation::OccurrenceStatus::Queued,
-            reason: None,
-            research_goal_id: None,
-            research_goal_ids: vec![],
-            research_topic_id: None,
-            run_ids: vec![],
-            final_run_id: None,
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: scheduled,
-            deadline_at: None,
-            retry_requested_at: None,
-        };
-        store.materialize_occurrence(occurrence).expect("period").id
     }
 
     fn list_route() -> Route {
@@ -2369,117 +1793,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NavReject::InvalidOwnership { .. }));
         assert_eq!(state, before, "rejected command must not mutate state");
-    }
-
-    #[test]
-    fn automation_task_result_requires_the_named_period_identity() {
-        let mut store = base_store();
-        let automation = automation(&mut store, "Period owner");
-        let occurrence = period(&mut store, automation, 1_000);
-        let steps = store.automation_period_steps(occurrence);
-        let task = steps[0];
-        let run = push_run(
-            &mut store,
-            task,
-            Some(occurrence),
-            "Succeeded",
-            "period report",
-        );
-        let owner = ResultOwner::AutomationTask {
-            automation,
-            occurrence,
-            task,
-        };
-        let mut state = NavState::new(&store, list_route()).unwrap();
-        state
-            .enter(
-                &store,
-                Destination::Route(result_route(owner, Some(run))),
-                EnterMode::Replace,
-                scroll(0.0),
-            )
-            .unwrap();
-        assert_eq!(state.route().task(), Some(task));
-
-        let before = state.clone();
-        let wrong = ResultOwner::AutomationTask {
-            automation,
-            occurrence,
-            task,
-        };
-        let mut other_owner = wrong;
-        if let ResultOwner::AutomationTask {
-            task: wrong_task, ..
-        } = &mut other_owner
-        {
-            *wrong_task = steps[1];
-        }
-        let err = state
-            .enter(
-                &store,
-                Destination::Route(result_route(other_owner, Some(run))),
-                EnterMode::Replace,
-                scroll(0.0),
-            )
-            .unwrap_err();
-        assert!(matches!(err, NavReject::InvalidOwnership { .. }));
-        assert_eq!(state, before);
-    }
-
-    #[test]
-    fn same_period_step_return_restores_period_over_results() {
-        let mut store = base_store();
-        let automation = automation(&mut store, "Same period");
-        let occurrence = period(&mut store, automation, 1_000);
-        let task = store.automation_period_steps(occurrence)[0];
-        let mut state = NavState::new(&store, Route::automation_results(None, 20)).unwrap();
-        state
-            .enter(
-                &store,
-                Destination::Period {
-                    base: PeriodBase::Results {
-                        filter: None,
-                        history_limit: 20,
-                    },
-                    automation,
-                    occurrence,
-                },
-                EnterMode::DrillDown,
-                scroll(0.0),
-            )
-            .unwrap();
-        assert_eq!(
-            state.top_overlay(),
-            Some(Overlay::AutomationPeriod {
-                automation,
-                occurrence
-            })
-        );
-        state
-            .enter(
-                &store,
-                Destination::TaskOutcome {
-                    task,
-                    surface: TaskSurface::Detail,
-                },
-                EnterMode::DrillDown,
-                scroll(0.0),
-            )
-            .unwrap();
-        assert!(matches!(state.route(), Route::ResearchTask(_)));
-        match state.back(&store).unwrap() {
-            NavEffect::Back { restored } => {
-                assert!(matches!(restored.frame.route, Route::AutomationResults(_)));
-                assert_eq!(
-                    restored.frame.overlays,
-                    vec![Overlay::AutomationPeriod {
-                        automation,
-                        occurrence
-                    }]
-                );
-            }
-            other => panic!("expected period restore, got {other:?}"),
-        }
     }
 
     #[test]
@@ -2755,78 +2068,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NavReject::InvalidOwnership { .. }));
         assert_eq!(state, before);
-    }
-
-    #[test]
-    fn results_filter_mutation_validates_owner_and_limit_atomically() {
-        let mut store = base_store();
-        let automation = automation(&mut store, "Filter owner");
-        let mut state =
-            NavState::new(&store, Route::automation_results(Some(automation), 20)).unwrap();
-        let before = state.clone();
-        let err = state.set_results_filter(&store, Some(404), 20).unwrap_err();
-        assert!(matches!(err, NavReject::MissingOwner { .. }));
-        assert_eq!(state, before);
-
-        let before = state.clone();
-        let err = state.set_results_filter(&store, None, 0).unwrap_err();
-        assert_eq!(
-            err,
-            NavReject::InvalidOwnership {
-                reason: "results history limit must be positive"
-            }
-        );
-        assert_eq!(state, before);
-
-        state.set_results_filter(&store, None, 20).unwrap();
-        match state.route() {
-            Route::AutomationResults(page) => {
-                assert_eq!(page.filter(), None);
-                assert_eq!(page.history_limit(), 20);
-            }
-            other => panic!("expected automation results, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn confirmed_back_restores_an_unrelated_parent_from_settings_edit() {
-        let mut store = base_store();
-        let automation = automation(&mut store, "Settings parent");
-        let mut state = NavState::new(&store, Route::automation_detail(automation)).unwrap();
-        state
-            .push_overlay(&store, Overlay::AutomationSettings { automation })
-            .unwrap();
-        state
-            .enter(
-                &store,
-                Destination::Route(Route::automation_editor(Some(automation))),
-                EnterMode::DrillDown,
-                scroll(0.0),
-            )
-            .unwrap();
-        assert_eq!(state.returns().len(), 1);
-        state
-            .push_overlay(
-                &store,
-                Overlay::DraftDecision {
-                    editor: EditorTarget::Automation {
-                        editing: Some(automation),
-                    },
-                },
-            )
-            .unwrap();
-        let step = state.apply_confirmation(
-            Confirmation::Confirmed,
-            NavCommand::Back,
-            &store,
-            scroll(0.0),
-        );
-        assert!(matches!(step, ConfirmationStep::Advanced(_)));
-        assert_eq!(state.route(), &Route::automation_detail(automation));
-        assert_eq!(
-            state.overlays(),
-            &[Overlay::AutomationSettings { automation }]
-        );
     }
 
     #[test]
@@ -3197,11 +2438,9 @@ mod tests {
             Scope::Project(1),
             Scope::Archive,
             Scope::Research,
-            Scope::Automations,
-            Scope::AutomationRuns,
             Scope::Settings,
         ] {
-            let route = Route::for_scope(&scope, AllStatus::All, Some(3), 20);
+            let route = Route::for_scope(&scope, AllStatus::All);
             let store = Store::mock();
             assert_eq!(
                 route.legacy_scope(&store),
@@ -3209,15 +2448,6 @@ mod tests {
                 "S2 projection must preserve the page family"
             );
         }
-    }
-
-    #[test]
-    fn scope_route_adapter_uses_the_typed_result_page() {
-        assert_eq!(
-            Route::for_scope(&Scope::AutomationRuns, AllStatus::All, Some(3), 0),
-            Route::automation_results(Some(3), 1),
-            "the results history bound is always positive"
-        );
     }
 
     #[test]
@@ -3264,26 +2494,14 @@ mod tests {
     #[test]
     fn planning_attempt_transition_is_atomic_and_owner_checked() {
         let mut store = base_store();
-        let first = automation(&mut store, "First automation");
-        let second = automation(&mut store, "Second automation");
-        let occurrence = period(&mut store, first, 1_000);
-        let own_run = planning_run(&mut store, Some(first));
-        let foreign_run = planning_run(&mut store, Some(second));
-        let ordinary_run = planning_run(&mut store, None);
+        let own_run = planning_run(&mut store);
+        let ordinary_task = task(&mut store, "Ordinary");
+        let ordinary_run = run(&mut store, ordinary_task, "Succeeded", "report");
 
-        let mut state = NavState::new(&store, Route::automation_detail(first)).unwrap();
-        state
-            .push_overlay(
-                &store,
-                Overlay::AutomationPeriod {
-                    automation: first,
-                    occurrence,
-                },
-            )
-            .unwrap();
+        let mut state = NavState::new(&store, list_route()).unwrap();
         let before = state.clone();
 
-        for rejected in [999_999, foreign_run, ordinary_run] {
+        for rejected in [999_999, ordinary_run] {
             assert!(
                 state
                     .with_planning_attempt(&store, rejected, false)
@@ -3291,14 +2509,13 @@ mod tests {
             );
             assert_eq!(
                 state, before,
-                "a stale/foreign/ordinary run leaves route, overlay and draft context unchanged"
+                "a stale or ordinary run leaves route, overlay and draft context unchanged"
             );
         }
 
         let next = state
             .with_planning_attempt(&store, own_run, true)
-            .expect("own automation planning attempt");
-        assert_eq!(next.route(), &Route::automation_detail(first));
+            .expect("planning attempt");
         assert_eq!(
             next.overlays(),
             &[Overlay::PlanningAttempt {

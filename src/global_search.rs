@@ -3,11 +3,10 @@
 //! The overlay owns its query, domain filter and selection. It deliberately does
 //! not rewrite the current route, selected task, list filters or an open draft.
 //! Choosing a result is the only navigation action and resolves to the owning
-//! Research or Automations destination.
+//! Research destination.
 //!
 //! Search is synchronous over the in-memory [`Store`]. It never reads report
-//! bodies or run logs: period hits use period metadata and whether a final run
-//! exists. Automation-owned tasks do not enter ordinary task result readers.
+//! bodies or run logs, so only identifiers, titles and metadata are matchable.
 
 use crate::app::TaskApp;
 use crate::appearance::palette;
@@ -31,7 +30,6 @@ const PANEL_WIDTH: f32 = 720.;
 pub(crate) enum SearchDomain {
     All,
     Research,
-    Automations,
 }
 
 impl SearchDomain {
@@ -39,7 +37,6 @@ impl SearchDomain {
         match self {
             Self::All => "All",
             Self::Research => "Research",
-            Self::Automations => "Automations",
         }
     }
 
@@ -47,7 +44,6 @@ impl SearchDomain {
         match self {
             Self::All => "all",
             Self::Research => "research",
-            Self::Automations => "automations",
         }
     }
 
@@ -55,12 +51,6 @@ impl SearchDomain {
         match self {
             Self::All => true,
             Self::Research => kind == SearchTargetKind::Research,
-            Self::Automations => {
-                matches!(
-                    kind,
-                    SearchTargetKind::Automation | SearchTargetKind::Period
-                )
-            }
         }
     }
 }
@@ -68,32 +58,24 @@ impl SearchDomain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SearchTargetKind {
     Research,
-    Automation,
-    Period,
 }
 
 impl SearchTargetKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Research => "Research",
-            Self::Automation => "Automation",
-            Self::Period => "Period",
         }
     }
 
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Research => "research",
-            Self::Automation => "automation",
-            Self::Period => "period",
         }
     }
 
     pub(crate) fn icon(self) -> assets::IconName {
         match self {
             Self::Research => assets::IconName::FileText,
-            Self::Automation => assets::IconName::CalendarClock,
-            Self::Period => assets::IconName::Clock,
         }
     }
 }
@@ -101,14 +83,12 @@ impl SearchTargetKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchTarget {
     Research(u64),
-    Automation(u64),
-    Period(u64),
 }
 
 impl SearchTarget {
     pub(crate) fn id(self) -> u64 {
         match self {
-            Self::Research(id) | Self::Automation(id) | Self::Period(id) => id,
+            Self::Research(id) => id,
         }
     }
 }
@@ -190,29 +170,10 @@ pub(crate) fn search(
     let mut scored = Vec::new();
     if domain.matches(SearchTargetKind::Research) {
         for task in store.tasks() {
-            if task.automation_id.is_some()
-                || store.task_is_archived(task.id)
-                || task_belongs_to_automation_project(store, task)
-            {
+            if store.task_is_archived(task.id) {
                 continue;
             }
             let candidate = research_candidate(store, task);
-            if let Some(score) = score(&candidate, &terms, query) {
-                scored.push((score, candidate));
-            }
-        }
-    }
-    if domain.matches(SearchTargetKind::Automation) {
-        for definition in store.automations() {
-            let candidate = automation_candidate(definition);
-            if let Some(score) = score(&candidate, &terms, query) {
-                scored.push((score, candidate));
-            }
-        }
-    }
-    if domain.matches(SearchTargetKind::Period) {
-        for occurrence in store.all_occurrences() {
-            let candidate = period_candidate(store, occurrence);
             if let Some(score) = score(&candidate, &terms, query) {
                 scored.push((score, candidate));
             }
@@ -277,85 +238,6 @@ fn research_candidate(store: &Store, task: &Task) -> Candidate {
     }
 }
 
-fn automation_candidate(definition: &crate::automation::AutomationDefinition) -> Candidate {
-    let shape = crate::i18n::tr_string(definition.shape.label());
-    let status = crate::i18n::tr_string(definition.status.label());
-    let schedule = crate::automation_views::schedule_summary(&definition.schedule);
-    let detail = format!("{shape} · {status} · {schedule}");
-    Candidate {
-        target: SearchTarget::Automation(definition.id),
-        kind: SearchTargetKind::Automation,
-        title: definition.name.clone(),
-        detail,
-        destination: "Open automation".into(),
-        fields: vec![
-            (definition.name.clone(), 0),
-            (definition.objective.clone(), 1),
-            (definition.expected_result.clone(), 1),
-            (format!("automation {}", definition.id), 1),
-            (shape.to_string(), 2),
-            (status.to_string(), 2),
-            (schedule, 2),
-        ],
-    }
-}
-
-fn period_candidate(
-    store: &Store,
-    occurrence: &crate::automation::AutomationOccurrence,
-) -> Candidate {
-    let definition = store.automation(occurrence.automation_id);
-    let automation_name = definition
-        .map(|definition| definition.name.clone())
-        .unwrap_or_else(|| format!("Automation {}", occurrence.automation_id));
-    let status = crate::i18n::tr_string(occurrence.status.label());
-    let source = crate::i18n::tr_string(occurrence.source.label());
-    let reference =
-        crate::automation_views::format_in_zone(occurrence.reference_time, &occurrence.timezone);
-    // A linked run is a saved-result reference, not proof of a validated final
-    // report. T06 owns typed result quality; searching must not claim more than
-    // the stored link proves.
-    let saved_result = if occurrence.final_run_id.is_some() {
-        "Saved result reference"
-    } else {
-        "No saved result reference"
-    };
-    let detail = format!("{status} · {source} · {reference}");
-    let title = format!("{automation_name} · Period {}", occurrence.id);
-    let mut fields = vec![
-        (automation_name.clone(), 0),
-        (title.clone(), 0),
-        (format!("period {}", occurrence.id), 1),
-        (format!("period {}", occurrence.id), 1),
-        (status.to_string(), 1),
-        (source.to_string(), 1),
-        (reference, 1),
-        (occurrence.snapshot.objective.clone(), 2),
-        (occurrence.snapshot.expected_result.clone(), 2),
-        (saved_result.to_string(), 2),
-    ];
-    if let Some(definition) = definition {
-        fields.push((definition.objective.clone(), 2));
-        fields.push((definition.expected_result.clone(), 2));
-    }
-    Candidate {
-        target: SearchTarget::Period(occurrence.id),
-        kind: SearchTargetKind::Period,
-        title,
-        detail,
-        destination: format!("Open period in {automation_name}"),
-        fields,
-    }
-}
-
-fn task_belongs_to_automation_project(store: &Store, task: &Task) -> bool {
-    store
-        .projects()
-        .iter()
-        .find(|project| project.id == task.project_id)
-        .is_some_and(|project| project.kind == crate::domain::ProjectKind::Automation)
-}
-
 fn research_kind_label(task: &Task) -> &'static str {
     match task.research.as_ref().map(|research| research.kind) {
         Some(ResearchKind::Goal) => "Research goal",
@@ -400,102 +282,9 @@ fn score(candidate: &Candidate, terms: &[String], query: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{
-        AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy,
-        AutomationShape, AutomationTemplate, DefinitionStatus, OccurrenceStatus, TimeWindow,
-        TriggerSource,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::Stage;
 
-    fn automation_definition(store: &mut Store, name: &str, objective: &str) -> u64 {
-        let id = store
-            .automations()
-            .iter()
-            .map(|value| value.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        store.push_automation(AutomationDefinition {
-            id,
-            version: 1,
-            project_id: 1,
-            shape: AutomationShape::Research,
-            name: name.into(),
-            objective: objective.into(),
-            expected_result: "A cited brief".into(),
-            schedule: Schedule {
-                spec: ScheduleSpec::Daily {
-                    hour: 9,
-                    minute: 15,
-                },
-                timezone: "UTC".into(),
-            },
-            status: DefinitionStatus::Enabled,
-            template: Some(AutomationTemplate {
-                goals: vec![],
-                window_rule: Default::default(),
-            }),
-            plan_binding: None,
-            approval: None,
-            policy: AutomationPolicy::default(),
-            cursor: None,
-            anchor: None,
-            consecutive_failures: 0,
-            attention_reason: None,
-            created_at: 0,
-            updated_at: 0,
-        });
-        id
-    }
-
-    fn occurrence(store: &mut Store, automation: u64, id: u64, final_run: bool) -> u64 {
-        store.push_occurrence(AutomationOccurrence {
-            id,
-            automation_id: automation,
-            definition_version: 1,
-            source: TriggerSource::Scheduled,
-            trigger_key: format!("scheduled:{id}"),
-            scheduled_for: Some(1_000),
-            requested_at: None,
-            actual_started_at: Some(1_001),
-            timezone: "UTC".into(),
-            reference_time: 1_000,
-            data_window: TimeWindow::unresolved("QA fixture"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: "Track the public fuel price".into(),
-                expected_result: "A short cited note".into(),
-                shape: Some(AutomationShape::Research),
-                template: AutomationTemplate {
-                    goals: vec![],
-                    window_rule: Default::default(),
-                },
-                models: Default::default(),
-                agents: Default::default(),
-                materials: vec![],
-                policy: AutomationPolicy::default(),
-                approval_version: 1,
-                approval_signature: "qa".into(),
-            },
-            status: OccurrenceStatus::Succeeded,
-            reason: None,
-            research_goal_id: None,
-            research_goal_ids: vec![],
-            research_topic_id: None,
-            run_ids: vec![],
-            final_run_id: final_run.then_some(900 + id),
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: 999,
-            deadline_at: None,
-            retry_requested_at: None,
-        });
-        id
-    }
-
-    fn fixture() -> (Store, u64, u64, u64, u64) {
+    fn fixture() -> (Store, u64, u64) {
         let mut store = Store::empty();
         store.project_at_mut(0).unwrap().name = "Semiconductor desk".into();
         store.project_at_mut(0).unwrap().directory = std::env::temp_dir().to_string_lossy().into();
@@ -509,34 +298,15 @@ mod tests {
                 1,
             )
             .unwrap();
-        let automation = automation_definition(&mut store, "Fuel price watch", "Track fuel");
-        let period = occurrence(&mut store, automation, 41, true);
-        let owned = store
-            .create_task(
-                "Semiconductor automation collection",
-                1,
-                Stage::InProgress,
-                None,
-            )
+        let fuel = store
+            .create_task("Fuel price report", 1, Stage::InProgress, None)
             .unwrap();
-        store.task_mut(owned).unwrap().automation_id = Some(automation);
-        (store, goal, automation, period, owned)
+        (store, goal, fuel)
     }
 
     #[test]
-    fn research_domain_returns_only_ordinary_research_titles() {
-        let (mut store, goal, automation, _period, owned) = fixture();
-        let automation_project = store
-            .ensure_automation_project(std::env::temp_dir().to_string_lossy().into())
-            .unwrap();
-        let container = store
-            .create_task(
-                "Semiconductor automation container task",
-                automation_project,
-                Stage::InProgress,
-                None,
-            )
-            .unwrap();
+    fn research_domain_returns_ordinary_research_titles() {
+        let (store, goal, _fuel) = fixture();
         let hits = search(&store, SearchDomain::Research, "semiconductor", 50);
         assert!(
             hits.iter()
@@ -547,70 +317,8 @@ mod tests {
                 .any(|hit| hit.target == SearchTarget::Research(goal))
         );
         assert!(
-            !hits
-                .iter()
-                .any(|hit| matches!(hit.target, SearchTarget::Automation(id) if id == automation))
-        );
-        assert!(
-            !hits
-                .iter()
-                .any(|hit| hit.target == SearchTarget::Research(owned))
-        );
-        assert!(
-            !hits
-                .iter()
-                .any(|hit| hit.target == SearchTarget::Research(container))
-        );
-        assert!(
             hits.iter()
                 .any(|hit| hit.title.contains("Semiconductor supply outlook"))
-        );
-    }
-
-    #[test]
-    fn automation_domain_returns_definitions_and_period_metadata() {
-        let (store, _goal, automation, period, _owned) = fixture();
-        let hits = search(&store, SearchDomain::Automations, "fuel", 50);
-        assert!(
-            hits.iter()
-                .any(|hit| hit.target == SearchTarget::Automation(automation))
-        );
-        assert!(
-            hits.iter()
-                .any(|hit| hit.target == SearchTarget::Period(period))
-        );
-        assert!(hits.iter().all(|hit| {
-            matches!(
-                hit.kind,
-                SearchTargetKind::Automation | SearchTargetKind::Period
-            )
-        }));
-        let by_period = search(&store, SearchDomain::Automations, "period 41", 50);
-        assert!(
-            by_period
-                .iter()
-                .any(|hit| hit.target == SearchTarget::Period(period)),
-            "period number is searchable metadata"
-        );
-        let result = search(
-            &store,
-            SearchDomain::Automations,
-            "saved result reference",
-            50,
-        );
-        assert!(
-            result
-                .iter()
-                .any(|hit| hit.target == SearchTarget::Period(period))
-        );
-        assert!(
-            search(
-                &store,
-                SearchDomain::Automations,
-                "final report available",
-                50
-            )
-            .is_empty()
         );
     }
 
@@ -631,15 +339,15 @@ mod tests {
 
     #[test]
     fn tokens_are_anded_and_empty_query_is_explicit() {
-        let (store, _goal, _automation, _period, _owned) = fixture();
+        let (store, _goal, _fuel) = fixture();
         assert!(search(&store, SearchDomain::All, "   ", 50).is_empty());
-        assert!(search(&store, SearchDomain::All, "fuel semiconductor", 50).is_empty());
+        assert!(search(&store, SearchDomain::All, "fuel supply", 50).is_empty());
         assert!(!search(&store, SearchDomain::All, "fuel price", 50).is_empty());
     }
 
     #[test]
     fn report_bodies_and_logs_are_not_search_sources() {
-        let (mut store, _goal, _automation, _period, _owned) = fixture();
+        let (mut store, _goal, _fuel) = fixture();
         let task = store.task_at_mut(0).unwrap().id;
         let mut run = store.prepare_run(task).unwrap();
         run.output = "topsecretreportbody".into();
@@ -653,10 +361,8 @@ mod tests {
     fn domain_filter_keys_are_stable() {
         assert_eq!(SearchDomain::All.key(), "all");
         assert_eq!(SearchDomain::Research.key(), "research");
-        assert_eq!(SearchDomain::Automations.key(), "automations");
-        assert!(SearchDomain::All.matches(SearchTargetKind::Period));
-        assert!(!SearchDomain::Research.matches(SearchTargetKind::Automation));
-        assert!(SearchDomain::Automations.matches(SearchTargetKind::Automation));
+        assert!(SearchDomain::All.matches(SearchTargetKind::Research));
+        assert!(SearchDomain::Research.matches(SearchTargetKind::Research));
     }
 }
 
@@ -778,36 +484,11 @@ impl TaskApp {
     ) {
         let navigation = match target {
             SearchTarget::Research(id) => {
-                let Some(task) = self.store.task(id) else {
-                    self.missing_search_target(cx);
-                    return;
-                };
-                if task.automation_id.is_some() || self.store.task_is_archived(id) {
+                if self.store.task(id).is_none() || self.store.task_is_archived(id) {
                     self.missing_search_target(cx);
                     return;
                 }
                 crate::navigation_context::NavigationTarget::ResearchTaskResult(id)
-            }
-            SearchTarget::Automation(id) => {
-                if self.store.automation(id).is_none() {
-                    self.missing_search_target(cx);
-                    return;
-                }
-                crate::navigation_context::NavigationTarget::AutomationDetail(id)
-            }
-            SearchTarget::Period(id) => {
-                let Some(occurrence) = self.store.occurrence(id).cloned() else {
-                    self.missing_search_target(cx);
-                    return;
-                };
-                if self.store.automation(occurrence.automation_id).is_none() {
-                    self.missing_search_target(cx);
-                    return;
-                }
-                crate::navigation_context::NavigationTarget::AutomationPeriod {
-                    automation: occurrence.automation_id,
-                    occurrence: id,
-                }
             }
         };
         self.request_search_target(navigation, window, cx);
@@ -1006,7 +687,7 @@ impl TaskApp {
                                     .child(crate::i18n::tr("Search")),
                             )
                             .child(muted(
-                                "Research titles, automation definitions and periods.",
+                                "Research titles and task identifiers.",
                                 cx,
                             )),
                     )
@@ -1028,11 +709,7 @@ impl TaskApp {
                     .gap_2()
                     .child(label("SEARCH IN", cx))
                     .children(
-                        [
-                            SearchDomain::All,
-                            SearchDomain::Research,
-                            SearchDomain::Automations,
-                        ]
+                        [SearchDomain::All, SearchDomain::Research]
                         .into_iter()
                         .map(|domain| {
                             select_button(
@@ -1069,21 +746,21 @@ impl TaskApp {
                         div()
                             .id("global-search-empty-title")
                             .aria_label(crate::i18n::tr(if query.trim().is_empty() {
-                                "Search across Research and Automations"
+                                "Search across research"
                             } else {
                                 "No matches"
                             }))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .child(if query.trim().is_empty() {
-                                "Search across Research and Automations"
+                                "Search across research"
                             } else {
                                 "No matches"
                             }),
                     ))
                     .child({
                         let hint = if query.trim().is_empty() {
-                            "Type a title, automation name, period number or status.".to_string()
+                            "Type a task title, identifier, project or status.".to_string()
                         } else {
                             format!(
                                 "Nothing in {} matches that query. Try fewer words or choose All.",

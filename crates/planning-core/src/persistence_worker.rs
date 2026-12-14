@@ -581,11 +581,6 @@ impl PersistenceWorker {
         let worker_hold = hold.clone();
         let worker_shutdown = shutdown.clone();
         let sink = RemoteStorage::new(session);
-        let local_automations = Some((
-            session.local_automations_db.clone(),
-            session.data_dir.clone(),
-            session.local_automations_incarnation,
-        ));
         let join = thread::Builder::new()
             .name("t14-persistence-remote".into())
             .spawn(move || {
@@ -593,7 +588,6 @@ impl PersistenceWorker {
                     None,
                     Some(sink),
                     None,
-                    local_automations,
                     workspace,
                     options,
                     Duration::ZERO,
@@ -623,8 +617,7 @@ impl PersistenceWorker {
     }
 
     /// Start the ordered worker for central server mode. Research changes are
-    /// dropped by the sink; only device-local Automations (and machine-local
-    /// preferences) reach `automations.sqlite3`.
+    /// dropped by the sink because the server owns them.
     pub fn start_server(
         session: &crate::server_storage::ServerLocalSession,
         options: WorkerOptions,
@@ -651,7 +644,6 @@ impl PersistenceWorker {
                     None,
                     None,
                     Some(Box::new(sink)),
-                    None,
                     workspace,
                     options,
                     Duration::ZERO,
@@ -741,7 +733,6 @@ impl PersistenceWorker {
             .spawn(move || {
                 worker_main(
                     Some((path, root)),
-                    None,
                     None,
                     None,
                     workspace,
@@ -964,7 +955,6 @@ fn worker_main(
     local: Option<(PathBuf, PathBuf)>,
     remote: Option<RemoteStorage>,
     custom: Option<Box<dyn CommitSink + Send>>,
-    local_automations: Option<(PathBuf, PathBuf, u64)>,
     workspace: u64,
     options: WorkerOptions,
     delay: Duration,
@@ -1000,20 +990,7 @@ fn worker_main(
                 return;
             }
         },
-        (None, Some(mut storage), None) => {
-            if let Some((local_path, local_root, local_incarnation)) = local_automations {
-                match SqliteV4::open(&local_path, &local_root, local_incarnation)
-                    .and_then(|database| storage.attach_local_automations(database))
-                {
-                    Ok(()) => {}
-                    Err(message) => {
-                        let _ = events.send(WorkerEvent::Failed { message });
-                        return;
-                    }
-                }
-            }
-            (WorkerSink::Remote(storage), 0)
-        }
+        (None, Some(storage), None) => (WorkerSink::Remote(storage), 0),
         (None, None, Some(storage)) => (WorkerSink::Custom(storage), 0),
         _ => {
             let _ = events.send(WorkerEvent::Failed {
@@ -1704,7 +1681,7 @@ mod tests {
         let (root, path, store) = seeded("receipt-budget");
         let options = WorkerOptions {
             max_retained_groups: 2,
-            max_retained_bytes: 3_000,
+            max_retained_bytes: 2_500,
             channel_capacity: 2,
             ..WorkerOptions::default()
         };
@@ -1739,6 +1716,10 @@ mod tests {
         }
         assert_eq!(worker.durable_generation(), 1);
         let second = group(&mut journal, &store, 2, "second", (0..100).collect());
+        while held.is_empty() && Instant::now() < deadline {
+            held.extend(worker.poll());
+            thread::sleep(Duration::from_millis(2));
+        }
         assert!(
             matches!(
                 worker.submit(second.clone()),

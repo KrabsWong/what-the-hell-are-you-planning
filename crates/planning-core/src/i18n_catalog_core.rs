@@ -8,10 +8,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     (" · {suffix}", " · {suffix}"),
     ("1 · Workspace", "1 · 工作区"),
     (
-        "1–10 · Recommended 2 · Only running periods use a slot.",
-        "1–10 · 建议 2 · 仅运行中的时段占用一个名额。",
-    ),
-    (
         "1–10 · Recommended 3 · Higher limits can increase rate-limit errors.",
         "1–10 · 建议 3 · 上限过高可能增加速率限制错误。",
     ),
@@ -55,11 +51,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Agent connections", "代理连接"),
     ("Aligning", "对齐中"),
     ("All", "全部"),
-    (
-        "All automation periods, newest execution first",
-        "所有自动化时段，最近执行的排在最前",
-    ),
-    ("All automations", "所有自动化"),
     ("All changes saved", "所有更改已保存"),
     (
         "All goals, child tasks (including archived tasks), research requests and dependencies move together. Existing reports and materials stay at their current file locations.",
@@ -69,10 +60,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "All stages now use the global model",
         "所有阶段现在都使用全局模型",
-    ),
-    (
-        "All {} automation slots are busy. This period is queued and will start automatically when an automation slot is free; research tasks continue independently.",
-        "全部 {} 个自动化名额均被占用。此时段已排队，当自动化名额空闲时会自动启动；研究任务继续独立执行。",
     ),
     (
         "All {} research execution slots are busy. This task is queued and will start automatically when a research slot is free.",
@@ -102,10 +89,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Appearance", "外观"),
     ("Appendix", "附录"),
     (
-        "Applies to generated research and automation output.",
-        "适用于生成的研究和自动化输出。",
-    ),
-    (
         "Apply a saved global and stage model configuration",
         "应用已保存的全局和阶段模型配置",
     ),
@@ -134,10 +117,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "Archived materials are read-only. Existing files remain available; Restore this research to add or remove materials.",
         "已归档资料为只读。现有文件仍可用；恢复此研究后可添加或移除资料。",
     ),
-    (
-        "Archived research tasks and goals. Automation definitions are archived from their own page.",
-        "已归档的研究任务和目标。自动化定义请从其专属页面归档。",
-    ),
     ("At least one required", "至少需要一个"),
     ("Attempt: {}", "尝试：{}"),
     ("Attention", "需要注意"),
@@ -145,19 +124,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "Automatic retry {}/3 is waiting for an execution slot or shared resource. Stop task cancels the retry.",
         "自动重试 {}/3 正在等待执行名额或共享资源。停止任务会取消重试。",
     ),
-    ("Automation", "自动化"),
-    (
-        "Automation definitions and their schedules",
-        "自动化定义及其计划",
-    ),
-    ("Automation periods", "自动化时段"),
-    (
-        "Automation recovery could not advance: {error}",
-        "自动化恢复无法继续：{error}",
-    ),
-    ("Automation results", "自动化结果"),
-    ("Automation {}", "自动化 {}"),
-    ("Automations", "自动化"),
     ("Awaiting approval", "等待批准"),
     ("Back", "返回"),
     ("Back to previous page · ⌘[", "返回上一页 · ⌘["),
@@ -382,12 +348,7 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Dark · click to follow system", "深色 · 点击以跟随系统"),
     ("Data folder", "数据文件夹"),
     ("Data folder path copied", "数据文件夹路径已复制"),
-    ("Decrease automation period limit", "降低自动化时段上限"),
     ("Decrease research task limit", "降低研究任务上限"),
-    (
-        "Decrease the limit. Running automation periods continue.",
-        "降低上限。正在运行的自动化时段会继续执行。",
-    ),
     (
         "Decrease the limit. Running research tasks continue.",
         "降低上限。正在运行的研究任务会继续执行。",
@@ -436,7 +397,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("EXPECTED OUTPUT", "预期输出"),
     ("EXTRA CONTEXT · OPTIONAL", "额外上下文 · 可选"),
-    ("Edit automation", "编辑自动化"),
     ("Edit task", "编辑任务"),
     ("Entire topic moved", "整个主题已移动"),
     ("Evidence", "证据"),
@@ -512,7 +472,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "历史结果 · 任务上下文或依赖结果已更改。请再次运行任务以刷新。",
     ),
     ("In progress", "进行中"),
-    ("Increase automation period limit", "提高自动化时段上限"),
     ("Increase research task limit", "提高研究任务上限"),
     ("Increase the limit.", "提高上限。"),
     ("Install", "安装"),
@@ -588,7 +547,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Needs review · approval changed", "需要审核 · 批准已更改"),
     ("Needs updating", "需要更新"),
     ("Needs your attention", "需要你处理"),
-    ("New automation", "新建自动化"),
     ("New profile", "新建配置文件"),
     ("New project", "新建项目"),
     ("New topic", "新建主题"),
@@ -657,7 +615,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "Open a goal to explore its steps and materials.",
         "打开目标以查看其步骤和资料。",
     ),
-    ("Open automation", "打开自动化"),
     ("Open diagram", "打开图表"),
     ("Open diagram: zoom and pan", "打开图表：缩放和平移"),
     ("Open in default app", "在默认应用中打开"),
@@ -665,10 +622,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "Open in {project} · {topic}",
         "在 {project} 中打开 · {topic}",
-    ),
-    (
-        "Open period in {automation_name}",
-        "在 {automation_name} 中打开时段",
     ),
     ("Open project", "打开项目"),
     ("Open project {name}", "打开项目 {name}"),
@@ -739,8 +692,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Paused", "已暂停"),
     ("Paused projects", "已暂停的项目"),
     ("Paused · ready to resume", "已暂停 · 可以恢复"),
-    ("Period", "时段"),
-    ("Period {}", "时段 {}"),
     (
         "Permanently delete this archived research and its saved history",
         "永久删除此归档研究及其保存的历史记录",
@@ -884,10 +835,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Research steps not planned yet", "尚未规划研究步骤"),
     ("Research tasks", "研究任务"),
     (
-        "Research tasks and goals across your projects. Automations are in their own section below.",
-        "你所有项目中的研究任务和目标。自动化位于下方独立区域。",
-    ),
-    (
         "Research tasks in progress or with saved results, counted once each. Planning and retry history do not add to this number.",
         "进行中或具有已保存结果的研究任务，每项仅计一次。规划和重试历史不计入此数字。",
     ),
@@ -1030,15 +977,7 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
         "Stored outside the workspace at {}.",
         "保存在工作区之外的 {}。",
     ),
-    (
-        "Search all research and automations · ⌘K",
-        "搜索所有 Research 和 Automations · ⌘K",
-    ),
     ("Search projects…", "搜索项目…"),
-    (
-        "Search research and automations…",
-        "搜索 Research 和 Automations…",
-    ),
     ("Setup guide", "设置指南"),
     (
         "Select a destination, then confirm the move below.",
@@ -1241,10 +1180,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("View final report", "查看最终报告"),
     ("View result for", "查看结果："),
     (
-        "Return to this period's final report",
-        "返回此时段的最终报告",
-    ),
-    (
         "No report text was saved for this step.",
         "此步骤未保存报告正文。",
     ),
@@ -1254,15 +1189,10 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("View progress", "查看进度"),
     ("View result", "查看结果"),
     ("WORKFLOW STAGE", "工作流阶段"),
-    ("Waiting for an automation slot", "等待自动化名额"),
     ("Waiting for local storage: {}", "等待本地存储：{}"),
     (
         "Waiting for the current process to stop.",
         "等待当前进程停止。",
-    ),
-    (
-        "Waiting for this automation's previous period to finish. Research tasks are not affected.",
-        "等待此自动化的上一个时段完成。研究任务不受影响。",
     ),
     (
         "Waiting for {waiting} earlier step(s) before this task can start.",
@@ -1333,14 +1263,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("Zoom in", "放大"),
     ("Zoom out", "缩小"),
     (
-        "[automation] Recovered report regeneration exceeded its own time limit; the previous successful report is preserved.",
-        "[automation] 恢复的报告重新生成超过了自身时间限制；先前的成功报告已保留。",
-    ),
-    (
-        "[automation] The period already ended; its background session is still running and cannot extend the period.",
-        "[automation] 此时段已结束；其后台会话仍在运行，无法延长此时段。",
-    ),
-    (
         "[recovery] Imported completed session output; validating against the saved inputs.",
         "[recovery] 已导入完成的会话输出；正在根据已保存输入验证。",
     ),
@@ -1375,10 +1297,6 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "{agent} returned no version. Check the executable path.",
         "{agent} 未返回版本。请检查可执行文件路径。",
-    ),
-    (
-        "{automation_name} · Period {}",
-        "{automation_name} · 时段 {}",
     ),
     ("{completed} / {} complete", "{completed} / {} 已完成"),
     ("{completed}/{} steps", "{completed}/{} 个步骤"),
@@ -1448,13 +1366,4 @@ pub static CORE_TRANSLATIONS: &[(&str, &str)] = &[
     ("{} · {status}", "{} · {status}"),
     ("{}. {question}", "{}. {question}"),
     ("{}. {title}", "{}. {title}"),
-    (
-        "No running automation period is recorded",
-        "未记录正在运行的自动化时段",
-    ),
-    (
-        "Queued for an automation slot; this period starts automatically when a slot is free. {}. Research queue admission is not involved.",
-        "正在等待自动化名额；名额空闲时此时段会自动开始。{}。研究队列准入不参与此流程。",
-    ),
-    ("Running periods: {}", "正在运行的时段：{}"),
 ];

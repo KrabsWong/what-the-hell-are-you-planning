@@ -4,11 +4,6 @@
 //! period steps, footer/header commands and the shared Save/Discard/Stay dialog.
 
 use crate::app::{AllStatus, Scope, TaskApp};
-use crate::automation::{
-    AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy, AutomationShape,
-    OccurrenceStatus, TimeWindow, TriggerSource,
-};
-use crate::automation_schedule::{Schedule, ScheduleSpec};
 use crate::domain::{Stage, Store};
 use crate::persistence::Storage;
 use gpui_kit::{
@@ -25,9 +20,6 @@ struct Fixture {
     topic: u64,
     goal: u64,
     tasks: Vec<u64>,
-    automation: u64,
-    period: u64,
-    period_steps: Vec<u64>,
 }
 
 fn store(root: &Path) -> Store {
@@ -42,69 +34,6 @@ fn store(root: &Path) -> Store {
     ]
     .map(String::from);
     store
-}
-
-fn finish_steps(store: &mut Store, occurrence: u64) -> Vec<u64> {
-    let steps = store.automation_period_steps(occurrence);
-    for step in &steps {
-        let mut run = store.prepare_run(*step).unwrap();
-        run.automation_occurrence_id = Some(occurrence);
-        run.status = "Succeeded".into();
-        run.output = format!("Completed report for step {step}");
-        store.push_run(run);
-        store.set_stage(*step, Stage::Done).unwrap();
-    }
-    steps
-}
-
-fn add_extra_period(store: &mut Store, automation: u64, scheduled: i64) -> u64 {
-    let definition = store.automation(automation).unwrap().clone();
-    let occurrence = AutomationOccurrence {
-        id: store.next_occurrence_id().unwrap(),
-        automation_id: automation,
-        definition_version: definition.version,
-        source: TriggerSource::Scheduled,
-        trigger_key: crate::automation::scheduled_trigger_key(automation, scheduled),
-        scheduled_for: Some(scheduled),
-        requested_at: None,
-        actual_started_at: Some(scheduled + 60),
-        timezone: definition.schedule.timezone.clone(),
-        reference_time: scheduled,
-        data_window: TimeWindow::unresolved("navigation context QA"),
-        snapshot: AutomationOccurrenceSnapshot {
-            objective: definition.objective.clone(),
-            expected_result: definition.expected_result.clone(),
-            shape: Some(definition.shape),
-            template: definition.template.clone().unwrap(),
-            models: [
-                "fixture/plan",
-                "fixture/collect",
-                "fixture/analyze",
-                "fixture/advise",
-            ]
-            .map(String::from),
-            agents: Default::default(),
-            materials: vec![],
-            policy: definition.policy.clone(),
-            approval_version: definition.version,
-            approval_signature: "navigation context QA".into(),
-        },
-        status: OccurrenceStatus::Queued,
-        reason: None,
-        research_goal_id: None,
-        research_goal_ids: vec![],
-        research_topic_id: None,
-        run_ids: vec![],
-        final_run_id: None,
-        unread: false,
-        skipped_count: 0,
-        skipped_from: None,
-        skipped_to: None,
-        created_at: scheduled,
-        deadline_at: None,
-        retry_requested_at: None,
-    };
-    store.materialize_occurrence(occurrence).unwrap().id
 }
 
 fn fixture(root: &Path) -> (Store, Fixture) {
@@ -151,94 +80,7 @@ fn fixture(root: &Path) -> (Store, Fixture) {
         .filter(|task| task.parent_id.is_none() && task.id != goal)
         .map(|task| task.id)
         .collect::<Vec<_>>();
-    let automation = store
-        .create_automation_draft(
-            1,
-            AutomationShape::Research,
-            "Automation".into(),
-            "Track public filings".into(),
-            "A cited note".into(),
-            Schedule {
-                spec: ScheduleSpec::Daily {
-                    hour: 8,
-                    minute: 30,
-                },
-                timezone: "Asia/Shanghai".into(),
-            },
-            AutomationPolicy::default(),
-            Some(
-                crate::automation_execution::build_template("Track public filings", "A cited note")
-                    .unwrap(),
-            ),
-            1_000,
-        )
-        .unwrap();
-    let definition = store.automation(automation).unwrap().clone();
-    let occurrence = AutomationOccurrence {
-        id: store.next_occurrence_id().unwrap(),
-        automation_id: automation,
-        definition_version: definition.version,
-        source: TriggerSource::Scheduled,
-        trigger_key: crate::automation::scheduled_trigger_key(automation, 1_000),
-        scheduled_for: Some(1_000),
-        requested_at: None,
-        actual_started_at: Some(1_060),
-        timezone: definition.schedule.timezone.clone(),
-        reference_time: 1_000,
-        data_window: TimeWindow::unresolved("navigation context QA"),
-        snapshot: AutomationOccurrenceSnapshot {
-            objective: definition.objective.clone(),
-            expected_result: definition.expected_result.clone(),
-            shape: Some(definition.shape),
-            template: definition.template.clone().unwrap(),
-            models: [
-                "fixture/plan",
-                "fixture/collect",
-                "fixture/analyze",
-                "fixture/advise",
-            ]
-            .map(String::from),
-            agents: Default::default(),
-            materials: vec![],
-            policy: definition.policy.clone(),
-            approval_version: definition.version,
-            approval_signature: "navigation context QA".into(),
-        },
-        status: OccurrenceStatus::Queued,
-        reason: None,
-        research_goal_id: None,
-        research_goal_ids: vec![],
-        research_topic_id: None,
-        run_ids: vec![],
-        final_run_id: None,
-        unread: false,
-        skipped_count: 0,
-        skipped_from: None,
-        skipped_to: None,
-        created_at: 1_000,
-        deadline_at: None,
-        retry_requested_at: None,
-    };
-    let period = store.materialize_occurrence(occurrence).unwrap().id;
-    let _ = finish_steps(&mut store, period);
-    let mut newest_period = period;
-    for index in 0..40 {
-        newest_period = add_extra_period(&mut store, automation, 10_000 + index * 100);
-    }
-    let period = newest_period;
-    let period_steps = finish_steps(&mut store, period);
-    let _top = add_extra_period(&mut store, automation, 20_000);
-    (
-        store,
-        Fixture {
-            topic,
-            goal,
-            tasks,
-            automation,
-            period,
-            period_steps,
-        },
-    )
+    (store, Fixture { topic, goal, tasks })
 }
 
 fn list_offset(app: &crate::app::TaskApp) -> f32 {
@@ -310,37 +152,6 @@ fn open_task_editor(w: &mut Window, cx: &mut App, id: u64) {
         .unwrap();
     w.within("popup-menu").click(item, cx);
     w.render_frame(cx);
-}
-
-fn click_in(w: &mut Window, cx: &mut App, scroll: &str, id: &str) {
-    w.render_frame(cx);
-    for _ in 0..24 {
-        let bounds = w.find(id.to_string()).bounds();
-        if bounds.top() >= px(105.) && bounds.bottom() <= w.viewport_size().height - px(35.) {
-            break;
-        }
-        let delta = if bounds.top() < px(105.) { 220. } else { -220. };
-        w.scroll(
-            scroll.to_string(),
-            ScrollDelta::Pixels(point(px(0.), px(delta))),
-            cx,
-        );
-    }
-    w.click(id.to_string(), cx);
-}
-
-fn open_period_step(w: &mut Window, cx: &mut App, task: u64) {
-    let step = format!("automation-step-{task}");
-    if w.try_find(step.clone()).is_none() {
-        click_in(
-            w,
-            cx,
-            "automation-result-body",
-            "automation-completed-steps",
-        );
-        w.render_frame(cx);
-    }
-    click_in(w, cx, "automation-result-body", &step);
 }
 
 pub fn run() {
@@ -557,122 +368,6 @@ pub fn run() {
     })
     .unwrap();
 
-    // 4. Dirty automation wizard: Stay keeps the form, Discard leaves none.
-    cx.update_window(handle, |_, w, cx| {
-        w.click("all-automations", cx);
-        w.render_frame(cx);
-        w.click("new-automation", cx);
-        w.render_frame(cx);
-        w.click("automation-objective", cx);
-        w.input("Check prices", cx);
-        w.click("all", cx);
-        w.render_frame(cx);
-        assert!(w.try_find("dirty-exit-stay").is_some());
-        w.click("dirty-exit-stay", cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).automation_ui.creating, "Stay keeps the wizard");
-        assert!(
-            app.read(cx)
-                .automation_ui
-                .form_draft(cx)
-                .objective
-                .contains("Check prices"),
-            "Stay keeps the typed objective"
-        );
-        w.click("navigation-back", cx);
-        w.render_frame(cx);
-        assert!(
-            w.try_find("dirty-exit-stay").is_some(),
-            "Back must ask before dropping a dirty automation draft"
-        );
-        w.click("dirty-exit-stay", cx);
-        w.render_frame(cx);
-        assert!(
-            app.read(cx).automation_ui.creating,
-            "Back + Stay keeps the wizard"
-        );
-        w.click("location-automations", cx);
-        w.render_frame(cx);
-        assert!(
-            w.try_find("dirty-exit-stay").is_some(),
-            "the breadcrumb must ask before dropping a dirty automation draft"
-        );
-        w.click("dirty-exit-stay", cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).automation_ui.creating);
-        w.click("all", cx);
-        w.render_frame(cx);
-        assert!(
-            w.try_find("dirty-exit-stay").is_some(),
-            "the sidebar must ask before dropping a dirty automation draft"
-        );
-        w.click("dirty-exit-stay", cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).automation_ui.creating);
-        w.click("all", cx);
-        w.render_frame(cx);
-        assert!(w.try_find("dirty-exit-discard").is_some());
-        w.click("dirty-exit-discard", cx);
-        w.render_frame(cx);
-        assert!(!app.read(cx).automation_ui.creating);
-        assert_eq!(app.read(cx).scope(), Scope::All);
-    })
-    .unwrap();
-
-    // 4b. Dirty automation Save waits for the exact durable receipt and then
-    // executes the requested exit once. Reopening/retyping a newer form must
-    // never be closed by the late ACK.
-    cx.update_window(handle, |_, w, cx| {
-        w.click("all-automations", cx);
-        w.render_frame(cx);
-        w.click("new-automation", cx);
-        w.render_frame(cx);
-        w.click("automation-objective", cx);
-        w.input("R108 pending save fixture", cx);
-        w.click("all", cx);
-        w.render_frame(cx);
-        assert!(w.try_find("dirty-exit-save").is_some());
-        w.click("dirty-exit-save", cx);
-        w.render_frame(cx);
-    })
-    .unwrap();
-    for _ in 0..400 {
-        let done = cx
-            .update_window(handle, |_, w, cx| {
-                w.render_frame(cx);
-                app.read(cx).scope() == Scope::All && !app.read(cx).automation_ui.creating
-            })
-            .unwrap_or(false);
-        cx.run_until_parked();
-        if done {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    cx.update_window(handle, |_, _, cx| {
-        let a = app.read(cx);
-        assert_eq!(a.scope(), Scope::All, "durable Save executes the exit once");
-        assert!(!a.automation_ui.creating);
-        assert!(a.navigation.pending_saved_exit.is_none());
-        assert!(a.navigation.pending_exit.is_none());
-        assert!(
-            a.store
-                .automations()
-                .iter()
-                .any(|definition| definition.objective.contains("R108 pending save fixture")),
-            "the committed draft exists"
-        );
-        let loaded = Storage::new(path.clone()).load().unwrap().unwrap();
-        assert!(
-            loaded
-                .automations()
-                .iter()
-                .any(|definition| definition.objective.contains("R108 pending save fixture")),
-            "the committed draft is durable in the database"
-        );
-    })
-    .unwrap();
-
     // 5. The planning composer is a modal surface: background mouse routes are
     // unavailable, while Cancel/Close and platform shortcuts raise the shared
     // decision. Stay keeps the text; Discard restores the origin project.
@@ -775,113 +470,6 @@ pub fn run() {
             cx.notify();
         });
         w.render_frame(cx);
-    })
-    .unwrap();
-
-    // 6. Automation results filter + period -> step -> Back.
-    cx.update_window(handle, |_, w, cx| {
-        w.click("automation-results", cx);
-        w.render_frame(cx);
-        app.update(cx, |a, cx| {
-            a.automation_ui.result_filter = Some(fixture.automation);
-            a.automation_ui.history_limit = 60;
-            cx.notify();
-        });
-        w.render_frame(cx);
-        let target = ElementId::Name(format!("open-occurrence-{}", fixture.period).into());
-        scroll_over(w, target.clone(), -40.0, cx);
-        w.render_frame(cx);
-        for _ in 0..30 {
-            if w.try_find(target.clone())
-                .is_some_and(|snapshot| snapshot.visible())
-            {
-                break;
-            }
-            let anchor = app
-                .read(cx)
-                .store
-                .all_occurrences()
-                .iter()
-                .map(|occurrence| occurrence.id)
-                .find(|id| {
-                    w.try_find(format!("open-occurrence-{id}"))
-                        .is_some_and(|snapshot| snapshot.visible())
-                });
-            let Some(anchor) = anchor else { break };
-            scroll_over(
-                w,
-                ElementId::Name(format!("open-occurrence-{anchor}").into()),
-                -120.0,
-                cx,
-            );
-            w.render_frame(cx);
-        }
-        assert!(
-            w.try_find(target)
-                .is_some_and(|snapshot| snapshot.visible()),
-            "the target period must be scrolled into view"
-        );
-        let before_scroll = app.read(cx).automation_ui.scroll.offset().y;
-        assert!(
-            before_scroll < px(-10.),
-            "precondition: automation results scrolled"
-        );
-        let analysis = fixture.period_steps[1];
-        w.click(format!("open-occurrence-{}", fixture.period), cx);
-        w.render_frame(cx);
-        // Real click on the rendered analysis Open button focuses that modal
-        // control before the task page replaces the dialog.
-        open_period_step(w, cx, analysis);
-        w.render_frame(cx);
-        assert_eq!(app.read(cx).period_overlay(), None);
-        assert_eq!(
-            w.focused(cx),
-            Some(app.read(cx).focus.clone()),
-            "leaving a modal must restore a live root focus, not keep an orphaned modal FocusId"
-        );
-        // No manual refocus: the platform Back shortcut must reach TaskApp.
-        w.press("cmd-[", cx);
-        w.render_frame(cx);
-        assert_eq!(app.read(cx).period_overlay(), Some(fixture.period));
-        assert_eq!(app.read(cx).scope(), Scope::AutomationRuns);
-        assert_eq!(
-            app.read(cx).automation_ui.result_filter,
-            Some(fixture.automation)
-        );
-        assert_eq!(app.read(cx).automation_ui.scroll.offset().y, before_scroll);
-
-        // The same live-focus invariant keeps the global-search shortcut working.
-        open_period_step(w, cx, analysis);
-        w.render_frame(cx);
-        assert_eq!(w.focused(cx), Some(app.read(cx).focus.clone()));
-        w.press("cmd-k", cx);
-        w.render_frame(cx);
-        assert!(app.read(cx).global_search_ui.open);
-        w.press("escape", cx);
-        w.render_frame(cx);
-        assert!(!app.read(cx).global_search_ui.open);
-        w.press("cmd-[", cx);
-        w.render_frame(cx);
-        assert_eq!(app.read(cx).period_overlay(), Some(fixture.period));
-
-        // The restored step page keeps its live Back control focused after the
-        // transition, without a task-detail text editor.
-        open_period_step(w, cx, analysis);
-        w.render_frame(cx);
-        assert_eq!(w.focused(cx), Some(app.read(cx).focus.clone()));
-        w.click("navigation-back", cx);
-        w.render_frame(cx);
-        assert_eq!(app.read(cx).period_overlay(), Some(fixture.period));
-        assert_eq!(app.read(cx).scope(), Scope::AutomationRuns);
-        assert_eq!(
-            app.read(cx).automation_ui.result_filter,
-            Some(fixture.automation)
-        );
-        assert_eq!(
-            app.read(cx).automation_ui.scroll.offset().y,
-            before_scroll,
-            "automation results scroll restored exactly"
-        );
     })
     .unwrap();
 
@@ -1213,35 +801,8 @@ fn size_theme_pass(
     })
     .unwrap();
 
-    // Period result from Automation results keeps its page and period.
-    cx.update_window(handle, |_, w, cx| {
-        w.click("automation-results", cx);
-        w.render_frame(cx);
-        assert!(
-            scroll_into_view(
-                w,
-                cx,
-                "automation-results-scroll",
-                &format!("open-occurrence-{}", fixture.period),
-                -160.0,
-            ),
-            "the period row must be reachable at {width}x{height}"
-        );
-        w.click(format!("open-occurrence-{}", fixture.period), cx);
-        w.render_frame(cx);
-        open_period_step(w, cx, fixture.period_steps[0]);
-        w.render_frame(cx);
-        w.click("navigation-back", cx);
-        w.render_frame(cx);
-        assert_eq!(app.read(cx).scope(), Scope::AutomationRuns);
-        assert_eq!(app.read(cx).period_overlay(), Some(fixture.period));
-    })
-    .unwrap();
-
     // Creation target selector exists at this size and Cancel is exact.
     cx.update_window(handle, |_, w, cx| {
-        w.click("close-automation-result", cx);
-        w.render_frame(cx);
         app.update(cx, |a, cx| a.open_project_plan(1, w, cx));
         w.render_frame(cx);
         let before = app.read(cx).scope().clone();

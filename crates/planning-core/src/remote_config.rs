@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Central `planning-server` mode. Ordinary Research is server-owned while
-/// Automations stay in the device-local `automations.sqlite3`.
+/// Central `planning-server` mode. Ordinary Research is server-owned.
 pub const MODE_SERVER: &str = "server";
 
 fn default_id_epoch_ms() -> u64 {

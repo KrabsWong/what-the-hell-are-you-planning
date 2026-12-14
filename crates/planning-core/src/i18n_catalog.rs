@@ -4,10 +4,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("/", "/"),
     ("/absolute/path/to/project", "/absolute/path/to/project"),
     (
-        "1–10 · Recommended 2 · Only running periods use a slot.",
-        "1–10 · 建议 2 · 仅运行中的时段占用一个名额。",
-    ),
-    (
         "1–10 · Recommended 3 · Higher limits can increase rate-limit errors.",
         "1–10 · 建议 3 · 上限过高可能增加速率限制错误。",
     ),
@@ -40,10 +36,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Archived history · retained attempt not validated",
         "归档历史 · 保留的尝试未验证",
     ),
-    ("Automation periods", "自动化时段"),
-    ("Automation results", "自动化结果"),
-    ("Automation type", "自动化类型"),
-    ("Automations", "自动化"),
     ("Awaiting approval", "等待批准"),
     ("Back", "返回"),
     ("Back to result", "返回结果"),
@@ -65,18 +57,9 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Cancel every paused goal in this project. Saved results are kept; external sessions are no longer monitored.",
         "取消此项目中所有暂停的目标。已保存的结果会保留；不再监控外部会话。",
     ),
-    ("Cancel period", "取消时段"),
-    (
-        "Cancel the active period and its scheduled retries; future triggers continue.",
-        "取消当前时段及其已安排的重试；后续触发仍会继续。",
-    ),
     (
         "Cancel this paused goal and stop monitoring its previous session. Saved results are kept.",
         "取消此暂停目标并停止监控其先前的会话。已保存的结果会保留。",
-    ),
-    (
-        "Cancel this period and its scheduled retry",
-        "取消此时段及其已安排的重试",
     ),
     (
         "Change the display name. Existing topics, tasks, files and running work stay connected.",
@@ -121,7 +104,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ),
     ("Choose working folder…", "选择工作文件夹…"),
     ("Clarification questions", "澄清问题"),
-    ("Clear old detailed logs", "清除旧的详细日志"),
     (
         "Clear the parked research request title and context",
         "清除暂存研究请求的标题和上下文",
@@ -204,11 +186,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Enable again from now; paused time is not backfilled.",
         "从现在起重新启用；暂停期间不会补跑。",
     ),
-    ("Enable automation", "启用自动化"),
-    (
-        "Enable this automation before pausing it.",
-        "请先启用此自动化，再将其暂停。",
-    ),
     (
         "Enabling this also publishes existing completed Topics. All active goals must be complete. A Topic keeps one report URL: new content overwrites it in place so shared links keep working, retries keep the same URL, and earlier versions remain in Git history. Anyone with the link can read it.",
         "启用此自动化也会发布现有的已完成主题。所有活动目标都必须已完成。一个主题只保留一个报告 URL：新内容会就地覆盖，以保持共享链接有效；重试使用同一个 URL；早期版本保留在 Git 历史中。任何持有该链接的人都能阅读。",
@@ -224,7 +201,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Fallback model", "后备模型"),
     ("Feature, UI", "功能、界面"),
     ("File unavailable", "文件不可用"),
-    ("Filter results by automation", "按自动化筛选结果"),
     ("Filter tasks by status", "按状态筛选任务"),
     ("Filter this list…", "筛选此列表…"),
     ("Final report", "最终报告"),
@@ -283,17 +259,13 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ),
     ("Market research", "市场研究"),
     ("Minutes", "分钟"),
-    ("Missed periods", "错过的时段"),
     ("Move topic", "移动主题"),
     ("Move topic…", "移动主题…"),
     ("Move…", "移动…"),
     ("NOTHING HAS BEEN SAVED YET", "尚未保存任何内容"),
-    ("New automation", "新建自动化"),
     ("New profile", "新建配置文件"),
     ("New project", "新建项目"),
     ("Next run", "下次运行"),
-    ("Next three triggers", "接下来三次触发"),
-    ("No automations yet", "尚无自动化"),
     ("No final report yet", "尚无最终报告"),
     (
         "No other projects available. Close this dialog and create a project first.",
@@ -315,11 +287,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("No tasks yet", "尚无任务"),
     ("Notify when a report is online", "报告上线时通知"),
     ("OBJECTIVE & SCOPE", "目标与范围"),
-    (
-        "One instruction, one short answer each period. No project or planning needed.",
-        "每个时段一条指令、一个简短答案。无需项目或规划。",
-    ),
-    ("Only the latest missed period", "仅最近错过的时段"),
     ("Open", "打开"),
     ("Open diagram: zoom and pan", "打开图表：缩放和平移"),
     ("Open in default app", "在默认应用中打开"),
@@ -357,19 +324,11 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Pause", "暂停"),
     ("Pause after task", "任务后暂停"),
     (
-        "Publish this period's final report to the configured repository.",
-        "将此阶段的最终报告发布到配置的仓库。",
-    ),
-    (
         "A report is already being published.",
         "已有报告正在发布中。",
     ),
     ("Publishing report…", "正在发布报告…"),
     ("Checking the published report…", "正在检查已发布的报告…"),
-    (
-        "Could not prepare the report for this period.",
-        "无法准备此阶段的报告。",
-    ),
     ("Pause after this step", "此步骤后暂停"),
     ("Paused projects", "已暂停的项目"),
     (
@@ -421,10 +380,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ),
     ("Queue topic", "将主题加入队列"),
     ("RESEARCH QUESTION", "研究问题"),
-    (
-        "Read the saved report again. This does not rerun the automation.",
-        "再次读取已保存的报告。这不会重新运行自动化。",
-    ),
     ("Refresh local models", "刷新本地模型"),
     ("Regenerate", "重新生成"),
     ("Regenerate report", "重新生成报告"),
@@ -507,14 +462,9 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Settings", "设置"),
     ("Settings…", "设置…"),
     ("Show completed", "显示已完成项"),
-    ("Skip all missed periods", "跳过所有错过的时段"),
     ("Start with one sentence", "从一句话开始"),
     ("Status", "状态"),
     ("Steps", "步骤"),
-    (
-        "Stop future triggers and cancel unstarted requests. A running period can finish.",
-        "停止未来的触发，并取消尚未开始的请求。正在运行的时段可以完成。",
-    ),
     (
         "Stop queued work and cancel running steps. Saved results are kept; paused goals remain available to resume.",
         "停止排队工作并取消正在运行的步骤。已保存的结果会保留；暂停的目标仍可恢复。",
@@ -653,7 +603,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("News collection", "新闻收集"),
     ("No report", "无报告"),
     ("Not validated", "未验证"),
-    ("Partial period reports", "部分时段报告"),
     ("Paused", "已暂停"),
     ("Plan", "计划"),
     ("Planning attempt", "规划尝试"),
@@ -699,10 +648,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Added {added} goals to the topic queue",
         "已将 {added} 个目标加入主题队列",
     ),
-    (
-        "An automation needs attention: {reason}",
-        "有自动化需要注意：{reason}",
-    ),
     ("Analysis · {id}", "分析 · {id}"),
     ("Approved version: v{}", "已批准版本：v{}"),
     (
@@ -719,42 +664,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Automatic retry {}/3 is waiting for an execution slot or shared resource. Stop task cancels the retry.",
         "自动重试 {}/3 正在等待执行名额或共享资源。停止任务会取消重试。",
     ),
-    ("Automation complete: {}", "自动化已完成：{}"),
-    ("Automation did not start: {error}", "自动化未启动：{error}"),
-    (
-        "Automation recovery could not advance: {error}",
-        "自动化恢复无法继续：{error}",
-    ),
-    (
-        "Automation recovery needs attention: {error}",
-        "自动化恢复需要注意：{error}",
-    ),
-    (
-        "Automation recovery was not saved: {error}",
-        "自动化恢复未保存：{error}",
-    ),
-    (
-        "Automation result was not saved: {error}",
-        "自动化结果未保存：{error}",
-    ),
-    (
-        "Automation run could not be requeued: {error}",
-        "自动化运行无法重新排队：{error}",
-    ),
-    (
-        "Automation schedule was not saved: {error}",
-        "自动化排程未保存：{error}",
-    ),
-    (
-        "Automation timeout state was not saved: {error}",
-        "自动化超时状态未保存：{error}",
-    ),
-    ("Automation {automation}", "自动化 {automation}"),
-    (
-        "Automation {automation} · Period unavailable · {base}",
-        "自动化 {automation} · 时段不可用 · {base}",
-    ),
-    ("Automation {}", "自动化 {}"),
     ("Back to {name} · ⌘[", "返回 {name} · ⌘["),
     (
         "Browser paused; research will continue with evidence gaps. {message}",
@@ -987,7 +896,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Dispatch needs attention · {message}",
         "派发需要注意 · {message}",
     ),
-    ("End of Period {first_period}", "时段结束 {first_period}"),
     ("Every {minutes} minutes · {}", "每 {minutes} 分钟 · {}"),
     ("Every {} hours · {}", "每 {} 小时 · {}"),
     ("Evidence for {id}", "{id} 的证据"),
@@ -996,11 +904,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Existing edgeone.json {key} conflicts with the private report index. Configure {key} as {value} before retrying.",
         "现有 edgeone.json {key} 与私有报告索引冲突。请在重试前将 {key} 配置为 {value}。",
     ),
-    (
-        "Expired automation state was not saved: {error}",
-        "过期的自动化状态未保存：{error}",
-    ),
-    ("Fake automation failed: {error}", "模拟自动化失败：{error}"),
     ("Final report · {id}", "最终报告 · {id}"),
     (
         "Finish topic planning before publishing. Current planning status: {status}.",
@@ -1059,10 +962,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "Open in {project} · {topic}",
         "在 {project} 中打开 · {topic}",
     ),
-    (
-        "Open period in {automation_name}",
-        "在 {automation_name} 中打开时段",
-    ),
     ("Open project {name}", "打开项目 {name}"),
     ("Open report: {url}", "打开报告：{url}"),
     ("Open {identifier} · {title}", "打开 {identifier} · {title}"),
@@ -1072,18 +971,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     (
         "Pause after {} consecutive failures",
         "连续失败 {} 次后暂停",
-    ),
-    ("Period result · {}", "时段结果 · {}"),
-    (
-        "Period topic: {} (under Automations)",
-        "时段主题：{}（位于自动化下）",
-    ),
-    ("Period {first_period}", "时段 {first_period}"),
-    ("Period {occurrence}", "时段 {occurrence}"),
-    ("Period {}", "时段 {}"),
-    (
-        "Period {} · {} · {activity_text} · {}",
-        "时段 {} · {} · {activity_text} · {}",
     ),
     (
         "Previous local day in {timezone} (start inclusive, end exclusive); business-day validity is verified by the collection step",
@@ -1289,10 +1176,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ),
     ("step {next}", "步骤 {next}"),
     ("unresolved — {reason}", "未解析 — {reason}"),
-    (
-        "{action} · Period {occurrence}",
-        "{action} · 时段 {occurrence}",
-    ),
     ("{agent} is not configured.", "{agent} 未配置。"),
     (
         "{agent} output pipes did not close; stream cleanup timed out.",
@@ -1342,10 +1225,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     (
         "{name} · From {source} · {count} tasks",
         "{name} · 来自 {source} · {count} 个任务",
-    ),
-    (
-        "{name} · Period {occurrence} · {base}",
-        "{name} · 时段 {occurrence} · {base}",
     ),
     (
         "{name} · {count} goals · Open topic",
@@ -1424,15 +1303,10 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "“{value}” is not a known IANA time zone. Choose a city time zone such as Asia/Shanghai.",
         "“{value}”不是已知的 IANA 时区。请选择城市时区，例如 Asia/Shanghai。",
     ),
-    ("All automations", "所有自动化"),
     ("All research", "所有研究"),
     ("All statuses", "所有状态"),
     ("Research", "研究"),
     ("Archive", "归档"),
-    (
-        "Applies to generated research and automation output.",
-        "适用于生成的研究和自动化输出。",
-    ),
     (
         "Liquid Glass is unavailable for this window.",
         "此窗口不支持 Liquid Glass。",
@@ -1445,10 +1319,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Saving settings…", "正在保存设置…"),
     ("Checking status…", "正在检查状态…"),
     ("e.g. Shenzhen fuel price", "例如：深圳油价"),
-    (
-        "Default: one period (max 24 h)",
-        "默认值：一个时段（最长 24 小时）",
-    ),
     ("minutes", "分钟"),
     ("Started", "已开始"),
     ("Scheduled", "已安排"),
@@ -1464,21 +1334,12 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "此报告存在证据缺口。依赖其结论前，请阅读正文中的限制和未经核实的项目。",
     ),
     ("Mark unread", "标为未读"),
-    (
-        "All automations run only while the app is open and the computer is awake — nothing runs in the background, and the app never wakes the computer. When the app is open again, catch-up follows the automation's setting: “Only the latest missed period” can run the newest missed period if it is within the allowed delay, while “Skip all missed periods” skips them; time spent paused is never made up.",
-        "自动化仅在应用打开且电脑唤醒时运行；不会在后台运行，也不会唤醒电脑。再次打开应用后，补跑遵循自动化的设置：“仅最近错过的时段”会在允许延迟内运行最新的错过时段，“跳过所有错过的时段”会跳过它们；暂停期间不会补回。",
-    ),
     ("Expected result", "预期结果"),
     ("Next runs", "后续运行"),
     ("Run limits", "运行限制"),
-    ("Edit automation", "编辑自动化"),
     (
         "Step {step} of 3 · Creating or saving never starts research.",
         "第 {step} 步，共 3 步 · 创建或保存不会启动研究。",
-    ),
-    (
-        "Quick tasks live under Automations and keep one short answer per period. They never create a project or topic.",
-        "快速任务位于“自动化”下，每个时段保留一个简短答案。它们不会创建项目或主题。",
     ),
     ("Name (optional)", "名称（可选）"),
     ("Expected answer (optional)", "预期答案（可选）"),
@@ -1494,50 +1355,16 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Allowed delay (minutes)", "允许的延迟（分钟）"),
     ("Time limit (minutes)", "时间限制（分钟）"),
     ("Pause after N failures", "连续失败 N 次后暂停"),
-    ("Log retention (days)", "日志保留（天）"),
     ("Publish update", "发布更新"),
     ("Online", "在线"),
     ("Report is live and ready to share.", "报告已发布，可分享。"),
     ("View original task", "查看原始任务"),
     ("Research complete · {} steps", "研究完成 · {} 个步骤"),
     ("Quick task", "快速任务"),
-    ("Research automation", "研究自动化"),
     ("Save draft", "保存草稿"),
     (
         "Choose an available model for the {} step in Settings before enabling.",
         "启用前，请在 设置 中为 {} 步骤选择可用模型。",
-    ),
-    (
-        "Confirm the research understanding before generating goals. Each period then runs the approved plan inside its own topic under Automations.",
-        "在生成目标前，请确认研究理解。随后每个时段都会在 自动化 下的独立主题中运行已批准的计划。",
-    ),
-    (
-        "Each period repeats the approved research plan and saves its results in Automations.",
-        "每个时段都会重复已批准的研究计划，并将结果保存在 自动化 中。",
-    ),
-    (
-        "Enabling approves this instruction, agent, model, time zone and limits for repeated execution. Each period runs one step in its own folder under the Automations area, through the same research pipeline and agent as a manual run.",
-        "启用即表示批准此指令、代理、模型、时区和限制用于重复执行。每个时段都会在 自动化 区域下的独立文件夹中运行一个步骤，并使用与手动运行相同的研究流程和代理。",
-    ),
-    (
-        "Enabling approves this plan: every goal and step, the agent, models, time zone and limits. Each period creates a new topic under Automations with its own folder, session and browser Space, and never replans.",
-        "启用即表示批准此计划：所有目标、步骤、代理、模型、时区和限制。每个时段都会在 自动化 下创建一个新主题，并带有独立文件夹、会话和浏览器 空间，且不会重新规划。",
-    ),
-    (
-        "One informational answer per period, saved in Automations without creating a project, topic or planning chain.",
-        "每个时段仅生成一条信息性答案，保存在 自动化 中，不创建项目、主题或规划链。",
-    ),
-    (
-        "Quick tasks need one instruction and a schedule. Research automations plan once, then repeat the approved plan. Everything here lives under Automations, separate from your projects and topics.",
-        "快速任务需要一条指令和一个排程。研究自动化只规划一次，然后重复已批准的计划。这里的所有内容都位于 自动化 下，与你的项目和主题分开。",
-    ),
-    (
-        "Stored directly under Automations (no topic).",
-        "直接存储在 自动化 下（无主题）。",
-    ),
-    (
-        "These saved planning attempts belong to an automation project, but their original automation could not be verified. They stay in automation history and are never assigned by guesswork.",
-        "这些已保存的规划尝试属于某个自动化项目，但无法验证其原始自动化。它们保留在自动化历史中，也不会通过猜测进行分配。",
     ),
     ("Understand research", "理解研究"),
     (
@@ -1583,17 +1410,8 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
         "保存在工作区之外的 {}。",
     ),
     (
-        "Search all research and automations · ⌘K",
-        "搜索所有 研究 和 自动化 · ⌘K",
-    ),
-    ("Search research and automations…", "搜索 研究 和 自动化…"),
-    (
         "Your request is saved first. Planning does not run the research. Move selected goals to Todo, then click Run.",
         "你的请求会先保存。规划不会运行研究。将所选目标移至 待办，然后点击“运行”。",
-    ),
-    (
-        "Automation topics cannot be published from Research.",
-        "自动化主题无法从 研究 发布。",
     ),
     (
         "Cannot move {} → {}. Follow the workflow order; running work cannot move back to Todo.",
@@ -1693,10 +1511,6 @@ pub static SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     (
         "Publish finished reports to a dedicated GitHub repository connected to EdgeOne.",
         "将完成的报告发布到连接 EdgeOne 的专用 GitHub 仓库。",
-    ),
-    (
-        "New reports are grouped under research/ and automations/. Existing report URLs stay unchanged.",
-        "新报告按 research/ 与 automations/ 分组存放；已有报告链接保持不变。",
     ),
     (
         "Keep the repository private. EdgeOne must deploy this branch.",

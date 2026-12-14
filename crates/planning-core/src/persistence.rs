@@ -46,19 +46,6 @@ struct WorkspaceFile {
     workspace: Store,
 }
 
-fn normalize_automation_schema(store: &mut Store) -> Result<(), String> {
-    if store.automation_schema_version() == 0 {
-        store.set_automation_schema_version(crate::automation::AUTOMATION_SCHEMA_VERSION);
-    } else if store.automation_schema_version() > crate::automation::AUTOMATION_SCHEMA_VERSION {
-        return Err(format!(
-            "Unsupported automation schema version {} (expected {}). The workspace was left unchanged.",
-            store.automation_schema_version(),
-            crate::automation::AUTOMATION_SCHEMA_VERSION
-        ));
-    }
-    Ok(())
-}
-
 impl Storage {
     pub fn new(path: PathBuf) -> Self {
         let parent = path
@@ -96,16 +83,22 @@ impl Storage {
 
     /// Upgrade existing SQLite data before attachment or transfer. Caller holds the workspace lock.
     /// Returns the retained old-format backup, or None when no upgrade is needed.
+    ///
+    /// Every workspace open runs this step before any data is read, so it also
+    /// retires storage owned by removed features. See
+    /// [`Storage::purge_legacy_automation_artifacts`].
     pub fn upgrade_paths(
         &self,
         progress: impl FnMut(&'static str),
     ) -> Result<Option<PathBuf>, String> {
+        self.purge_legacy_automation_artifacts()?;
         if self
             .path
             .extension()
             .is_some_and(|extension| extension == "sqlite3")
         {
-            if self.path.is_file() && crate::sqlite_v4::schema_version(&self.path)? == 4 {
+            if self.path.is_file() && matches!(crate::sqlite_v4::schema_version(&self.path)?, 4 | 5)
+            {
                 // Incremental v4 is migrated/validated by persistence_live after
                 // the workspace lock is held; the v1/v2 path writer must not run.
                 return Ok(None);
@@ -189,8 +182,6 @@ impl Storage {
                 };
                 if let Some(store) = &mut loaded {
                     let _span = crate::persistence_metrics::Span::start("load.normalize");
-                    normalize_automation_schema(store)?;
-                    store.validate_automation_integrity()?;
                     store.normalize_topics();
                     store.normalize_planning_ownership();
                 }
@@ -200,9 +191,7 @@ impl Storage {
             let Some(mut store) = legacy.load()? else {
                 return Ok(None);
             };
-            normalize_automation_schema(&mut store)?;
             store.normalize_planning_ownership();
-            store.validate_automation_integrity()?;
             let parent = self.ensure_parent()?;
             let temporary = parent.join(format!(
                 ".migration-{}-{}.sqlite3",
@@ -244,7 +233,7 @@ impl Storage {
                     .unwrap_or_else(|| "missing or invalid".into())
             ));
         }
-        let value = normalize_removed_task_fields(value);
+        let value = normalize_removed_entities(value);
         let mut file: WorkspaceFile = serde_json::from_value(value).map_err(|error| {
             format!("Invalid workspace data in {}: {error}", self.path.display())
         })?;
@@ -271,8 +260,6 @@ impl Storage {
                 }
             }
         }
-        normalize_automation_schema(&mut file.workspace)?;
-        file.workspace.validate_automation_integrity()?;
         file.workspace.normalize_topics();
         file.workspace.normalize_planning_ownership();
         Ok(Some(file.workspace))
@@ -441,6 +428,66 @@ impl Storage {
         Ok(Some(backup))
     }
 
+    /// Retire everything an older release wrote for the removed Automation
+    /// feature. Opening a workspace owns this cleanup so stale device-local
+    /// automation data can never be re-imported, replayed or resurrected:
+    /// - `automations.sqlite3` plus `-wal` / `-shm` / `-journal` and its own
+    ///   recovery sidecar,
+    /// - the `automations/` project folder,
+    /// - automation entries inside `workspace.live-recovery.json`.
+    ///
+    /// Ordinary projects and research files are left untouched.
+    pub fn purge_legacy_automation_artifacts(&self) -> Result<(), String> {
+        let root = &self.workspace_root;
+        for name in [
+            "automations.sqlite3",
+            "automations.sqlite3-wal",
+            "automations.sqlite3-shm",
+            "automations.sqlite3-journal",
+            "automations.live-recovery.json",
+        ] {
+            remove_legacy_artifact(&root.join(name))?;
+        }
+        remove_legacy_artifact(&root.join("automations"))?;
+        self.purge_legacy_recovery()
+    }
+
+    /// Drop automation-owned entries from the live recovery sidecar. The plan
+    /// is rewritten atomically when ordinary entries remain and removed when
+    /// nothing recoverable is left.
+    fn purge_legacy_recovery(&self) -> Result<(), String> {
+        let path = crate::persistence_live::recovery_path(&self.path);
+        let payload = match fs::read(&path) {
+            Ok(payload) => payload,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(format!("Cannot read {}: {error}", path.display()));
+            }
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            // Unknown or damaged content is not ours to rewrite; recovery
+            // replay reports it through its own validation.
+            return Ok(());
+        };
+        if !sanitize_legacy_recovery(&mut value) {
+            return Ok(());
+        }
+        if legacy_recovery_is_empty(&value) {
+            return remove_legacy_artifact(&path);
+        }
+        let encoded = serde_json::to_vec(&value)
+            .map_err(|error| format!("Cannot encode {}: {error}", path.display()))?;
+        let temporary = path.with_extension("json.purge-tmp");
+        fs::write(&temporary, encoded)
+            .map_err(|error| format!("Cannot write {}: {error}", temporary.display()))?;
+        fs::rename(&temporary, &path)
+            .map_err(|error| format!("Cannot install {}: {error}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).map(|directory| directory.sync_all());
+        }
+        Ok(())
+    }
+
     fn ensure_parent(&self) -> Result<&Path, String> {
         let parent = self
             .path
@@ -464,19 +511,353 @@ impl Storage {
     }
 }
 
-fn normalize_removed_task_fields(mut value: serde_json::Value) -> serde_json::Value {
-    if let Some(tasks) = value
+/// Drop legacy entities and fields that no longer exist. Old JSON snapshots may
+/// still contain removed project containers, owned research entities and
+/// collection keys; those are discarded before deserialization so the file
+/// loads cleanly.
+pub(crate) fn normalize_removed_entities(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(workspace) = value
         .get_mut("workspace")
-        .and_then(|workspace| workspace.get_mut("tasks"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return value;
+    };
+    for removed in [
+        "automations",
+        "automation_occurrences",
+        "automation_schema_version",
+        "max_concurrent_automations",
+    ] {
+        workspace.remove(removed);
+    }
+    let removed_projects: std::collections::BTreeSet<u64> = workspace
+        .get("projects")
+        .and_then(serde_json::Value::as_array)
+        .map(|projects| {
+            projects
+                .iter()
+                .filter(|project| {
+                    project
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("automation"))
+                })
+                .filter_map(|project| project.get("id").and_then(serde_json::Value::as_u64))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(projects) = workspace
+        .get_mut("projects")
         .and_then(serde_json::Value::as_array_mut)
     {
+        projects.retain(|project| {
+            !project
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|id| removed_projects.contains(&id))
+        });
+    }
+    if let Some(tasks) = workspace
+        .get_mut("tasks")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        tasks.retain(|task| {
+            !task.get("automation_id").is_some_and(|id| !id.is_null())
+                && !task
+                    .get("project_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|id| removed_projects.contains(&id))
+        });
         for task in tasks {
-            if let Some(_object) = task.as_object_mut() {
-                crate::domain::normalize_legacy_stage_value(task);
+            crate::domain::normalize_legacy_stage_value(task);
+            if let Some(object) = task.as_object_mut() {
+                object.remove("automation_id");
             }
         }
     }
+    let mut removed_topics = std::collections::BTreeSet::new();
+    if let Some(topics) = workspace
+        .get_mut("topics")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        topics.retain(|topic| {
+            let owned = topic.get("automation_id").is_some_and(|id| !id.is_null())
+                || topic
+                    .get("project_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|id| removed_projects.contains(&id));
+            if owned && let Some(id) = topic.get("id").and_then(serde_json::Value::as_u64) {
+                removed_topics.insert(id);
+            }
+            !owned
+        });
+        for topic in topics {
+            if let Some(object) = topic.as_object_mut() {
+                object.remove("automation_id");
+            }
+        }
+    }
+    if let Some(requests) = workspace
+        .get_mut("research_requests")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        requests.retain(|request| {
+            !request.get("automation_id").is_some_and(|id| !id.is_null())
+                && !request
+                    .get("project_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|id| removed_projects.contains(&id))
+                && !request
+                    .get("topic_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|id| removed_topics.contains(&id))
+        });
+        for request in requests {
+            if let Some(object) = request.as_object_mut() {
+                object.remove("automation_id");
+            }
+        }
+    }
+    if let Some(runs) = workspace
+        .get_mut("runs")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        runs.retain(|run| {
+            let occurrence_owned = run
+                .get("automation_occurrence_id")
+                .is_some_and(|id| !id.is_null())
+                || run.get("occurrence_id").is_some_and(|id| !id.is_null());
+            let project_owned = run
+                .get("project_plan")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|id| removed_projects.contains(&id));
+            !occurrence_owned && !project_owned
+        });
+        for run in runs {
+            if let Some(object) = run.as_object_mut() {
+                object.remove("automation_occurrence_id");
+                object.remove("occurrence_id");
+            }
+        }
+    }
+    for collection in ["publications", "notification_jobs"] {
+        if let Some(items) = workspace
+            .get_mut(collection)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            items.retain(|item| {
+                !item
+                    .get("topic")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|id| removed_topics.contains(&id))
+                    && !item.get("occurrence").is_some_and(|value| !value.is_null())
+            });
+        }
+    }
     value
+}
+
+/// Remove one legacy path. Directories are deleted recursively, symbolic
+/// links are unlinked without following them, and a missing path is a no-op.
+fn remove_legacy_artifact(path: &Path) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("Cannot inspect {}: {error}", path.display()));
+        }
+    };
+    let result = if metadata.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(|error| {
+        format!(
+            "Cannot remove legacy automation data {}: {error}",
+            path.display()
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::File::open(parent).map(|directory| directory.sync_all());
+    }
+    Ok(())
+}
+
+/// Metadata fields that belonged to the removed Automation feature. Names are
+/// compared after dropping separators and lowercasing so both the durable
+/// snake_case form and the serialized variant form are recognized.
+fn is_removed_automation_field(field: &str) -> bool {
+    let normalized: String = field
+        .chars()
+        .filter(|character| *character != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "automations"
+            | "automationoccurrences"
+            | "occurrencesnapshots"
+            | "automationschemaversion"
+            | "maxconcurrentautomations"
+    )
+}
+
+fn is_automation_project(entity: &serde_json::Value) -> bool {
+    entity
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("automation") || kind.eq_ignore_ascii_case("automations")
+        })
+}
+
+fn references_removed_project(
+    entity: &serde_json::Value,
+    removed_projects: &std::collections::BTreeSet<u64>,
+) -> bool {
+    ["project_id", "project_plan"].iter().any(|field| {
+        entity
+            .get(*field)
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|id| removed_projects.contains(&id))
+    })
+}
+
+fn is_automation_owned(
+    entity: &serde_json::Value,
+    removed_projects: &std::collections::BTreeSet<u64>,
+) -> bool {
+    ["automation_id", "automation_occurrence_id", "occurrence_id"]
+        .iter()
+        .any(|field| entity.get(*field).is_some_and(|value| !value.is_null()))
+        || references_removed_project(entity, removed_projects)
+}
+
+fn collect_removed_automation_projects(
+    groups: &[serde_json::Value],
+) -> std::collections::BTreeSet<u64> {
+    let mut ids = std::collections::BTreeSet::new();
+    for group in groups {
+        let Some(changes) = group.get("changes").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for change in changes {
+            let Some(project) = change
+                .get("Upsert")
+                .and_then(|payload| payload.get("Project"))
+            else {
+                continue;
+            };
+            if is_automation_project(project)
+                && let Some(id) = project.get("id").and_then(serde_json::Value::as_u64)
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+fn is_automation_change(
+    change: &serde_json::Value,
+    removed_projects: &std::collections::BTreeSet<u64>,
+) -> bool {
+    if let Some(payload) = change.get("Upsert").and_then(serde_json::Value::as_object) {
+        return payload.iter().any(|(table, entity)| {
+            (table == "Project" && is_automation_project(entity))
+                || is_automation_owned(entity, removed_projects)
+        });
+    }
+    change
+        .get("Delete")
+        .and_then(|key| key.get("Project"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|id| removed_projects.contains(&id))
+}
+
+/// Strip automation entries from one metadata delta array. Returns whether
+/// anything was removed or rewritten.
+fn sanitize_recovery_metadata(
+    entries: &mut Vec<serde_json::Value>,
+    removed_projects: &std::collections::BTreeSet<u64>,
+) -> bool {
+    let mut changed = false;
+    entries.retain_mut(|entry| {
+        let Some(object) = entry.as_object_mut() else {
+            return true;
+        };
+        let Some((field, value)) = object.iter_mut().next() else {
+            return true;
+        };
+        if is_removed_automation_field(field) {
+            changed = true;
+            return false;
+        }
+        if let Some(items) = value.as_array_mut() {
+            let before = items.len();
+            items.retain(|item| !is_automation_owned(item, removed_projects));
+            changed |= items.len() != before;
+        } else if field == "LastActiveProject"
+            && value
+                .as_u64()
+                .is_some_and(|id| removed_projects.contains(&id))
+        {
+            *value = serde_json::Value::Null;
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
+/// Sanitize an emergency recovery plan in place. Returns whether automation
+/// data was found and removed.
+fn sanitize_legacy_recovery(value: &mut serde_json::Value) -> bool {
+    let Some(groups) = value
+        .get_mut("groups")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let removed_projects = collect_removed_automation_projects(groups.as_slice());
+    let mut changed = false;
+    for group in groups.iter_mut() {
+        let Some(object) = group.as_object_mut() else {
+            continue;
+        };
+        if let Some(changes) = object
+            .get_mut("changes")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let before = changes.len();
+            changes.retain(|change| !is_automation_change(change, &removed_projects));
+            changed |= changes.len() != before;
+        }
+        if let Some(metadata) = object
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            changed |= sanitize_recovery_metadata(metadata, &removed_projects);
+        }
+    }
+    changed
+}
+
+fn legacy_recovery_is_empty(value: &serde_json::Value) -> bool {
+    value
+        .get("groups")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|groups| {
+            groups.iter().all(|group| {
+                ["changes", "metadata"].iter().all(|field| {
+                    group
+                        .get(*field)
+                        .and_then(serde_json::Value::as_array)
+                        .is_none_or(|items| items.is_empty())
+                })
+            })
+        })
 }
 
 #[cfg(test)]
@@ -774,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn version_four_workspaces_gain_empty_automation_state_and_are_rewritten_as_five() {
+    fn version_four_workspaces_drop_removed_data_and_are_rewritten_as_five() {
         let dir = TestDirectory::new();
         let storage = dir.storage();
         let store = Store::mock();
@@ -782,29 +1163,58 @@ mod tests {
         let mut data: serde_json::Value =
             serde_json::from_slice(&fs::read(storage.path()).unwrap()).unwrap();
         data["version"] = serde_json::json!(4);
-        for key in [
-            "automations",
-            "automation_occurrences",
-            "automation_schema_version",
-        ] {
-            data["workspace"].as_object_mut().unwrap().remove(key);
-        }
+        let workspace = data["workspace"].as_object_mut().unwrap();
+        workspace.insert(
+            "automations".into(),
+            serde_json::json!([{ "id": 900, "project_id": 900, "name": "Old" }]),
+        );
+        workspace.insert(
+            "automation_occurrences".into(),
+            serde_json::json!([{ "id": 901, "automation_id": 900 }]),
+        );
+        workspace.insert("automation_schema_version".into(), serde_json::json!(1));
+        workspace.insert("max_concurrent_automations".into(), serde_json::json!(2));
+        workspace["projects"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": 900, "name": "Automations", "key": "AUTO900",
+                "directory": "/tmp/automations", "research_brief": "", "kind": "automation"
+            }));
+        workspace["tasks"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": 902, "created_at": "", "automation_id": 900, "title": "removed",
+            "description": "", "project_id": 900, "topic_id": null, "approved_plan": null,
+            "stage": "Backlog", "labels": [], "due_date": "", "parent_id": null,
+            "comments": [], "activity": [], "archived": false, "attachments": [], "research": null
+        }));
+        workspace["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": 903, "task_id": 902, "automation_occurrence_id": 901,
+                "task_title": "removed", "directory": "", "prompt": "", "started_at": "",
+                "queued_at": "", "status": "Succeeded", "agent": "OpenCode",
+                "model": "fixture/model", "stage": "InProgress", "logs": [], "output": ""
+            }));
         fs::write(storage.path(), serde_json::to_vec(&data).unwrap()).unwrap();
         let loaded = storage.load().unwrap().unwrap();
-        assert!(loaded.automations().is_empty());
-        assert!(loaded.all_occurrences().is_empty());
+        assert!(loaded.projects().iter().all(|project| project.id != 900));
+        assert!(loaded.tasks().iter().all(|task| task.id != 902));
+        assert!(loaded.runs().iter().all(|run| run.id != 903));
+        assert_eq!(loaded.tasks().len(), store.tasks().len());
+        assert_eq!(loaded.runs().len(), store.runs().len());
         storage.save(&loaded).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(storage.path()).unwrap()).unwrap();
         assert_eq!(saved["version"], 5);
-        // Unknown automation schema versions are refused as well.
-        let mut invalid = saved.clone();
-        invalid["workspace"]["automation_schema_version"] = serde_json::json!(99);
-        fs::write(storage.path(), serde_json::to_vec(&invalid).unwrap()).unwrap();
-        let invalid_bytes = fs::read(storage.path()).unwrap();
-        assert!(storage.load().is_err());
-        assert!(storage.save(&loaded).is_err());
-        assert_eq!(fs::read(storage.path()).unwrap(), invalid_bytes);
+        assert!(saved["workspace"].get("automations").is_none());
+        assert!(
+            saved["workspace"]["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|project| project["kind"] != "automation")
+        );
         // Unknown newer file versions are refused without rewriting.
         let mut future = saved;
         future["version"] = serde_json::json!(6);
@@ -813,6 +1223,117 @@ mod tests {
         assert!(storage.load().is_err());
         assert!(storage.save(&loaded).is_err());
         assert_eq!(fs::read(storage.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn opening_a_workspace_removes_legacy_automation_artifacts() {
+        let dir = TestDirectory::new();
+        let storage = dir.storage();
+        let root = storage.workspace_root().to_path_buf();
+        fs::create_dir_all(root.join("automations/automation-project")).unwrap();
+        fs::create_dir_all(root.join("projects/project-1")).unwrap();
+        fs::write(
+            root.join("automations/automation-project/report.md"),
+            "stale automation report",
+        )
+        .unwrap();
+        fs::write(root.join("projects/project-1/research.md"), "kept research").unwrap();
+        for name in [
+            "automations.sqlite3",
+            "automations.sqlite3-wal",
+            "automations.sqlite3-shm",
+        ] {
+            fs::write(root.join(name), "stale automation database").unwrap();
+        }
+
+        let recovery = crate::persistence_live::recovery_path(storage.path());
+        let plan = serde_json::json!({
+            "snapshot_id": "snapshot-1",
+            "incarnation": 7,
+            "durable_generation": 2,
+            "groups": [{
+                "generation": 2,
+                "intent_hash": "intent-2",
+                "changes": [
+                    {"Upsert": {"Project": {
+                        "id": 900, "name": "Automations", "key": "AUTO900",
+                        "directory": "/tmp/automations", "kind": "automation"
+                    }}},
+                    {"Upsert": {"Project": {
+                        "id": 1, "name": "Research", "key": "RES1",
+                        "directory": "/tmp/research", "kind": "user"
+                    }}},
+                    {"Upsert": {"Task": {"id": 5, "project_id": 1, "title": "Keep me"}}},
+                    {"Upsert": {"Task": {"id": 6, "project_id": 900, "title": "Remove me"}}}
+                ],
+                "metadata": [
+                    {"MaxConcurrentAutomations": 2},
+                    {"NextId": 12}
+                ],
+                "effects": []
+            }]
+        });
+        fs::write(&recovery, serde_json::to_vec(&plan).unwrap()).unwrap();
+
+        // Opening a workspace acquires the lock and runs the upgrade/open
+        // preparation that startup performs before any data is read.
+        let _lock = storage.acquire_lock().unwrap();
+        storage.upgrade_paths(|_| {}).unwrap();
+
+        for path in [
+            root.join("automations.sqlite3"),
+            root.join("automations.sqlite3-wal"),
+            root.join("automations.sqlite3-shm"),
+            root.join("automations"),
+        ] {
+            assert!(!path.exists(), "{} survived workspace open", path.display());
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("projects/project-1/research.md")).unwrap(),
+            "kept research"
+        );
+
+        let sanitized: serde_json::Value =
+            serde_json::from_slice(&fs::read(&recovery).unwrap()).unwrap();
+        let groups = sanitized["groups"].as_array().unwrap();
+        let changes = groups[0]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .all(|change| change["Upsert"]["Task"]["project_id"] != 900)
+        );
+        assert!(
+            !serde_json::Value::Array(changes.clone())
+                .to_string()
+                .contains("automation")
+        );
+        let metadata = groups[0]["metadata"].as_array().unwrap();
+        assert_eq!(metadata, &[serde_json::json!({"NextId": 12})]);
+
+        // A recovery plan that only held automation data is retired entirely.
+        fs::write(
+            &recovery,
+            serde_json::to_vec(&serde_json::json!({
+                "snapshot_id": "snapshot-2",
+                "incarnation": 7,
+                "durable_generation": 2,
+                "groups": [{
+                    "generation": 3,
+                    "intent_hash": "intent-3",
+                    "changes": [{"Upsert": {"Project": {
+                        "id": 901, "name": "Automations", "key": "AUTO901",
+                        "directory": "/tmp/automations", "kind": "automation"
+                    }}}],
+                    "metadata": [{"Automations": []}],
+                    "effects": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        storage.purge_legacy_automation_artifacts().unwrap();
+        assert!(!recovery.exists());
     }
 
     #[test]

@@ -220,67 +220,6 @@ pub fn run() {
                         .concurrency_limit(),
                     3
                 );
-                // Automation periods have their own persisted pool.
-                w.scroll(
-                    "model-settings-scroll",
-                    ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
-                    cx,
-                );
-                assert_eq!(app.read(cx).store.automation_concurrency_limit(), 2);
-                for limit in 3..=10 {
-                    click(
-                        w,
-                        cx,
-                        "model-settings-scroll",
-                        "automation-concurrency-increase",
-                    );
-                    assert_eq!(app.read(cx).store.automation_concurrency_limit(), limit);
-                    assert_eq!(
-                        Storage::new(path.clone())
-                            .load()
-                            .unwrap()
-                            .unwrap()
-                            .automation_concurrency_limit(),
-                        limit
-                    );
-                }
-                click(
-                    w,
-                    cx,
-                    "model-settings-scroll",
-                    "automation-concurrency-increase",
-                );
-                assert_eq!(app.read(cx).store.automation_concurrency_limit(), 10);
-                for limit in (1..10).rev() {
-                    click(
-                        w,
-                        cx,
-                        "model-settings-scroll",
-                        "automation-concurrency-decrease",
-                    );
-                    assert_eq!(app.read(cx).store.automation_concurrency_limit(), limit);
-                }
-                click(
-                    w,
-                    cx,
-                    "model-settings-scroll",
-                    "automation-concurrency-decrease",
-                );
-                assert_eq!(app.read(cx).store.automation_concurrency_limit(), 1);
-                click(
-                    w,
-                    cx,
-                    "model-settings-scroll",
-                    "automation-concurrency-increase",
-                );
-                assert_eq!(
-                    Storage::new(path.clone())
-                        .load()
-                        .unwrap()
-                        .unwrap()
-                        .automation_concurrency_limit(),
-                    2
-                );
             })
             .unwrap();
             cx.update_window(handle, |_, w, cx| {

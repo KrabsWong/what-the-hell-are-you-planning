@@ -79,7 +79,6 @@ impl Store {
             .iter()
             .filter(|task| {
                 !self.task_is_archived(task.id)
-                    && task.automation_id.is_none()
                     && !matches!(task.stage, Stage::Backlog | Stage::Cancelled)
                     && task.research.as_ref().is_some_and(|r| {
                         r.kind == ResearchKind::Goal && r.goal_execution.is_active()
@@ -137,7 +136,6 @@ impl Store {
             .iter()
             .filter(|task| {
                 !task.archived
-                    && task.automation_id.is_none()
                     && task.research.as_ref().is_some_and(|r| {
                         r.kind == ResearchKind::Goal && r.goal_execution.is_active()
                     })
@@ -203,7 +201,6 @@ impl Store {
             .filter(|task| {
                 task.project_id == project
                     && !self.task_is_archived(task.id)
-                    && task.automation_id.is_none()
                     && task
                         .research
                         .as_ref()
@@ -359,11 +356,6 @@ mod tests {
             .create_research_goal("Other".into(), "Scope".into(), p)
             .unwrap();
         s.task_mut(other).unwrap().project_id = p + 1;
-        let automation = s
-            .create_research_goal("Automation period".into(), "Scope".into(), p)
-            .unwrap();
-        s.task_mut(automation).unwrap().automation_id = Some(1);
-        s.task_mut(automation).unwrap().stage = Stage::InProgress;
         assert_eq!(s.todo_batch_items(p), vec![goal]);
         assert!(s.next_todo_batch_task(p, ordinary).is_err());
         assert_eq!(s.next_todo_batch_task(p, goal), Ok(Some(steps[0])));

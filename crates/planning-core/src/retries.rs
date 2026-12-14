@@ -73,14 +73,7 @@ impl Store {
         retry.id = self.runs().iter().map(|run| run.id).max()?.checked_add(1)?;
         retry.auto_retry_attempt += 1;
         retry.retry_not_before = Some(now + RETRY_DELAY_SECONDS);
-        retry.deadline_at = Some(
-            failed
-                .automation_occurrence_id
-                .and_then(|id| self.occurrence(id))
-                .and_then(|occurrence| occurrence.deadline_at)
-                .map(|deadline| deadline.min(now + crate::domain::RUN_TIMEOUT_SECONDS))
-                .unwrap_or_else(|| now + crate::domain::RUN_TIMEOUT_SECONDS),
-        );
+        retry.deadline_at = Some(now + crate::domain::RUN_TIMEOUT_SECONDS);
         retry.status = "Queued".into();
         retry.queued_at = crate::opencode::timestamp();
         retry.started_at.clear();
@@ -138,10 +131,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{AutomationPolicy, AutomationShape};
-    use crate::automation_execution::{build_quick_template, build_template};
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
-
     fn failed_task() -> (Store, u64) {
         let mut store = Store::empty();
         store.project_at_mut(0).unwrap().directory =
@@ -160,67 +149,6 @@ mod tests {
             run.id
         };
         (store, id)
-    }
-
-    fn failed_automation_run(shape: AutomationShape) -> (Store, u64) {
-        let mut store = Store::empty();
-        store.project_at_mut(0).unwrap().directory =
-            std::env::temp_dir().to_string_lossy().into_owned();
-        store.set_default_model("test/model".into());
-        store.research_config_mut().fallback_agent = "Codex".into();
-        store.research_config_mut().fallback_model = "fallback-model".into();
-        let template = if shape == AutomationShape::Quick {
-            build_quick_template("Check a value", "A sourced answer").unwrap()
-        } else {
-            build_template("Track a topic", "A sourced note").unwrap()
-        };
-        let id = store
-            .create_automation_draft(
-                1,
-                shape,
-                "Retry fixture".into(),
-                "Check a value".into(),
-                "A sourced answer".into(),
-                Schedule {
-                    spec: ScheduleSpec::Daily {
-                        hour: 10,
-                        minute: 0,
-                    },
-                    timezone: "Asia/Shanghai".into(),
-                },
-                AutomationPolicy::default(),
-                Some(template),
-                1_000,
-            )
-            .unwrap();
-        store.approve_and_enable(id, vec![], 1_000).unwrap();
-        let occurrence = store
-            .request_manual_occurrence(id, "fallback", 1_000)
-            .unwrap();
-        let mut run = store.prepare_occurrence_run(&occurrence, 1_010).unwrap();
-        run.status = "Failed".into();
-        run.logs.push(
-            r#"[error] {"type":"provider.quota","message":"Insufficient balance","status":402}"#
-                .into(),
-        );
-        store.push_run(run.clone());
-        (store, run.id)
-    }
-
-    #[test]
-    fn automation_research_and_quick_runs_share_the_fallback_chain() {
-        for shape in [AutomationShape::Research, AutomationShape::Quick] {
-            let (store, id) = failed_automation_run(shape);
-            let retry = store.prepare_auto_retry(id, 1_020).unwrap();
-            assert_eq!(retry.agent, "Codex", "{shape:?}");
-            assert_eq!(retry.model, "fallback-model", "{shape:?}");
-            assert_eq!(retry.retry_delay_remaining(1_020), 15, "{shape:?}");
-            assert_eq!(
-                retry.deadline_at,
-                Some(1_020 + crate::domain::RUN_TIMEOUT_SECONDS),
-                "{shape:?}"
-            );
-        }
     }
 
     #[test]

@@ -40,7 +40,6 @@ pub fn retained_result<'a>(store: &'a Store, task: u64) -> Option<&'a AgentRun> 
         .filter(|run| {
             run.task_id == task
                 && run.project_plan.is_none()
-                && run.automation_occurrence_id.is_none()
                 && run.status == "Succeeded"
                 && !run.output.trim().is_empty()
         })
@@ -48,11 +47,9 @@ pub fn retained_result<'a>(store: &'a Store, task: u64) -> Option<&'a AgentRun> 
 }
 
 fn research_child(task: &crate::domain::Task, goal: u64) -> Option<&ResearchTask> {
-    task.research.as_ref().filter(|research| {
-        research.goal_id == goal
-            && research.kind != ResearchKind::Goal
-            && task.automation_id.is_none()
-    })
+    task.research
+        .as_ref()
+        .filter(|research| research.goal_id == goal && research.kind != ResearchKind::Goal)
 }
 
 /// Signature-matched, quality-valid historical result. Archive admission is

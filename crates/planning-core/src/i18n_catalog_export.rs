@@ -187,7 +187,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "最终报告“{}”没有当前保存的结果。",
     ),
     ("Online report: {}", "在线报告：{}"),
-    ("Automation complete", "自动化已完成"),
     (
         "<div class=\"diagram-fallback\"><p>Diagram preview unavailable. Mermaid source is preserved below.</p>",
         "<div class=\"diagram-fallback\"><p>图表预览不可用，以下保留 Mermaid 源码。</p>",
@@ -233,18 +232,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "Approve this research topic by moving it to Todo first.",
         "请先将其移至 Todo，以批准此研究主题。",
-    ),
-    (
-        "Automation period queued · waiting for an automation slot",
-        "自动化时段已排队 · 等待自动化名额",
-    ),
-    (
-        "Automation recovery is paused because the stop-intent file is malformed: {error}",
-        "停止意图文件格式错误，自动化恢复已暂停：{error}",
-    ),
-    (
-        "Automation-owned history cannot be deleted from Research Archive.",
-        "无法从研究归档中删除自动化所有的历史记录。",
     ),
     (
         "Backup verification failed; original workspace was not changed",
@@ -548,10 +535,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "运行前请设置此项目的工作文件夹。",
     ),
     (
-        "Set up a workspace before creating automations.",
-        "创建自动化前请先设置工作区。",
-    ),
-    (
         "Set up a workspace before creating projects.",
         "创建项目前请先设置工作区。",
     ),
@@ -639,10 +622,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "验证期间资料列表发生变化。未删除任何内容。",
     ),
     (
-        "The next goal of this period is not runnable yet.",
-        "此时段的下一个目标尚不可运行。",
-    ),
-    (
         "The planning request for this response no longer exists. The output was kept as history and was not applied.",
         "此响应对应的规划请求已不存在。输出已保留为历史记录，但未应用。",
     ),
@@ -687,10 +666,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "资料更改待处理期间工作区发生了变化。请返回原工作区完成该操作。",
     ),
     (
-        "This period already has a running or queued step.",
-        "此时段已有正在运行或排队中的步骤。",
-    ),
-    (
         "This project already has research proposals. Edit the existing cards instead.",
         "此项目已有研究提案。请改为编辑现有卡片。",
     ),
@@ -716,10 +691,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     ),
     ("Undoing…", "正在撤销…"),
     ("Unknown browser tool.", "未知浏览器工具。"),
-    (
-        "Unsupported automation schema version {} (expected {}). The workspace was left unchanged.",
-        "不支持自动化架构版本 {}（应为 {}）。工作区未更改。",
-    ),
     (
         "Unsupported workspace version in {} (expected {VERSION}, found {}). The file was left unchanged.",
         "{} 中的工作区版本不受支持（应为 {VERSION}，实际为 {}）。文件未更改。",
@@ -777,30 +748,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "已保留先前的实时保存组（纪元 {pending_epoch}）",
     ),
     (
-        "ambiguous planning attempt belongs to the Automations list",
-        "不明确的规划尝试属于自动化列表",
-    ),
-    (
-        "an automation task needs an explicit period owner",
-        "自动化任务需要显式指定时段归属",
-    ),
-    (
-        "automation planning is T23-owned history",
-        "自动化规划是 T23 所有的历史记录",
-    ),
-    (
-        "automation run cannot use a goal result owner",
-        "自动化运行不能使用目标结果作为归属",
-    ),
-    (
-        "automation run cannot use a task-only result owner",
-        "自动化运行不能使用仅任务结果作为归属",
-    ),
-    (
-        "automation run cannot use the ordinary results page",
-        "自动化运行不能使用普通结果页面",
-    ),
-    (
         "cannot install v4 database: {error}",
         "无法安装 v4 数据库：{error}",
     ),
@@ -838,14 +785,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "调度意图 {} 未等待确认",
     ),
     (
-        "duplicate automation id {} before migration",
-        "迁移前发现重复的自动化 ID {}",
-    ),
-    (
-        "duplicate occurrence id {} before migration",
-        "迁移前发现重复的时段 ID {}",
-    ),
-    (
         "duplicate project id {} before migration",
         "迁移前发现重复的项目 ID {}",
     ),
@@ -856,10 +795,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "duplicate task id {} before migration",
         "迁移前发现重复的任务 ID {}",
-    ),
-    (
-        "duplicate trigger key {} for automation {} before migration",
-        "迁移前自动化 {} 存在重复的触发键 {}",
     ),
     (
         "durable admission accepts DispatchRun, DispatchRequestPlan and DispatchRegeneration commands",
@@ -916,25 +851,12 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "migration backup failed its integrity check",
         "迁移备份未通过完整性检查",
     ),
-    (
-        "named period run is not automation-owned",
-        "命名时段运行不属于自动化",
-    ),
     ("not ready", "尚未就绪"),
     ("only submit requests are sent here", "此处仅发送提交请求"),
-    (
-        "period base detail names another automation",
-        "时段基础详情指向另一个自动化",
-    ),
-    ("period does not belong to automation", "时段不属于该自动化"),
     ("persistence worker disconnected", "持久化工作线程已断开"),
     (
         "persistence worker is not ready for resolution status",
         "持久化工作线程尚未准备好写入处理结果状态",
-    ),
-    (
-        "planning attempt belongs to another automation",
-        "规划尝试属于另一个自动化",
     ),
     (
         "previous version belongs to another task",
@@ -949,10 +871,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "run does not belong to the named goal",
         "运行不属于指定目标",
-    ),
-    (
-        "run does not belong to the named period",
-        "运行不属于指定时段",
     ),
     (
         "run is not the named request planning attempt",
@@ -971,12 +889,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
         "source WAL checkpoint is busy (busy={busy}); no replacement was attempted",
         "源 WAL 检查点繁忙（busy={busy}）；未尝试替换",
     ),
-    ("task is not in the named period", "任务不在指定时段中"),
-    ("task is not owned by the automation", "任务不属于该自动化"),
-    (
-        "task/period identity no longer matches",
-        "任务/时段标识不再匹配",
-    ),
     (
         "the planning run belongs to an older request revision",
         "规划运行属于较旧的请求版本",
@@ -984,10 +896,6 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "the planning run belongs to another request",
         "规划运行属于另一个请求",
-    ),
-    (
-        "the staged occurrence is missing the dispatch run link",
-        "暂存的时段缺少调度运行链接",
     ),
     (
         "the staged planning request is missing its run link",
@@ -1033,9 +941,5 @@ pub static EXPORT_TRANSLATIONS: &[(&str, &str)] = &[
     (
         "{} research goals in Backlog · open the project to review and run",
         "待办池中有 {} 个研究目标 · 打开项目以审核并运行",
-    ),
-    (
-        "{} research running · {} automation running · {} queued",
-        "{} 个研究运行中 · {} 个自动化运行中 · {} 个排队中",
     ),
 ];

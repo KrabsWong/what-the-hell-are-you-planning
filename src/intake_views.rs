@@ -500,7 +500,6 @@ impl TaskApp {
         let mut list = col().gap_3();
         for request in self.store.research_requests().iter().rev().filter(|r| {
             project.is_none_or(|id| r.project_id == id)
-                && r.automation_id.is_none()
                 && !self.store.request_is_archived(r)
                 && match self.scope() {
                     Scope::Topic(id) => {

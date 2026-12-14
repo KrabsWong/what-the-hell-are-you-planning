@@ -49,11 +49,7 @@ pub fn configure_command(cmd: &mut Command, request: &Request) {
 /// Build the Codex command line. `output` receives `--output-last-message`
 /// before the positional `"-"`, because Codex treats everything after the
 /// positional argument as prompt text rather than options.
-pub fn configure_command_with_output(
-    cmd: &mut Command,
-    request: &Request,
-    output: Option<&Path>,
-) {
+pub fn configure_command_with_output(cmd: &mut Command, request: &Request, output: Option<&Path>) {
     cmd.stdin(Stdio::piped())
         .args([
             "exec",
@@ -362,7 +358,10 @@ mod tests {
             .iter()
             .position(|arg| arg == "--output-last-message")
             .expect("output flag");
-        let positional = args.iter().position(|arg| arg == "-").expect("stdin marker");
+        let positional = args
+            .iter()
+            .position(|arg| arg == "-")
+            .expect("stdin marker");
         assert!(flag < positional);
         assert_eq!(args[flag + 1], "/tmp/final.txt");
         assert_eq!(args.last().unwrap(), "-");

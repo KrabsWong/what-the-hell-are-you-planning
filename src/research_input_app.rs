@@ -67,11 +67,7 @@ impl TaskApp {
             return TaskSaveOutcome::Rejected("Review the pending save impact first.".into());
         }
         if self.server_research_mode()
-            && let Some(input) = self.task_edit_input(cx)
-            && self
-                .store
-                .task(input.id)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
+            && let Some(_input) = self.task_edit_input(cx)
         {
             let message =
                 "Task fields are managed by the central server in this mode.".to_string();
@@ -352,12 +348,7 @@ impl TaskApp {
         if self.research_save_impact.is_some() {
             return false;
         }
-        if self.server_research_mode()
-            && self
-                .store
-                .task(id)
-                .is_some_and(|task| !self.store.task_is_automation_owned(task))
-        {
+        if self.server_research_mode() {
             self.show_save_error(
                 "Comments are managed by the central server in this mode.",
                 cx,
@@ -727,7 +718,7 @@ impl HistoryPresentation {
 /// Narrow T21 adapter over T06's presentation. It may suppress a false stale
 /// badge when the persisted input still matches and execution is merely waiting
 /// for approval. It never makes an ineligible run current and never changes T06
-/// evidence quality or automation snapshot semantics.
+/// evidence quality or snapshot semantics.
 pub(crate) fn history_presentation(
     store: &Store,
     entry: &PreviousVersionEntry,

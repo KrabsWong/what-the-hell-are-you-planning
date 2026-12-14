@@ -1,8 +1,8 @@
 //! T14 L1b: durable dispatch admission.
 //!
 //! The adapter is the real bridge between a prepared `DispatchRun` command and
-//! the bounded ordered `PersistenceWorker`. It stages exactly the run, its
-//! occurrence link and the next-id metadata into one atomic group. The caller
+//! the bounded ordered `PersistenceWorker`. It stages exactly the run and the
+//! next-id metadata into one atomic group. The caller
 //! must not queue or launch the run until `AdmissionUpdate::Durable` returns the
 //! matching receipt. Pending intents are persisted by the worker thread (atomic
 //! temp write + fsync + rename + directory fsync) before submission, so a crash
@@ -27,7 +27,6 @@ const RESOLUTION_STATUS_TAG: u64 = 1;
 pub struct AdmissionId {
     pub operation_key: String,
     pub run_id: u64,
-    pub occurrence: Option<u64>,
     /// Zero until the group is staged against a known durable generation.
     pub generation: u64,
 }
@@ -36,7 +35,6 @@ fn admission_id(parts: &AdmissionParts, generation: u64) -> AdmissionId {
     AdmissionId {
         operation_key: parts.operation_key.clone(),
         run_id: parts.run.id,
-        occurrence: parts.occurrence.as_ref().map(|value| value.id),
         generation,
     }
 }
@@ -255,8 +253,7 @@ impl DispatchAdmissionAdapter {
         })
     }
 
-    /// Central server mode: local Automations dispatch/commit machinery talks
-    /// only to the device-local `automations.sqlite3`; Research is server-owned.
+    /// Central server mode. Research is server-owned.
     pub fn open_server(
         session: &planning_core::server_storage::ServerLocalSession,
         options: WorkerOptions,
@@ -1204,7 +1201,6 @@ impl DispatchAdmissionAdapter {
                     id: AdmissionId {
                         operation_key: pending.operation_key.clone(),
                         run_id: pending.run.id,
-                        occurrence: None,
                         generation: receipt.generation,
                     },
                     reason: "mismatched resolution-status receipt; status group retained".into(),
@@ -1217,7 +1213,6 @@ impl DispatchAdmissionAdapter {
                 id: AdmissionId {
                     operation_key: String::new(),
                     run_id: 0,
-                    occurrence: None,
                     generation: receipt.generation,
                 },
                 reason: format!(
@@ -1241,7 +1236,6 @@ impl DispatchAdmissionAdapter {
                 id: AdmissionId {
                     operation_key: String::new(),
                     run_id: 0,
-                    occurrence: None,
                     generation: receipt.generation,
                 },
                 reason,
@@ -1432,11 +1426,9 @@ fn parse_resolution(rest: &str) -> Option<(&str, bool, Option<u64>)> {
 }
 
 fn extract_parts(prepared: &PreparedCommand) -> Result<AdmissionParts, String> {
-    let (run, occurrence_id, planning_request, request_snapshot) = match &prepared.command {
-        Command::DispatchRun { occurrence, run } => (run, *occurrence, None, None),
-        Command::DispatchRegeneration {
-            occurrence, run, ..
-        } => (run, *occurrence, None, None),
+    let (run, planning_request, request_snapshot) = match &prepared.command {
+        Command::DispatchRun { run } => (run, None, None),
+        Command::DispatchRegeneration { run, .. } => (run, None, None),
         Command::DispatchRequestPlan { request_id, run } => {
             let owner = run
                 .planning_owner
@@ -1461,7 +1453,6 @@ fn extract_parts(prepared: &PreparedCommand) -> Result<AdmissionParts, String> {
             }
             (
                 run,
-                None,
                 Some(PlanningRequestLink {
                     request_id: *request_id,
                     revision: owner.revision,
@@ -1484,18 +1475,6 @@ fn extract_parts(prepared: &PreparedCommand) -> Result<AdmissionParts, String> {
         .find(|candidate| candidate.id == run.id)
         .cloned()
         .ok_or_else(|| "the staged command does not contain its dispatch run".to_string())?;
-    let occurrence = match occurrence_id {
-        Some(id) => {
-            let link = prepared.staged.occurrence(id).cloned().ok_or_else(|| {
-                "the staged command does not contain its occurrence link".to_string()
-            })?;
-            if !link.run_ids.contains(&run.id) {
-                return Err("the staged occurrence is missing the dispatch run link".into());
-            }
-            Some(link)
-        }
-        None => None,
-    };
     let next_id =
         (prepared.staged.next_id() != prepared.base.next_id).then_some(prepared.staged.next_id());
     let run_id_floor = (prepared.staged.run_id_floor() != prepared.base.run_id_floor)
@@ -1503,7 +1482,6 @@ fn extract_parts(prepared: &PreparedCommand) -> Result<AdmissionParts, String> {
     Ok(AdmissionParts {
         operation_key: prepared.id.operation_key.clone(),
         run: staged_run,
-        occurrence,
         next_id,
         run_id_floor,
         planning_request,
@@ -1513,11 +1491,6 @@ fn extract_parts(prepared: &PreparedCommand) -> Result<AdmissionParts, String> {
 
 fn stage(journal: &mut ChangeJournal, parts: &AdmissionParts) -> Result<StagedGroup, String> {
     let mut changes = vec![EntityChange::Upsert(EntityPayload::Run(parts.run.clone()))];
-    if let Some(occurrence) = &parts.occurrence {
-        changes.push(EntityChange::Upsert(EntityPayload::Occurrence(
-            occurrence.clone(),
-        )));
-    }
     if let Some(link) = &parts.planning_request {
         changes.push(EntityChange::PlanRequestMapping {
             request_id: link.request_id,
@@ -1564,18 +1537,6 @@ pub fn apply_durable_parts(store: &mut Store, parts: &AdmissionParts) -> Result<
         }
         Some(_) => false,
     };
-    if let Some(occurrence) = &parts.occurrence {
-        match store.occurrence(occurrence.id) {
-            None => store.push_occurrence(occurrence.clone()),
-            Some(live) => {
-                if !live.run_ids.contains(&parts.run.id) {
-                    if let Some(link) = store.occurrence_mut(occurrence.id) {
-                        link.run_ids.push(parts.run.id);
-                    }
-                }
-            }
-        }
-    }
     if let Some(next_id) = parts.next_id {
         store.set_next_id(store.next_id().max(next_id));
     }
@@ -1700,10 +1661,7 @@ mod tests {
         run.started_at.clear();
         run.ended_at = None;
         run.exit_code = None;
-        let command = Command::DispatchRun {
-            occurrence: None,
-            run,
-        };
+        let command = Command::DispatchRun { run };
         let prepared = store
             .prepare_command(
                 command.id(),
@@ -1789,7 +1747,6 @@ mod tests {
         run.queued_at = "2026-11-09T00:00:00Z".into();
         run.started_at.clear();
         let command = Command::DispatchRegeneration {
-            occurrence: None,
             source_id: 2_000,
             style: "shorter".into(),
             run,
@@ -2019,7 +1976,7 @@ mod tests {
         assert!(intent.exists(), "worker persisted the intent");
         let durable = wait_durable(&mut adapter);
         assert_eq!(durable.id.run_id, id.run_id);
-        assert_eq!(durable.parts.effects(), vec![id.run_id, 0]);
+        assert_eq!(durable.parts.effects(), vec![id.run_id]);
         adapter.acknowledge(&durable.id).unwrap();
         wait_ack(&mut adapter, &durable.id.operation_key);
         assert!(!intent.exists(), "acknowledgement removes the intent");
@@ -2421,10 +2378,7 @@ mod tests {
         run.status = "Queued".into();
         run.queued_at = "2026-11-09T00:00:00Z".into();
         run.started_at.clear();
-        let command = Command::DispatchRun {
-            occurrence: None,
-            run,
-        };
+        let command = Command::DispatchRun { run };
         store
             .prepare_command(
                 command.id(),
@@ -2552,9 +2506,11 @@ mod tests {
             .unwrap()
             .stage_with_metadata(
                 Vec::new(),
-                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
-                    "retained".into(),
-                )],
+                vec![
+                    planning_core::persistence_journal::MetadataDelta::DefaultModel(
+                        "retained".into(),
+                    ),
+                ],
                 Vec::new(),
             )
             .unwrap();
@@ -2625,9 +2581,11 @@ mod tests {
             .unwrap()
             .stage_with_metadata(
                 Vec::new(),
-                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
-                    "retained".into(),
-                )],
+                vec![
+                    planning_core::persistence_journal::MetadataDelta::DefaultModel(
+                        "retained".into(),
+                    ),
+                ],
                 Vec::new(),
             )
             .unwrap();
@@ -2639,9 +2597,9 @@ mod tests {
         let error = adapter
             .submit_live_group(
                 Vec::new(),
-                vec![planning_core::persistence_journal::MetadataDelta::DefaultModel(
-                    "newer".into(),
-                )],
+                vec![
+                    planning_core::persistence_journal::MetadataDelta::DefaultModel("newer".into()),
+                ],
                 13,
             )
             .unwrap_err();

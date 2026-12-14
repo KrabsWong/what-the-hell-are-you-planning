@@ -19,7 +19,6 @@
 //! with a scoped T21 preview before T14 performance acceptance; do not duplicate
 //! the signatures here.
 
-use crate::automation::{DefinitionStatus, OccurrenceReason, OccurrenceStatus};
 use crate::domain::{AgentRun, Stage, Store, Task, activity_event};
 use crate::research::ResearchKind;
 use crate::research_input::{self, ResearchInputImpact, TaskEditIntent};
@@ -174,40 +173,9 @@ pub struct RunSemanticStamp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OccurrenceSemanticStamp {
-    pub id: u64,
-    pub automation_id: u64,
-    pub status: OccurrenceStatus,
-    pub reason: Option<OccurrenceReason>,
-    pub reference_time: i64,
-    pub requested_at: Option<i64>,
-    pub scheduled_for: Option<i64>,
-    pub actual_started_at: Option<i64>,
-    pub deadline_at: Option<i64>,
-    pub retry_requested_at: Option<i64>,
-    pub final_run_id: Option<u64>,
-    pub run_ids: Vec<u64>,
-    pub skipped_count: u64,
-    pub skipped_from: Option<i64>,
-    pub skipped_to: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutomationSemanticStamp {
-    pub id: u64,
-    pub version: u32,
-    pub status: DefinitionStatus,
-    pub cursor: Option<i64>,
-    pub anchor: Option<i64>,
-    pub approval_version: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoalRuntimeStamp {
     pub goal: u64,
     pub runs: Vec<RunSemanticStamp>,
-    pub occurrences: Vec<OccurrenceSemanticStamp>,
-    pub automations: Vec<AutomationSemanticStamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -580,8 +548,7 @@ pub fn apply_task_edit(
             })?;
         if &runtime_stamp(store, before.goal) != runtime {
             return Err(ScopedEditError::Conflict(
-                "A run or automation period changed for this goal after the edit was prepared."
-                    .into(),
+                "A run changed for this goal after the edit was prepared.".into(),
             ));
         }
     }
@@ -702,7 +669,7 @@ pub fn validate_companions(
         }
         if runtime_stamp(store, companion.goal) != companion.runtime {
             return Err(ScopedEditError::Conflict(
-                "A run or automation period changed for this goal after the edit. Undo would overwrite runtime history."
+                "A run changed for this goal after the edit. Undo would overwrite runtime history."
                     .into(),
             ));
         }
@@ -949,8 +916,7 @@ pub fn apply_comment_edit(
             })?;
         if &runtime_stamp(store, before.goal) != runtime {
             return Err(ScopedEditError::Conflict(
-                "A run or automation period changed for this goal after the comment was prepared."
-                    .into(),
+                "A run changed for this goal after the comment was prepared.".into(),
             ));
         }
     }
@@ -1213,65 +1179,7 @@ pub fn runtime_stamp(store: &Store, goal: u64) -> GoalRuntimeStamp {
         })
         .collect();
 
-    let mut occurrences: Vec<_> = store
-        .all_occurrences()
-        .iter()
-        .filter(|occurrence| {
-            occurrence.research_goal_id == Some(goal)
-                || occurrence.research_goal_ids.contains(&goal)
-        })
-        .collect();
-    occurrences.sort_by_key(|occurrence| occurrence.id);
-    let occurrence_stamps = occurrences
-        .iter()
-        .map(|occurrence| OccurrenceSemanticStamp {
-            id: occurrence.id,
-            automation_id: occurrence.automation_id,
-            status: occurrence.status,
-            reason: occurrence.reason.clone(),
-            reference_time: occurrence.reference_time,
-            requested_at: occurrence.requested_at,
-            scheduled_for: occurrence.scheduled_for,
-            actual_started_at: occurrence.actual_started_at,
-            deadline_at: occurrence.deadline_at,
-            retry_requested_at: occurrence.retry_requested_at,
-            final_run_id: occurrence.final_run_id,
-            run_ids: occurrence.run_ids.clone(),
-            skipped_count: occurrence.skipped_count,
-            skipped_from: occurrence.skipped_from,
-            skipped_to: occurrence.skipped_to,
-        })
-        .collect();
-
-    let mut automation_ids: Vec<u64> = occurrences
-        .iter()
-        .map(|occurrence| occurrence.automation_id)
-        .collect();
-    automation_ids.sort_unstable();
-    automation_ids.dedup();
-    let automations = automation_ids
-        .into_iter()
-        .filter_map(|id| store.automation(id))
-        .map(|definition| AutomationSemanticStamp {
-            id: definition.id,
-            version: definition.version,
-            status: definition.status,
-            cursor: definition.cursor,
-            anchor: definition.anchor,
-            approval_version: definition
-                .approval
-                .as_ref()
-                .map(|approval| approval.version)
-                .unwrap_or(0),
-        })
-        .collect();
-
-    GoalRuntimeStamp {
-        goal,
-        runs,
-        occurrences: occurrence_stamps,
-        automations,
-    }
+    GoalRuntimeStamp { goal, runs }
 }
 
 fn output_digest(output: &str) -> u64 {
@@ -1445,12 +1353,6 @@ fn dedupe(mut values: Vec<u64>) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{
-        AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy,
-        AutomationShape, AutomationTemplate, OccurrenceReason, SkipCode, TimeWindow, TriggerSource,
-        WindowRule,
-    };
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
     use crate::domain::ProjectKind;
 
     const BRANCHED: &str = r#"{"tasks":[
@@ -1513,86 +1415,6 @@ mod tests {
             store.set_stage(*id, Stage::Done).unwrap();
         }
         store.set_stage(goal, Stage::Done).unwrap();
-    }
-
-    fn occurrence(id: u64, automation: u64, goal: u64, now: i64) -> AutomationOccurrence {
-        AutomationOccurrence {
-            id,
-            automation_id: automation,
-            definition_version: 1,
-            source: TriggerSource::Manual,
-            trigger_key: format!("manual:{id}"),
-            scheduled_for: None,
-            requested_at: Some(now),
-            actual_started_at: None,
-            timezone: "UTC".into(),
-            reference_time: now,
-            data_window: TimeWindow::unresolved("test"),
-            snapshot: AutomationOccurrenceSnapshot {
-                objective: "test".into(),
-                expected_result: "test".into(),
-                shape: Some(AutomationShape::Quick),
-                template: AutomationTemplate {
-                    goals: Vec::new(),
-                    window_rule: WindowRule::Unresolved,
-                },
-                models: [
-                    "test/model".into(),
-                    "test/model".into(),
-                    "test/model".into(),
-                    "test/model".into(),
-                ],
-                agents: [None, None, None, None],
-                materials: Vec::new(),
-                policy: AutomationPolicy::default(),
-                approval_version: 1,
-                approval_signature: "test".into(),
-            },
-            status: OccurrenceStatus::Succeeded,
-            reason: Some(OccurrenceReason::new(SkipCode::Expired, "test")),
-            research_goal_id: Some(goal),
-            research_goal_ids: vec![goal],
-            research_topic_id: None,
-            run_ids: Vec::new(),
-            final_run_id: None,
-            unread: false,
-            skipped_count: 0,
-            skipped_from: None,
-            skipped_to: None,
-            created_at: now,
-            deadline_at: None,
-            retry_requested_at: None,
-        }
-    }
-
-    fn definition(id: u64) -> AutomationDefinition {
-        AutomationDefinition {
-            id,
-            version: 1,
-            project_id: 1,
-            shape: AutomationShape::Research,
-            name: "Daily check".into(),
-            objective: "Track changes".into(),
-            expected_result: "A sourced note".into(),
-            schedule: Schedule {
-                spec: ScheduleSpec::Daily {
-                    hour: 8,
-                    minute: 30,
-                },
-                timezone: "UTC".into(),
-            },
-            status: DefinitionStatus::Enabled,
-            template: None,
-            plan_binding: None,
-            approval: None,
-            policy: AutomationPolicy::default(),
-            cursor: Some(1_000),
-            anchor: Some(1_000),
-            consecutive_failures: 0,
-            attention_reason: None,
-            created_at: 1_000,
-            updated_at: 1_000,
-        }
     }
 
     #[test]
@@ -1770,47 +1592,6 @@ mod tests {
     }
 
     #[test]
-    fn frozen_membership_change_between_prepare_and_apply_is_rejected() {
-        let mut store = Store::empty();
-        let task = store
-            .create_task("Normal", 1, Stage::InProgress, None)
-            .unwrap();
-        let mut input = input_for(&store, task);
-        input.title = "Changed".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-        store.task_mut(task).unwrap().automation_id = Some(1);
-        let before = store.clone();
-        assert!(matches!(
-            apply_task_edit(&mut store, &plan),
-            Err(ScopedEditError::Conflict(_))
-        ));
-        assert_eq!(store, before);
-    }
-
-    #[test]
-    fn frozen_period_rejects_execution_input_but_allows_metadata() {
-        let mut store = Store::empty();
-        let task = store
-            .create_task("Frozen", 1, Stage::InProgress, None)
-            .unwrap();
-        store.task_mut(task).unwrap().automation_id = Some(1);
-        let mut input = input_for(&store, task);
-        input.title = "Changed".into();
-        assert!(matches!(
-            prepare_task_edit(&store, &input),
-            Err(ScopedEditError::Rejected(_))
-        ));
-        let mut metadata = input_for(&store, task);
-        metadata.labels = vec!["Allowed".to_string()];
-        let plan = prepare_task_edit(&store, &metadata).unwrap();
-        apply_task_edit(&mut store, &plan).unwrap();
-        assert_eq!(
-            store.task(task).unwrap().labels,
-            vec!["Allowed".to_string()]
-        );
-    }
-
-    #[test]
     fn project_context_change_is_rejected_and_not_silently_ignored() {
         let (store, goal, _) = store_with_goal();
         let mut input = input_for(&store, goal);
@@ -1821,36 +1602,6 @@ mod tests {
             Err(ScopedEditError::Rejected(message)) if message.contains("Move the entire topic")
         ));
         assert_eq!(store, before);
-    }
-
-    #[test]
-    fn unrelated_runtime_between_prepare_and_apply_is_preserved() {
-        let (mut store, goal, _) = store_with_goal();
-        let mut input = input_for(&store, goal);
-        input.title = "Temporary".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-
-        let other = store
-            .create_research_goal("Other".into(), "Other brief".into(), 1)
-            .unwrap();
-        store.apply_research_plan(other, BRANCHED).unwrap();
-        let other_child = store.research_children(other)[0];
-        let mut other_run = store.prepare_run(other_child).unwrap();
-        other_run.id = 500;
-        other_run.status = "Succeeded".into();
-        other_run.output = "other history".into();
-        other_run.input_signature = store.research_signature(other_child).unwrap_or_default();
-        store.push_run(other_run.clone());
-        store.push_occurrence(occurrence(7, 99, other, 2_000));
-
-        let applied = apply_task_edit(&mut store, &plan).unwrap();
-        assert_eq!(store.runs(), vec![other_run]);
-        assert_eq!(store.all_occurrences().len(), 1);
-
-        undo_task_edit(&mut store, &applied.undo).unwrap();
-        assert_eq!(store.task(goal).unwrap().title, "Goal");
-        assert_eq!(store.runs().len(), 1);
-        assert_eq!(store.all_occurrences().len(), 1);
     }
 
     #[test]
@@ -1897,38 +1648,6 @@ mod tests {
     }
 
     #[test]
-    fn existing_occurrence_or_cursor_change_between_prepare_and_apply_conflicts() {
-        let (mut store, goal, _) = store_with_goal();
-        store.push_automation(definition(9));
-        store.push_occurrence(occurrence(4, 9, goal, 1_000));
-        let mut input = input_for(&store, goal);
-        input.title = "Prepared".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-
-        store.occurrence_at_mut(0).unwrap().retry_requested_at = Some(2_000);
-        let before = store.clone();
-        assert!(matches!(
-            apply_task_edit(&mut store, &plan),
-            Err(ScopedEditError::Conflict(_))
-        ));
-        assert_eq!(store, before);
-
-        let (mut store, goal, _) = store_with_goal();
-        store.push_automation(definition(9));
-        store.push_occurrence(occurrence(4, 9, goal, 1_000));
-        let mut input = input_for(&store, goal);
-        input.title = "Prepared".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-        store.automation_at_mut(0).unwrap().cursor = Some(3_000);
-        let before = store.clone();
-        assert!(matches!(
-            apply_task_edit(&mut store, &plan),
-            Err(ScopedEditError::Conflict(_))
-        ));
-        assert_eq!(store, before);
-    }
-
-    #[test]
     fn related_runtime_between_apply_and_undo_conflicts_and_preserves_history() {
         let (mut store, goal, steps) = store_with_goal();
         // Prepare the completed run while the goal is still approved; the edit
@@ -1947,25 +1666,6 @@ mod tests {
             Err(ScopedEditError::Conflict(_))
         ));
         assert_eq!(store.runs(), vec![run]);
-    }
-
-    #[test]
-    fn related_occurrence_change_between_apply_and_undo_conflicts_and_preserves_history() {
-        let (mut store, goal, _) = store_with_goal();
-        store.push_automation(definition(9));
-        store.push_occurrence(occurrence(4, 9, goal, 1_000));
-        let mut input = input_for(&store, goal);
-        input.title = "Temporary".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-        let applied = apply_task_edit(&mut store, &plan).unwrap();
-
-        store.occurrence_at_mut(0).unwrap().status = OccurrenceStatus::Failed;
-        let before = store.clone();
-        assert!(matches!(
-            undo_task_edit(&mut store, &applied.undo),
-            Err(ScopedEditError::Conflict(_))
-        ));
-        assert_eq!(store, before);
     }
 
     #[test]
@@ -2333,19 +2033,6 @@ mod tests {
     }
 
     #[test]
-    fn frozen_automation_comment_is_rejected() {
-        let mut store = Store::empty();
-        let task = store
-            .create_task("Frozen", 1, Stage::InProgress, None)
-            .unwrap();
-        store.task_mut(task).unwrap().automation_id = Some(1);
-        assert!(matches!(
-            prepare_comment_edit(&store, task, "Frozen comment"),
-            Err(ScopedEditError::Rejected(_))
-        ));
-    }
-
-    #[test]
     fn no_op_plan_does_not_create_an_undo_change() {
         let (store, goal, _) = store_with_goal();
         let input = input_for(&store, goal);
@@ -2367,32 +2054,6 @@ mod tests {
         let plan = prepare_task_edit(&store, &input).unwrap();
         assert!(plan.approval_before().is_empty());
         assert!(plan.runtime_before().is_empty());
-    }
-
-    #[test]
-    fn runtime_stamp_is_goal_scoped_and_ignores_other_goal_automation() {
-        let (mut store, goal, _) = store_with_goal();
-        let other = store
-            .create_research_goal("Other".into(), "Other brief".into(), 1)
-            .unwrap();
-        store.apply_research_plan(other, BRANCHED).unwrap();
-        let other_child = store.research_children(other)[0];
-        let mut run = store.prepare_run(other_child).unwrap();
-        run.id = 500;
-        run.status = "Succeeded".into();
-        run.input_signature = store.research_signature(other_child).unwrap_or_default();
-        store.push_run(run);
-        store.push_automation(definition(99));
-        store.push_occurrence(occurrence(7, 99, other, 2_000));
-
-        let mut input = input_for(&store, goal);
-        input.title = "Scoped runtime".into();
-        let plan = prepare_task_edit(&store, &input).unwrap();
-        assert_eq!(plan.runtime_before().len(), 1);
-        let stamp = &plan.runtime_before()[0];
-        assert!(stamp.runs.is_empty());
-        assert!(stamp.occurrences.is_empty());
-        assert!(stamp.automations.is_empty());
     }
 
     #[test]

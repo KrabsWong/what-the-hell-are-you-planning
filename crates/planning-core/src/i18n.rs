@@ -5,10 +5,8 @@
 //! catalog only contains application-owned prose.
 
 use crate::i18n_catalog::SIMPLIFIED_CHINESE;
-use crate::i18n_catalog_audit_automation::AUTOMATION_AUDIT_TRANSLATIONS;
 use crate::i18n_catalog_audit_core::CORE_AUDIT_TRANSLATIONS;
 use crate::i18n_catalog_audit_domain::DOMAIN_AUDIT_TRANSLATIONS;
-use crate::i18n_catalog_automation::AUTOMATION_TRANSLATIONS;
 use crate::i18n_catalog_core::CORE_TRANSLATIONS;
 use crate::i18n_catalog_domain::DOMAIN_TRANSLATIONS;
 use crate::i18n_catalog_export::EXPORT_TRANSLATIONS;
@@ -68,10 +66,8 @@ fn translations() -> &'static HashMap<&'static str, &'static str> {
     static TRANSLATIONS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     TRANSLATIONS.get_or_init(|| {
         let mut map = HashMap::new();
-        for (key, value) in AUTOMATION_TRANSLATIONS
+        for (key, value) in CORE_TRANSLATIONS
             .iter()
-            .chain(AUTOMATION_AUDIT_TRANSLATIONS)
-            .chain(CORE_TRANSLATIONS)
             .chain(CORE_AUDIT_TRANSLATIONS)
             .chain(DOMAIN_TRANSLATIONS)
             .chain(DOMAIN_AUDIT_TRANSLATIONS)
@@ -265,12 +261,6 @@ mod tests {
             ),
             "研究浏览器需要你处理。请切换到该浏览器完成登录或确认，然后重试此步骤。"
         );
-        assert_eq!(tr("Log storage"), "日志存储");
-        assert_eq!(tr("Log retention: 30 days"), "日志保留：30 天");
-        assert_eq!(
-            tr("No old detailed logs to clear."),
-            "没有可清除的旧详细日志。"
-        );
         assert_eq!(tr("User authored title"), "User authored title");
         set_active(InterfaceLanguage::English);
     }
@@ -286,16 +276,6 @@ mod tests {
             "Open the research browser to handle its prompt. Return to the task when you are ready to continue.",
             "The research browser needs your attention. Open it to complete any sign-in or confirmation, then retry this step.",
             "Install ego(lite) and finish its first launch, then try again.",
-        ] {
-            assert!(translations().get(key).is_none(), "stale key: {key}");
-        }
-    }
-
-    #[test]
-    fn removed_automation_helper_copy_has_no_translation_entries() {
-        for key in [
-            "Example: Check today's fuel prices in Shenzhen, Guangdong and answer with the current price and source. Left empty, the name and expected answer are derived from this instruction.",
-            "Use automations for information checks and local reports. The selected agent keeps its normal permissions; review results before acting.",
         ] {
             assert!(translations().get(key).is_none(), "stale key: {key}");
         }

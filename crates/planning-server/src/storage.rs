@@ -44,10 +44,13 @@ pub fn snapshot_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Load the persisted warm snapshot, if it exists and deserializes cleanly.
+/// Removed entities from an older release are stripped before decoding.
 pub fn read_server_snapshot(data_dir: &Path) -> Option<(u64, Store)> {
     let path = snapshot_path(data_dir);
     let bytes = std::fs::read(&path).ok()?;
-    let snapshot: ServerSnapshot = serde_json::from_slice(&bytes).ok()?;
+    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    planning_core::sqlite_v4::sanitize_removed_entities(&mut value);
+    let snapshot: ServerSnapshot = serde_json::from_value(value).ok()?;
     Some((snapshot.server_rev, snapshot.store))
 }
 
@@ -282,9 +285,7 @@ fn boot_cloudflare_remote(config: &ServerConfig, data_dir: &Path) -> Result<Boot
         REMOTE_ID_EPOCH_MS,
     ) {
         Some(hydrated) => hydrated,
-        None => runtime
-            .hydrate_from_server()
-            .map_err(|error| format!("Cannot hydrate Cloudflare workspace: {error}"))?,
+        None => hydrate_full_bootstrap(&api, config.cloudflare.device_id, REMOTE_ID_EPOCH_MS)?,
     };
     runtime.meta_cache = meta_cache;
     runtime.set_rev(rev);
@@ -299,6 +300,28 @@ fn boot_cloudflare_remote(config: &ServerConfig, data_dir: &Path) -> Result<Boot
         rev,
         workspace,
     })
+}
+
+/// Fetch a complete bootstrap payload, strip removed entities, and decode it
+/// with the same bootstrap decoder used by incremental hydration.
+fn hydrate_full_bootstrap(
+    api: &RemoteApi,
+    device_id: u32,
+    id_epoch_ms: u64,
+) -> Result<(u64, Store, BTreeMap<String, Value>), String> {
+    let mut bootstrap = api
+        .bootstrap()
+        .map_err(|error| format!("Cannot hydrate Cloudflare workspace: {error}"))?;
+    planning_core::sqlite_v4::sanitize_removed_entities(&mut bootstrap);
+    let rev = bootstrap
+        .get("server_rev")
+        .and_then(Value::as_u64)
+        .ok_or("Remote bootstrap did not include server_rev.")?;
+    let mut store = store_from_bootstrap_json(&bootstrap)?;
+    planning_core::persistence_live::normalize_loaded(&mut store)?;
+    let mut store = store.into_durably_saved();
+    store.set_remote_device_id(device_id, id_epoch_ms);
+    Ok((rev, store, meta_cache_from_snapshot(&bootstrap)))
 }
 
 /// Reuse the warm snapshot and replay `/v1/changes` from its revision. Returns
@@ -365,7 +388,6 @@ fn apply_incremental_changes(
             .ok_or("remote change entity is missing a row")?;
         match table {
             "run_bodies" => bodies.push(row),
-            "automations" | "occurrence_snapshots" | "automation_occurrences" => {}
             _ => merge_snapshot_row(&mut snapshot, table, row)?,
         }
     }
@@ -392,8 +414,8 @@ fn apply_incremental_changes(
         .map(|run| (run.id, run.output.clone()))
         .collect();
 
+    planning_core::sqlite_v4::sanitize_removed_entities(&mut snapshot);
     let mut store = store_from_bootstrap_json(&snapshot)?;
-    store.strip_automation_data();
     planning_core::persistence_live::normalize_loaded(&mut store)?;
     let mut store = store.into_durably_saved();
     store.set_remote_device_id(device_id, id_epoch_ms);
@@ -482,14 +504,7 @@ fn merge_snapshot_row(snapshot: &mut Value, table: &str, mut row: Value) -> Resu
 }
 
 fn remove_snapshot_row(snapshot: &mut Value, table: &str, key: &Value) -> Result<(), String> {
-    if matches!(
-        table,
-        "automations"
-            | "occurrence_snapshots"
-            | "automation_occurrences"
-            | "run_bodies"
-            | "server_meta"
-    ) {
+    if matches!(table, "run_bodies" | "server_meta") {
         return Ok(());
     }
     let Some(token) = deletion_token(table, key) else {

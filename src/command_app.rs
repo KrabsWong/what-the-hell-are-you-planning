@@ -1,18 +1,17 @@
-//! T13 S1/S2: TaskApp command executor, pending retry, dispatch intent, and
-//! emergency stop handling.
+//! T13 S1/S2: TaskApp command executor, pending retry, and dispatch intent.
 //!
 //! The domain command module owns preparation and validation. This module owns
 //! the single storage commit, pending/reprepare UX, and post-commit effects.
-//! Dispatch commits the run and occurrence link once before the queue effect.
+//! Dispatch commits the run once before the queue effect.
 
 use crate::app::{DispatchStatusRetirement, LaunchIntent, PendingDispatch, RunDispatch, TaskApp};
 use crate::domain::Store;
 use crate::domain_command::{
     Command, CommandClass, CommandEffect, CommandError, CommandReceipt, CommitError, CommitSink,
-    PreparedCommand, StopDurability, StopIntent, StopOutcome,
+    PreparedCommand,
 };
 use crate::persistence::Storage;
-use crate::stop_intent::{self, StopRecord};
+use crate::stop_intent;
 use gpui_kit::*;
 
 pub(crate) struct StorageSink<'a> {
@@ -60,6 +59,20 @@ fn dispatch_error_is_terminal(message: &str) -> bool {
         || message.contains("not available")
 }
 
+/// A run that already ended can never be restarted, so its saved stop intent is
+/// retired without another write.
+fn run_status_is_terminal(status: &str) -> bool {
+    matches!(status, "Succeeded" | "Failed" | "Blocked" | "Cancelled")
+}
+
+fn saved_run_is_terminal(saved: &Store, run_id: u64) -> bool {
+    saved
+        .runs()
+        .iter()
+        .find(|run| run.id == run_id)
+        .is_some_and(|run| run_status_is_terminal(&run.status))
+}
+
 impl TaskApp {
     /// Prepare and commit exactly one user command. Success is only reported
     /// after the storage sink accepts the staged store. Failed fail-closed
@@ -83,90 +96,11 @@ impl TaskApp {
         }
         let id = command.id();
         let class = command.class();
-        if self.stop_journal_error.is_some() && class != CommandClass::OrdinaryEdit {
-            return Err(
-                "Automation recovery is paused until the stop-intent file is resolved.".into(),
-            );
-        }
-        // Read-state is a single presentation bit. In live mode, mutate exactly
-        // that occurrence on the live store and submit its typed delta instead
-        // of staging a whole Store clone. Legacy persistence keeps the normal
-        // prepare/commit path.
-        if self.live_persistence_active()
-            && let Command::SetRead { occurrence, unread } = &command
-        {
-            return self.commit_direct_set_read(class, *occurrence, *unread, cx);
-        }
         let prepared = self
             .store
             .prepare_command(id, class, command)
             .map_err(command_error_text)?;
         self.commit_prepared_command(prepared, cx)
-    }
-
-    /// Live-only narrow command path for `Command::SetRead`.
-    ///
-    /// The caller has already run the pending-command/stop guards. This path
-    /// reserves the primary slot before mutating, writes only the occurrence
-    /// read bit and submits the same ordered delta. An enqueue failure retains
-    /// the requested value for Retry; only pre-acceptance failures restore it.
-    /// It never stages or adopts a whole
-    /// Store and never pushes an Undo entry.
-    fn commit_direct_set_read(
-        &mut self,
-        class: CommandClass,
-        occurrence: u64,
-        unread: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<CommandRun, String> {
-        self.live_can_accept_primary()?;
-        let previous = self
-            .store
-            .occurrence(occurrence)
-            .map(|value| value.unread)
-            .ok_or_else(|| "Automation period not found.".to_string())?;
-        let subject = Some(occurrence);
-        {
-            let value = self
-                .store
-                .occurrence_mut(occurrence)
-                .ok_or_else(|| "Automation period not found.".to_string())?;
-            value.unread = unread;
-        }
-        let completion = crate::live_save_app::LiveCompletion::Command {
-            class,
-            subject,
-            effects: Vec::new(),
-            exit_token: self.navigation.pending_exit_token.take(),
-            automation_save: self.navigation.pending_automation_save.take(),
-            automation_command: None,
-        };
-        match self.submit_live_snapshot(completion, cx) {
-            Ok(crate::live_save_app::SaveAcceptance::Pending) => Ok(CommandRun::Saving { subject }),
-            Ok(crate::live_save_app::SaveAcceptance::Durable) => {
-                Ok(CommandRun::Durable(CommandReceipt {
-                    subject,
-                    effects: Vec::new(),
-                    undo: crate::domain_command::UndoDecision::NotUndoable(
-                        "Read state is runtime presentation state.",
-                    ),
-                    feedback: None,
-                }))
-            }
-            Err(error) => {
-                // submit_live_snapshot sets live_primary before enqueue. If the
-                // primary obligation was retained for Retry, keep the requested
-                // tracked value so Retry cannot persist the old read state. Roll
-                // back only when no obligation exists (a true pre-acceptance
-                // failure).
-                if self.live_primary.is_none()
-                    && let Some(value) = self.store.occurrence_mut(occurrence)
-                {
-                    value.unread = previous;
-                }
-                Err(error)
-            }
-        }
     }
 
     fn commit_prepared_command(
@@ -192,20 +126,11 @@ impl TaskApp {
                 .map_err(|error| error.to_string())?;
             let subject = prepared.outcome.subject;
             let exit_token = self.navigation.pending_exit_token.take();
-            let automation_save = self.navigation.pending_automation_save.take();
-            let automation_command = match &prepared.command {
-                Command::Enable { .. }
-                | Command::AutomationPause { .. }
-                | Command::ResumeSchedule { .. } => self.automation_ui.pending_command.take(),
-                _ => None,
-            };
             let completion = crate::live_save_app::LiveCompletion::Command {
                 class,
                 subject,
                 effects: prepared.outcome.effects.clone(),
                 exit_token,
-                automation_save,
-                automation_command,
             };
             if delta.changes.is_empty() && delta.metadata.is_empty() {
                 self.complete_live_now(completion, cx);
@@ -248,33 +173,17 @@ impl TaskApp {
             &mut self.last_saved,
             prepared,
         );
-        self.finish_commit_result(result, class, cx)
+        self.finish_commit_result(result, cx)
     }
 
     fn finish_commit_result(
         &mut self,
         result: Result<CommandReceipt, CommitError>,
-        class: CommandClass,
         cx: &mut Context<Self>,
     ) -> Result<CommandRun, String> {
         match result {
             Ok(receipt) => {
                 self.storage_error.clear();
-                // T04 remains authoritative while legacy Vec<Store> undo exists:
-                // every durable non-ordinary command invalidates incompatible
-                // whole-store snapshots, including pending dispatches/lifecycle.
-                if class != CommandClass::OrdinaryEdit {
-                    self.invalidate_undo_for_automation();
-                }
-                if class == CommandClass::StopExternalWork
-                    && let Some(subject) = receipt.subject
-                {
-                    self.clear_stop_intent(subject);
-                    self.automation_ui.feedback = Some(Ok(
-                        "Stopped. The cancellation is saved and this period will not restart."
-                            .into(),
-                    ));
-                }
                 let effects = receipt.effects.clone();
                 self.apply_effects(effects, cx);
                 Ok(CommandRun::Durable(receipt))
@@ -309,17 +218,14 @@ impl TaskApp {
         if let Some(pending) = self.pending_commit.take() {
             match crate::domain_command::reprepare(pending, &self.store) {
                 Ok(prepared) => {
-                    let stop = prepared.class == CommandClass::StopExternalWork;
                     if let Err(error) = self.commit_prepared_command(prepared, cx) {
-                        self.automation_ui.feedback = Some(Err(error));
+                        self.save_feedback = Some(Err(error));
                         return;
                     }
-                    if !stop {
-                        self.automation_ui.feedback = Some(Ok("Saved after retry.".into()));
-                    }
+                    self.save_feedback = Some(Ok("Saved after retry.".into()));
                 }
                 Err(error) => {
-                    self.automation_ui.feedback = Some(Err(command_error_text(error)));
+                    self.save_feedback = Some(Err(command_error_text(error)));
                     return;
                 }
             }
@@ -328,14 +234,14 @@ impl TaskApp {
             match crate::domain_command::reprepare(pending, &self.store) {
                 Ok(prepared) => {
                     if let Err(error) = self.commit_prepared_command(prepared, cx) {
-                        self.automation_ui.feedback = Some(Err(error));
+                        self.save_feedback = Some(Err(error));
                         return;
                     }
                 }
                 Err(error) => {
-                    // Keep the stop intent/journal; only the stale typed retry is
-                    // discarded, so the period still cannot be auto-restarted.
-                    self.automation_ui.feedback = Some(Err(command_error_text(error)));
+                    // Only the stale typed retry is discarded; the saved stop
+                    // intent still keeps the run from restarting.
+                    self.save_feedback = Some(Err(command_error_text(error)));
                     return;
                 }
             }
@@ -345,10 +251,10 @@ impl TaskApp {
             if let Err(error) = self.retry_dispatch_intent(pending, cx) {
                 if self.pending_dispatch.is_none() && !dispatch_error_is_terminal(&error) {
                     self.pending_dispatch = Some(backup);
-                    self.automation_ui.feedback = Some(Err(error));
+                    self.save_feedback = Some(Err(error));
                 } else {
                     self.pending_dispatch = None;
-                    self.automation_ui.feedback =
+                    self.save_feedback =
                         Some(Err(format!("Stale pending dispatch discarded: {error}")));
                 }
             }
@@ -367,7 +273,7 @@ impl TaskApp {
                 if !self.deferred_dispatches.contains(&backup) && self.pending_dispatch.is_none() {
                     self.pending_dispatch = Some(backup);
                 }
-                self.automation_ui.feedback = Some(Err(error));
+                self.save_feedback = Some(Err(error));
             }
         }
     }
@@ -378,7 +284,7 @@ impl TaskApp {
         let discarded = self.pending_dispatch.take().is_some();
         if discarded {
             self.pending_dispatch_reserved = None;
-            self.automation_ui.feedback = Some(Err(
+            self.save_feedback = Some(Err(
                 "Pending dispatch discarded. Review the current research request or report and start again."
                     .into(),
             ));
@@ -569,39 +475,7 @@ impl TaskApp {
                 }
             }
         }
-        let now = Self::automation_now();
         let (run, files) = match &pending.intent {
-            LaunchIntent::Occurrence(occurrence_id) => {
-                let occurrence = self
-                    .store
-                    .occurrence(*occurrence_id)
-                    .cloned()
-                    .ok_or_else(|| "The automation period is no longer available.".to_string())?;
-                if occurrence.status.is_terminal() {
-                    return Err("The automation period already ended.".into());
-                }
-                if matches!(
-                    occurrence.status,
-                    crate::automation::OccurrenceStatus::Verifying
-                ) {
-                    return Err(
-                        "The automation period is still checking a previous session.".into(),
-                    );
-                }
-                if occurrence.first_start_expired(now)
-                    || occurrence
-                        .deadline_at
-                        .is_some_and(|deadline| now >= deadline)
-                {
-                    return Err("The automation period has expired and will not dispatch.".into());
-                }
-                (
-                    self.store
-                        .prepare_occurrence_run(&occurrence, now)
-                        .map_err(|error| error.to_string())?,
-                    pending.files.clone(),
-                )
-            }
             LaunchIntent::Task(task_id) => {
                 let mut run = self
                     .store
@@ -622,12 +496,8 @@ impl TaskApp {
                     .map_err(|error| error.to_string())?,
                 pending.files.clone(),
             ),
-            LaunchIntent::ReportRegeneration {
-                source_id,
-                style,
-                occurrence,
-            } => {
-                let mut run = self.prepare_regeneration_dispatch(*source_id, style, *occurrence)?;
+            LaunchIntent::ReportRegeneration { source_id, style } => {
+                let mut run = self.prepare_regeneration_dispatch(*source_id, style)?;
                 let files = self.prepare_run_materials(run.task_id, &mut run)?;
                 (run, files)
             }
@@ -662,33 +532,8 @@ impl TaskApp {
         &self,
         source_id: u64,
         style: &str,
-        occurrence_id: Option<u64>,
     ) -> Result<crate::domain::AgentRun, String> {
-        let mut run = crate::research::prepare_report_regeneration(&self.store, source_id, style)?;
-        if let Some(occurrence_id) = occurrence_id {
-            let occurrence = self
-                .store
-                .occurrence(occurrence_id)
-                .ok_or("The automation period for this report is no longer available.")?;
-            let index = crate::research::ResearchKind::Advise.index();
-            run.automation_occurrence_id = Some(occurrence_id);
-            run.deadline_at = Some(
-                Self::automation_now()
-                    .saturating_add(occurrence.snapshot.policy.effective_timeout_seconds()),
-            );
-            run.model = occurrence.snapshot.models[index].clone();
-            run.agent = occurrence
-                .snapshot
-                .agents
-                .get(index)
-                .and_then(|agent| agent.clone())
-                .unwrap_or_else(|| self.store.research_config().default_agent.clone());
-            run.prompt = crate::automation_execution::with_time_context(run.prompt, occurrence);
-            run.logs.push(format!(
-                "[automation] Report regeneration for occurrence {} keeps its approved snapshot and time window",
-                occurrence.id
-            ));
-        }
+        let run = crate::research::prepare_report_regeneration(&self.store, source_id, style)?;
         if self.task_running(run.task_id) || self.recovery_blocks_task(run.task_id) {
             return Err(
                 "Wait for this task to finish or resolve its previous session before regenerating."
@@ -1167,13 +1012,10 @@ impl TaskApp {
                     reason,
                     operation_key,
                 } => {
-                    let matched = self
-                        .dispatch_inflight
-                        .values()
-                        .any(|entry| {
-                            entry.claim_pending.is_some()
-                                && operation_key.ends_with(&entry.id.operation_key)
-                        });
+                    let matched = self.dispatch_inflight.values().any(|entry| {
+                        entry.claim_pending.is_some()
+                            && operation_key.ends_with(&entry.id.operation_key)
+                    });
                     self.dispatch_admission_error = Some(format!(
                         "Launch claim was not durable; no process was started: {reason}. Retry dispatch admission to resume this exact run."
                     ));
@@ -1511,7 +1353,7 @@ impl TaskApp {
     /// the scheduler handoff. Only transient `Queued` runs are considered, and a
     /// run already in the queue/active set is never duplicated.
     pub(crate) fn recover_queued_dispatches(&mut self, cx: &mut Context<Self>) -> bool {
-        let candidates: Vec<(u64, Option<u64>)> = self
+        let candidates: Vec<u64> = self
             .store
             .runs()
             .iter()
@@ -1521,10 +1363,10 @@ impl TaskApp {
                     && !self.queued_runs.iter().any(|(id, _)| *id == run.id)
                     && !self.active_runs.iter().any(|active| active.id == run.id)
             })
-            .map(|run| (run.id, run.automation_occurrence_id))
+            .map(|run| run.id)
             .collect();
         let mut changed = false;
-        for (run_id, occurrence) in candidates {
+        for run_id in candidates {
             // The claim key differs for ordinary runs, planning requests and
             // report regeneration. Ask the adapter for the exact claim instead
             // of guessing one operation-key shape.
@@ -1532,7 +1374,7 @@ impl TaskApp {
                 .dispatch_admission
                 .as_ref()
                 .and_then(|adapter| adapter.launch_claim_for_run(run_id))
-                .unwrap_or_else(|| format!("dispatch:{occurrence:?}:run:{run_id}"));
+                .unwrap_or_else(|| format!("dispatch:run:{run_id}"));
             if self.dispatch_launched.contains(&operation_key) {
                 continue;
             }
@@ -1578,7 +1420,7 @@ impl TaskApp {
             .runs()
             .iter()
             .find(|run| run.id == run_id)
-            .map(|run| format!("dispatch:{:?}:run:{}", run.automation_occurrence_id, run.id))
+            .map(|run| format!("dispatch:run:{}", run.id))
             .ok_or_else(|| "The run is no longer available.".to_string())?;
         let claimed = self
             .dispatch_admission
@@ -1707,14 +1549,14 @@ impl TaskApp {
             .runs()
             .iter()
             .find(|run| run.id == run_id)
-            .map(|run| (run.task_id, run.automation_occurrence_id));
+            .map(|run| run.task_id);
         if let Some(existing) = self.store.runs().iter().find(|run| run.id == new_id) {
-            let Some((task_id, occurrence)) = owner else {
+            let Some(task_id) = owner else {
                 self.dispatch_admission_error =
                     Some("The rerun source task is no longer available.".into());
                 return false;
             };
-            if existing.task_id != task_id || existing.automation_occurrence_id != occurrence {
+            if existing.task_id != task_id {
                 self.dispatch_admission_error = Some(format!(
                     "Run {new_id} already belongs to unrelated work; the rerun decision was retained."
                 ));
@@ -1743,8 +1585,7 @@ impl TaskApp {
             }
             return false;
         }
-        let task = owner.map(|(task, _)| task);
-        let Some(task) = task else {
+        let Some(task) = owner else {
             self.dispatch_admission_error =
                 Some("The rerun source task is no longer available.".into());
             return false;
@@ -2029,7 +1870,6 @@ impl TaskApp {
             let id = crate::dispatch_admission::AdmissionId {
                 operation_key: key,
                 run_id,
-                occurrence: None,
                 generation: 0,
             };
             if let Some(adapter) = self.dispatch_admission.as_ref()
@@ -2144,9 +1984,6 @@ impl TaskApp {
     pub(crate) fn apply_effects(&mut self, effects: Vec<CommandEffect>, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
-                CommandEffect::EnqueueOccurrence(occurrence) => {
-                    self.enqueue_automation_occurrence(occurrence, cx);
-                }
                 CommandEffect::QueueRun { run_id } => {
                     let files = match self.committed_run_files(run_id) {
                         Ok(files) => files,
@@ -2167,10 +2004,6 @@ impl TaskApp {
                     }
                     self.start_pump(cx);
                 }
-                CommandEffect::ArmAutomationTimer => self.arm_automation_timer(cx),
-                CommandEffect::RemoveQueuedRuns(runs) => {
-                    self.queued_runs.retain(|(id, _)| !runs.contains(id));
-                }
                 CommandEffect::StopRuns(runs) => {
                     for run in runs {
                         if self.active_runs.iter().any(|active| active.id == run)
@@ -2181,7 +2014,7 @@ impl TaskApp {
                     }
                 }
                 CommandEffect::Notice(feedback) => {
-                    self.automation_ui.feedback =
+                    self.save_feedback =
                         Some(Ok(format!("{} · {}", feedback.title, feedback.detail)));
                     self.toast = feedback.title;
                 }
@@ -2189,279 +2022,89 @@ impl TaskApp {
         }
     }
 
-    /// Emergency stop: external work is stopped before durability. A failed
-    /// cancellation save is reported truthfully and retained for retry; it never
-    /// becomes a generic success receipt.
-    pub(crate) fn stop_automation_safely(
-        &mut self,
-        occurrence: u64,
-        cx: &mut Context<Self>,
-    ) -> StopOutcome {
-        let now = Self::automation_now();
-        let Some(value) = self.store.occurrence(occurrence).cloned() else {
-            return StopOutcome::StopRequestFailed {
-                intent: StopIntent {
-                    occurrence,
-                    run_ids: Vec::new(),
-                    requested_at: now,
-                    reason: "user stop".into(),
-                },
-                error: "Automation period not found.".into(),
-            };
-        };
-        let intent = StopIntent {
-            occurrence,
-            run_ids: value.run_ids.clone(),
-            requested_at: now,
-            reason: "user stop".into(),
-        };
-        self.stop_intents
-            .retain(|item| item.occurrence != occurrence);
-        self.stop_intents.push(intent.clone());
-        let journal = self.persist_stop_intent(&intent);
-
-        // Safety exception: do this before the storage commit. Keep the same
-        // backend cleanup/signal semantics as the legacy stop path:
-        // automation_started, fake runner cancellation, then active/queued runs.
-        self.automation_started.remove(&occurrence);
-        if self.automation_fake_mode
-            && let Some(runner) = self.automation_fake.as_mut()
-        {
-            runner.cancel(occurrence);
-        }
-        for run in &intent.run_ids {
-            self.cancel_run_id(*run, cx);
-        }
-
-        let command = Command::StopOccurrence { occurrence, now };
-        let result = self
-            .store
-            .prepare_command(command.id(), command.class(), command)
-            .map_err(command_error_text)
-            .and_then(|prepared| self.commit_prepared_command(prepared, cx));
-        match result {
-            Ok(_) => StopOutcome::Stopped {
-                durability: StopDurability::Saved,
-            },
-            Err(message) => {
-                // A terminal in-memory state is not durability. Only a matching
-                // last_saved Cancelled occurrence can prove the cancellation was
-                // written; otherwise the journal and intent stay in place.
-                let durable_cancel = self.pending_stop.is_none()
-                    && self.last_saved.occurrence(occurrence).is_some_and(|value| {
-                        value.status == crate::automation::OccurrenceStatus::Cancelled
-                    })
-                    && self.store.occurrence(occurrence).is_some_and(|value| {
-                        value.status == crate::automation::OccurrenceStatus::Cancelled
-                    });
-                if durable_cancel {
-                    self.clear_stop_intent(occurrence);
-                    return StopOutcome::Stopped {
-                        durability: StopDurability::Saved,
-                    };
-                }
-                let terminal = self
-                    .store
-                    .occurrence(occurrence)
-                    .is_some_and(|value| value.status.is_terminal());
-                if terminal && self.last_saved == self.store {
-                    self.clear_stop_intent(occurrence);
-                    return StopOutcome::AlreadyEnded { durable: true };
-                }
-                let durability = match journal {
-                    Ok(()) => StopDurability::NotSaved { message },
-                    Err(error) => StopDurability::NotRecorded { message: error },
-                };
-                if terminal {
-                    return StopOutcome::AlreadyEnded { durable: false };
-                }
-                StopOutcome::StopRequestedNotDurable { intent, durability }
-            }
-        }
-    }
-
-    fn persist_stop_intent(&self, intent: &StopIntent) -> Result<(), String> {
-        let Some(root) = &self.workspace_root else {
-            return Err(
-                "Workspace root is unavailable; the stop intent was kept in memory only.".into(),
-            );
-        };
-        stop_intent::record(
-            root,
-            &StopRecord {
-                occurrence: intent.occurrence,
-                run_ids: intent.run_ids.clone(),
-                requested_at: intent.requested_at,
-                reason: intent.reason.clone(),
-            },
-        )
-    }
-
-    pub(crate) fn clear_stop_intent(&mut self, occurrence: u64) {
-        self.stop_intents
-            .retain(|item| item.occurrence != occurrence);
-        if let Some(root) = &self.workspace_root {
-            let _ = stop_intent::clear(root, occurrence);
-        }
-    }
-
-    /// Load and reconcile the stop journal *before* recovery can enqueue work.
-    /// A malformed/unreadable/newer journal is fail-closed: the app stays
-    /// viewable, but automation recovery/admission is paused until resolved.
+    /// Load and reconcile the stop journal *before* recovery can queue work.
+    /// A malformed/unreadable/newer journal is reported and pauses recovery; the
+    /// app stays viewable so the user can resolve the file.
     pub(crate) fn prepare_stop_recovery(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(root) = self.workspace_root.clone() else {
-            self.stop_intents.clear();
-            self.stop_journal_error = None;
             return true;
         };
         let (records, error) = stop_intent::load(&root);
         if let Some(error) = error {
-            self.stop_journal_error = Some(error.clone());
             self.error = error;
             self.toast =
-                "Automation recovery paused · resolve the stop-intent file before retrying".into();
-            self.cancel_automation_timer();
+                "Run recovery paused · resolve the stop-intent file before retrying".into();
             cx.notify();
             return false;
         }
-        self.stop_journal_error = None;
-        self.stop_intents = records
-            .into_iter()
-            .map(|record| StopIntent {
-                occurrence: record.occurrence,
-                run_ids: record.run_ids,
-                requested_at: record.requested_at,
-                reason: record.reason,
-            })
-            .collect();
-        self.reconcile_loaded_stop_intents(&root, cx)
+        self.reconcile_loaded_stop_intents(&root, records, cx)
     }
 
+    /// Apply every saved stop before recovery can restart anything. A run that
+    /// is already terminal in the saved copy needs no new write; a live run is
+    /// cancelled and saved, and only then is its journal entry retired.
     fn reconcile_loaded_stop_intents(
         &mut self,
         root: &std::path::Path,
+        records: Vec<stop_intent::StopRecord>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let now = Self::automation_now();
         let mut all_durable = true;
-        for intent in self.stop_intents.clone() {
-            let Some(occurrence) = self.store.occurrence(intent.occurrence).cloned() else {
-                if stop_intent::clear(root, intent.occurrence).is_ok() {
-                    self.stop_intents
-                        .retain(|value| value.occurrence != intent.occurrence);
-                }
+        for record in records {
+            let Some(run) = self
+                .store
+                .runs()
+                .iter()
+                .find(|run| run.id == record.run_id)
+                .cloned()
+            else {
+                // No run exists any more, so nothing can restart it.
+                let _ = stop_intent::clear(root, record.run_id);
                 continue;
             };
-            if occurrence.status.is_terminal() {
-                // Terminal in memory is not proof of durability. Clear only when
-                // last_saved already contains the terminal state, or after an
-                // explicit save succeeds. Otherwise a failed first reconciliation
-                // would erase the only durable stop record while the database
-                // still contains a replayable period.
-                let durable = self
-                    .last_saved
-                    .occurrence(intent.occurrence)
-                    .is_some_and(|value| value.status.is_terminal());
-                if durable {
-                    let _ = stop_intent::clear(root, intent.occurrence);
-                    self.stop_intents
-                        .retain(|value| value.occurrence != intent.occurrence);
-                } else {
-                    match self.save_current_store_durably(
-                        crate::live_save_app::LiveCompletion::ClearStopIntent {
-                            occurrence: intent.occurrence,
-                            resume_recovery: true,
-                        },
-                        cx,
-                    ) {
-                        Ok(crate::live_save_app::SaveAcceptance::Durable) => {
-                            let _ = stop_intent::clear(root, intent.occurrence);
-                            self.stop_intents
-                                .retain(|value| value.occurrence != intent.occurrence);
-                        }
-                        Ok(crate::live_save_app::SaveAcceptance::Pending) => {
-                            // The journal/intent stays until the durable receipt;
-                            // its completion clears it and resumes recovery.
-                            all_durable = false;
-                        }
-                        Err(error) => {
-                            all_durable = false;
-                            self.storage_error = error;
-                            self.error =
-                                "A previous stop could not be saved; automation recovery stays paused."
-                                    .into();
-                            // Keep the journal and intent for a later retry.
-                        }
-                    }
-                }
+            if saved_run_is_terminal(&self.last_saved, run.id) {
+                let _ = stop_intent::clear(root, record.run_id);
                 continue;
             }
-            self.queued_runs
-                .retain(|(id, _)| !intent.run_ids.contains(id));
+            self.queued_runs.retain(|(id, _)| *id != run.id);
+            if !run_status_is_terminal(&run.status)
+                && let Some(live) = self.store.run_mut(run.id)
+            {
+                live.status = "Cancelled".into();
+                live.ended_at = Some(crate::opencode::timestamp());
+                live.logs.push(
+                    "[run] A saved stop intent cancelled this run; it was not restarted.".into(),
+                );
+            }
             if let Err(error) = self.live_can_accept_auxiliary() {
                 all_durable = false;
                 self.storage_error = error;
                 continue;
             }
-            let ids: Vec<u64> = self
-                .store
-                .runs()
-                .iter()
-                .filter(|run| {
-                    run.automation_occurrence_id == Some(intent.occurrence)
-                        && matches!(
-                            run.status.as_str(),
-                            "Queued" | "Running" | "Cancelling" | "Recovering" | "Interrupted"
-                        )
-                })
-                .map(|run| run.id)
-                .collect();
-            for run_id in ids {
-                let Some(run) = self.store.run_mut(run_id) else {
-                    continue;
-                };
-                run.status = "Cancelled".into();
-                run.ended_at = Some(crate::opencode::timestamp());
-                run.logs.push(
-                    "[automation] Stop requested before restart; the period was not replayed."
-                        .into(),
-                );
-            }
-            let _ = self.store.stop_occurrence(intent.occurrence, now);
-            match self.save_current_store_durably(
-                crate::live_save_app::LiveCompletion::ClearStopIntent {
-                    occurrence: intent.occurrence,
-                    resume_recovery: true,
-                },
-                cx,
-            ) {
+            match self.save_current_store_durably(crate::live_save_app::LiveCompletion::None, cx) {
                 Ok(crate::live_save_app::SaveAcceptance::Durable) => {
-                    let _ = stop_intent::clear(root, intent.occurrence);
-                    self.stop_intents
-                        .retain(|value| value.occurrence != intent.occurrence);
+                    let _ = stop_intent::clear(root, record.run_id);
                 }
                 Ok(crate::live_save_app::SaveAcceptance::Pending) => {
-                    // Retain the journal until its matching durable receipt.
+                    // The saved record stays until its durable receipt; the next
+                    // reconciliation retires it.
                     all_durable = false;
                 }
                 Err(error) => {
                     all_durable = false;
                     self.storage_error = error;
                     self.error =
-                        "A previous stop could not be saved; automation recovery stays paused."
-                            .into();
-                    // Continue with the remaining records so one bad write does
-                    // not hide another stopped period. Recovery stays blocked
-                    // until every retained intent is durable.
+                        "A previous stop could not be saved; run recovery stays paused.".into();
+                    // Keep the record so a later retry still applies the stop.
                 }
             }
         }
-        if self.pending_stop.is_some() || !self.stop_intents.is_empty() {
+        if !all_durable {
             self.toast =
                 "A previous stop was requested · retry save to keep it from restarting".into();
         }
         cx.notify();
-        all_durable && self.stop_intents.is_empty()
+        all_durable
     }
 
     pub(crate) fn save_current_store_durably(

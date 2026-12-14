@@ -7,14 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static BACKUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-const TABLES: [&str; 6] = [
-    "tasks",
-    "projects",
-    "runs",
-    "policies",
-    "automations",
-    "automation_occurrences",
-];
+const TABLES: [&str; 4] = ["tasks", "projects", "runs", "policies"];
 const SCHEMA_VERSION: i64 = 3;
 
 pub fn load(path: &Path, root: &Path) -> Result<Option<Store>, String> {
@@ -70,6 +63,14 @@ fn read_connection(
             }
             value[table] = Value::Array(items);
         }
+    }
+    {
+        let mut wrapper = serde_json::json!({ "workspace": value });
+        wrapper = crate::persistence::normalize_removed_entities(wrapper);
+        value = wrapper
+            .as_object_mut()
+            .and_then(|object| object.remove("workspace"))
+            .unwrap_or(serde_json::json!({}));
     }
     if version >= 2 {
         let _span = crate::persistence_metrics::Span::start("read.paths");
@@ -429,24 +430,6 @@ pub fn transform_paths(value: &mut Value, root: &Path, encode: bool) -> Result<(
             }
         }
     }
-    if let Some(automations) = value.get_mut("automations").and_then(Value::as_array_mut) {
-        for automation in automations {
-            let Some(binding) = automation.get_mut("plan_binding") else {
-                continue;
-            };
-            let Some(signature) = binding
-                .get("input_signature")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let rewritten = signature_path(&signature, root, encode, true, 0)?;
-            if rewritten != signature {
-                binding["input_signature"] = Value::String(rewritten);
-            }
-        }
-    }
     Ok(())
 }
 
@@ -560,190 +543,6 @@ mod tests {
         expected.last_run_mut().unwrap().workspace_source = Some(moved.to_string_lossy().into());
         assert_eq!(restored, expected);
         std::fs::remove_dir_all(moved).unwrap();
-    }
-
-    #[test]
-    fn planning_ownership_and_binding_signatures_survive_relocation() {
-        let root = temp();
-        let path = root.join("workspace.sqlite3");
-        let mut store = Store::mock();
-        store.set_default_model("test/model".into());
-        store.project_at_mut(0).unwrap().directory =
-            root.join("projects/project-1").to_string_lossy().into();
-        std::fs::create_dir_all(&store.project_at_mut(0).unwrap().directory).unwrap();
-        std::fs::create_dir_all(root.join("automations")).unwrap();
-        let automation_project = store
-            .ensure_automation_project(root.join("automations").to_string_lossy().into())
-            .unwrap();
-        let id = store
-            .create_automation_draft(
-                automation_project,
-                crate::automation::AutomationShape::Research,
-                "Relocation".into(),
-                "Objective A".into(),
-                "Expected A".into(),
-                crate::automation_schedule::Schedule {
-                    spec: crate::automation_schedule::ScheduleSpec::Daily { hour: 9, minute: 0 },
-                    timezone: "UTC".into(),
-                },
-                crate::automation::AutomationPolicy::default(),
-                None,
-                1_000,
-            )
-            .unwrap();
-        let request = store
-            .create_automation_request(id, automation_project, "Objective A", "Expected A")
-            .unwrap();
-        crate::request_planning::confirm_test_request(&mut store, request);
-        let mut run = store.prepare_request_plan(request).unwrap();
-        let signature = store.request_plan_signature(request).unwrap();
-        assert_eq!(run.input_signature, signature);
-        let parsed: Value = serde_json::from_str(&signature).unwrap();
-        assert_eq!(parsed[1], "understanding-v1");
-        let source: Value = serde_json::from_str(parsed[0].as_str().unwrap()).unwrap();
-        assert_eq!(source.as_array().unwrap().len(), 8);
-        let plan = r#"{"topic_name":"Plan","brief":{"objective":"Objective A","deliverable":"Expected A","scope":"Scope","assumptions":[],"facts_to_verify":[]},"goals":[{"title":"Goal","brief":"Brief","tasks":[{"title":"Collect","instructions":"Collect","kind":"collect","depends_on":[]},{"title":"Analyze","instructions":"Analyze","kind":"analyze","depends_on":[0]},{"title":"Report","instructions":"Report","kind":"advise","depends_on":[1]}]}]}"#;
-        run.status = "Succeeded".into();
-        run.output = plan.into();
-        let run_id = run.id;
-        store.push_run(run);
-        store.request_at_mut(0).unwrap().planning_run_id = Some(run_id);
-        let revision = store.request_at_mut(0).unwrap().revision;
-        store
-            .apply_automation_template(id, request, revision, &signature, plan, 2_000)
-            .unwrap();
-        let mut stale = store.runs()[0].clone();
-        stale.id = run_id + 1;
-        stale.planning_owner = None;
-        stale.prompt.clear();
-        stale.input_signature = "[\"stale-before-move\"]".into();
-        store.push_run(stale);
-        save(&path, &root, &store).unwrap();
-        let moved = root.with_extension("relocated");
-        std::fs::rename(&root, &moved).unwrap();
-        let restored = Storage::new(moved.join("workspace.sqlite3"))
-            .load()
-            .unwrap()
-            .unwrap();
-        let definition = restored.automation(id).unwrap();
-        let binding = definition.plan_binding.as_ref().unwrap();
-        assert_eq!(binding.project_id, automation_project);
-        assert_eq!(
-            binding.input_signature,
-            restored.request_plan_signature(request).unwrap()
-        );
-        assert_eq!(restored.runs()[0].input_signature, binding.input_signature);
-        let expected_directory = restored
-            .projects()
-            .iter()
-            .find(|project| project.id == automation_project)
-            .unwrap()
-            .directory
-            .clone();
-        assert!(binding.input_signature.contains(&expected_directory));
-        assert_eq!(
-            restored.projects()[0].directory,
-            moved
-                .join("projects/project-1")
-                .to_string_lossy()
-                .to_string()
-        );
-        assert!(restored.plan_binding_problem(definition).is_none());
-        assert!(restored.planning_attempt_is_current(run_id));
-        let stale = restored
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id + 1)
-            .unwrap();
-        assert_eq!(stale.input_signature, "[\"stale-before-move\"]");
-        assert!(
-            stale.planning_owner.is_none(),
-            "a stale signature stays unassigned"
-        );
-        std::fs::remove_dir_all(moved).unwrap();
-    }
-
-    #[test]
-    fn legacy_planning_ownership_is_rebuilt_on_reopen_without_an_unmatched_panic() {
-        let root = temp();
-        let path = root.join("workspace.sqlite3");
-        let mut store = Store::mock();
-        store.set_default_model("test/model".into());
-        store.project_at_mut(0).unwrap().directory =
-            root.join("projects/project-1").to_string_lossy().into();
-        std::fs::create_dir_all(&store.project_at_mut(0).unwrap().directory).unwrap();
-        let id = store
-            .create_automation_draft(
-                1,
-                crate::automation::AutomationShape::Research,
-                "Legacy".into(),
-                "Objective A".into(),
-                "Expected A".into(),
-                crate::automation_schedule::Schedule {
-                    spec: crate::automation_schedule::ScheduleSpec::Daily { hour: 9, minute: 0 },
-                    timezone: "UTC".into(),
-                },
-                crate::automation::AutomationPolicy::default(),
-                None,
-                1_000,
-            )
-            .unwrap();
-        let request = store
-            .create_automation_request(id, 1, "Objective A", "Expected A")
-            .unwrap();
-        let mut owned = store.prepare_request_plan(request).unwrap();
-        owned.status = "Succeeded".into();
-        let owned_id = owned.id;
-        let mut unmatched = owned.clone();
-        unmatched.id = owned_id + 1;
-        unmatched.planning_owner = None;
-        unmatched.input_signature = "[\"unmatched\"]".into();
-        unmatched.prompt.clear();
-        store.push_run(owned);
-        store.push_run(unmatched);
-        store.request_at_mut(0).unwrap().planning_run_id = Some(owned_id);
-        save(&path, &root, &store).unwrap();
-        let db = Connection::open(&path).unwrap();
-        db.execute(
-            "UPDATE runs SET payload=json_remove(payload,'$.planning_owner')",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE automations SET payload=json_remove(payload,'$.plan_binding')",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE workspace SET payload=json_remove(payload,'$.research_requests[0].expected_result','$.research_requests[0].revision')",
-            [],
-        )
-        .unwrap();
-        drop(db);
-        let restored = Storage::new(path.clone()).load().unwrap().unwrap();
-        assert_eq!(restored.research_requests()[0].expected_result, None);
-        assert_eq!(restored.research_requests()[0].revision, 1);
-        assert_eq!(
-            restored
-                .runs()
-                .iter()
-                .find(|run| run.id == owned_id)
-                .unwrap()
-                .planning_owner
-                .as_ref()
-                .unwrap()
-                .request_id,
-            request
-        );
-        assert!(
-            restored
-                .runs()
-                .iter()
-                .find(|run| run.id == owned_id + 1)
-                .unwrap()
-                .planning_owner
-                .is_none()
-        );
     }
 
     fn legacy_fixture(root: &Path) -> (Storage, Store) {
@@ -870,69 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn v2_upgrades_to_v3_with_verified_backup_and_automation_tables() {
-        let root = temp();
-        let storage = Storage::new(root.join("workspace.sqlite3"));
-        let original = Store::mock();
-        save(storage.path(), &root, &original).unwrap();
-        let db = Connection::open(storage.path()).unwrap();
-        db.execute_batch("DROP TABLE automations; DROP TABLE automation_occurrences;")
-            .unwrap();
-        db.pragma_update(None, "user_version", 2).unwrap();
-        let legacy_bytes = std::fs::read(storage.path()).unwrap();
-        drop(db);
-        let _lock = storage.acquire_lock().unwrap();
-        let mut stages = vec![];
-        let backup = storage
-            .upgrade_paths(|stage| stages.push(stage))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            stages,
-            [
-                "Backing up existing data…",
-                "Converting workspace paths…",
-                "Verifying upgraded data…"
-            ]
-        );
-        assert_eq!(load(&backup, &root).unwrap(), Some(original.clone()));
-        assert_eq!(
-            Connection::open(&backup)
-                .unwrap()
-                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-        assert_eq!(load(storage.path(), &root).unwrap(), Some(original.clone()));
-        assert_ne!(std::fs::read(storage.path()).unwrap(), legacy_bytes);
-        let migrated = load(storage.path(), &root).unwrap().unwrap();
-        assert!(migrated.automations().is_empty());
-        assert!(migrated.all_occurrences().is_empty());
-        // New automation entities round-trip through the new tables.
-        let mut changed = migrated;
-        let id = changed
-            .create_automation_draft(
-                1,
-                crate::automation::AutomationShape::Research,
-                "Daily".into(),
-                "Track".into(),
-                "Note".into(),
-                crate::automation_schedule::Schedule {
-                    spec: crate::automation_schedule::ScheduleSpec::Interval { minutes: 5 },
-                    timezone: "UTC".into(),
-                },
-                Default::default(),
-                None,
-                100,
-            )
-            .unwrap();
-        assert_eq!(id, 1);
-        storage.save(&changed).unwrap();
-        assert_eq!(storage.load().unwrap(), Some(changed));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn upgrade_rejects_future_or_damaged_data_without_creating_backup() {
         let root = temp();
         let (storage, _) = legacy_fixture(&root);
@@ -1013,15 +749,11 @@ mod tests {
             understanding.clone(),
             serde_json::json!([understanding, [[1, "old plan snapshot"]]]).to_string(),
         ] {
-            let mut value = serde_json::json!({"runs":[{"project_plan":2,"input_signature":original}],
-                "automations":[{"plan_binding":{"input_signature":original}}]});
+            let mut value =
+                serde_json::json!({"runs":[{"project_plan":2,"input_signature":original}]});
             transform_paths(&mut value, Path::new("/old/workspace"), true).unwrap();
             transform_paths(&mut value, Path::new("/new/workspace"), false).unwrap();
             let moved = value["runs"][0]["input_signature"].as_str().unwrap();
-            assert_eq!(
-                value["automations"][0]["plan_binding"]["input_signature"],
-                moved
-            );
             let parsed: Value = serde_json::from_str(moved).unwrap();
             let wrapped: Value = if parsed.as_array().unwrap().len() == 2 {
                 serde_json::from_str(parsed[0].as_str().unwrap()).unwrap()

@@ -96,15 +96,12 @@ sys.stdout.flush()
 // Mock remote-sync Worker
 // ---------------------------------------------------------------------------
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 7] = [
     "projects",
     "topics",
     "research_requests",
     "tasks",
     "policies",
-    "automations",
-    "occurrence_snapshots",
-    "automation_occurrences",
     "runs",
     "publications",
 ];
@@ -410,7 +407,6 @@ fn primary_key(table: &str, row: &Value) -> Option<String> {
             .get("stage")
             .and_then(Value::as_u64)
             .map(|value| value.to_string()),
-        "occurrence_snapshots" => row.get("hash").and_then(Value::as_str).map(str::to_owned),
         "run_bodies" => row
             .get("run_id")
             .and_then(Value::as_u64)
@@ -825,7 +821,6 @@ async fn cloudflare_backend_survives_a_total_local_wipe() {
             .any(|row| row["id"].as_u64() == Some(advise_run)),
         "restored run missing"
     );
-    assert!(rows(&restored, "automations").is_empty());
 
     let restored_body = harness
         .get_json(&format!("/v1/runs/{advise_run}/body"))

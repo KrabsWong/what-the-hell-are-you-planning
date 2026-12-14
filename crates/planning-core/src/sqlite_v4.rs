@@ -8,21 +8,13 @@
 //! Ownership: entity payloads and metadata deltas come from
 //! `persistence_journal`; this module only maps them to rows.
 
-#[cfg(test)]
-use crate::automation::AutomationPlanBinding;
-use crate::automation::{AutomationDefinition, AutomationOccurrence};
-use crate::automation_activity::occurrence_activity;
-use crate::domain::{AgentRun, Project, ProjectKind, StagePolicy, Store, Task};
-#[cfg(test)]
-use crate::domain::{PlanningOwner, Stage};
+use crate::domain::{AgentRun, Project, StagePolicy, Store, Task};
 use crate::persistence_journal::{
     CommitSink, EntityChange, EntityKey, EntityPayload, MetadataDelta, StagedGroup, WorkTable,
 };
 #[cfg(test)]
-use crate::request_planning::ResearchRequest;
-#[cfg(test)]
 use crate::research::ResearchKind;
-use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const SCHEMA_SQL: &str = r#"
@@ -61,7 +53,6 @@ CREATE TABLE tasks (
     topic_id INTEGER,
     stage TEXT NOT NULL,
     archived INTEGER NOT NULL,
-    automation_id INTEGER,
     payload TEXT NOT NULL
 );
 CREATE INDEX idx_tasks_project ON tasks(project_id, stage, archived);
@@ -76,19 +67,10 @@ CREATE TABLE policies (
     stage INTEGER NOT NULL UNIQUE,
     payload TEXT NOT NULL
 );
-CREATE TABLE automations (
-    position INTEGER PRIMARY KEY,
-    id INTEGER NOT NULL UNIQUE,
-    project_id INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    payload TEXT NOT NULL
-);
 CREATE TABLE runs (
     position INTEGER PRIMARY KEY,
     id INTEGER NOT NULL UNIQUE,
     task_id INTEGER NOT NULL,
-    occurrence_id INTEGER,
     status TEXT NOT NULL,
     research_kind TEXT,
     has_body INTEGER NOT NULL,
@@ -96,35 +78,10 @@ CREATE TABLE runs (
     payload TEXT NOT NULL
 );
 CREATE INDEX idx_runs_task ON runs(task_id, status);
-CREATE INDEX idx_runs_occurrence ON runs(occurrence_id);
 CREATE TABLE run_bodies (
     run_id INTEGER PRIMARY KEY,
     body TEXT NOT NULL
 );
-CREATE TABLE occurrence_snapshots (
-    hash TEXT PRIMARY KEY,
-    payload TEXT NOT NULL,
-    refs INTEGER NOT NULL
-);
-CREATE TABLE automation_occurrences (
-    position INTEGER PRIMARY KEY,
-    id INTEGER NOT NULL UNIQUE,
-    automation_id INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    unread INTEGER NOT NULL,
-    activity_utc INTEGER NOT NULL,
-    activity_rank INTEGER NOT NULL,
-    activity_seq INTEGER NOT NULL,
-    reference_time INTEGER NOT NULL,
-    trigger_key TEXT NOT NULL,
-    snapshot_hash TEXT NOT NULL,
-    payload TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_occ_trigger ON automation_occurrences(automation_id, trigger_key);
-CREATE INDEX idx_occ_activity ON automation_occurrences(activity_utc DESC, activity_rank DESC, id DESC);
-CREATE INDEX idx_occ_auto_activity ON automation_occurrences(automation_id, activity_utc DESC, activity_rank DESC, id DESC);
-CREATE INDEX idx_occ_auto_unread ON automation_occurrences(automation_id) WHERE unread = 1;
-CREATE INDEX idx_occ_unread ON automation_occurrences(unread) WHERE unread = 1;
 "#;
 
 /// One isolated schema-v4 database. All writes are explicit API calls.
@@ -168,75 +125,6 @@ enum MigrationFault {
     AfterTemp,
     AfterCheckpoint,
     CrashAfterCheckpoint,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActivityCursor {
-    pub activity_utc: i64,
-    pub activity_rank: u8,
-    pub id: u64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageQuery {
-    pub automation: Option<u64>,
-    pub cursor: Option<ActivityCursor>,
-    /// Commit generation captured by the first page. Rows whose `activity_seq`
-    /// is newer are excluded until the caller refreshes.
-    pub watermark: Option<u64>,
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistoryRow {
-    pub id: u64,
-    pub automation_id: u64,
-    pub status: String,
-    pub unread: bool,
-    pub activity_utc: i64,
-    pub activity_rank: u8,
-    pub activity_seq: u64,
-    pub reference_time: i64,
-    pub run_ids: Vec<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageMetrics {
-    pub occurrence_rows: usize,
-    /// The page query never joins `runs`; this stays zero.
-    pub run_rows: usize,
-    /// SQLite fullscan-step counter for this page statement. A deep keyset page
-    /// on an indexed variant must stay near the limit, not walk the history.
-    pub fullscan_steps: usize,
-    /// SQLite VM-step counter for the page select itself.
-    pub page_vm_steps: usize,
-    /// VM steps spent in the total-count query (separate from the page select).
-    pub total_count_vm_steps: usize,
-    /// VM steps spent in the unread-count query.
-    pub unread_count_vm_steps: usize,
-    /// Cumulative body-table reads observed by this backend handle.
-    pub body_reads: u64,
-}
-
-/// Explicit pagination contract. A page sequence is pinned to a commit
-/// generation. If any commit lands after that watermark, a later page is
-/// invalidated rather than silently filtering out a changed/unseen row; the
-/// caller must restart from the first page. This is truthful invalidation, not
-/// a claim of a stable snapshot.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PageContract {
-    Stable { watermark: u64 },
-    Invalidated { watermark: u64, latest: u64 },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistoryPage {
-    pub contract: PageContract,
-    pub rows: Vec<HistoryRow>,
-    pub next: Option<ActivityCursor>,
-    pub total: usize,
-    pub unread: usize,
-    pub metrics: PageMetrics,
 }
 
 impl SqliteV4 {
@@ -336,7 +224,7 @@ impl SqliteV4 {
         let version: i64 = probe
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("cannot read schema version: {error}"))?;
-        if version != SCHEMA_VERSION {
+        if version != SCHEMA_VERSION && version != 4 {
             return Err(format!(
                 "unsupported SQLite schema version {version} (expected {SCHEMA_VERSION})"
             ));
@@ -354,9 +242,12 @@ impl SqliteV4 {
             ));
         }
         drop(probe);
-        let connection = Connection::open(path)
+        let mut connection = Connection::open(path)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
         configure_connection(&connection)?;
+        if version == 4 {
+            migrate_v4_schema_to_current(&mut connection, path, root)?;
+        }
         Ok(Self {
             connection,
             root: root.to_path_buf(),
@@ -379,7 +270,7 @@ impl SqliteV4 {
         let version: i64 = probe
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| format!("cannot read schema version: {error}"))?;
-        if version != SCHEMA_VERSION {
+        if version != SCHEMA_VERSION && version != 4 {
             return Err(format!(
                 "unsupported SQLite schema version {version} (expected {SCHEMA_VERSION})"
             ));
@@ -395,37 +286,6 @@ impl SqliteV4 {
             .ok()
             .filter(|value| *value > 0)
             .ok_or_else(|| format!("invalid database incarnation {stored}"))
-    }
-
-    pub fn open_or_create_local_automations(
-        path: &Path,
-        root: &Path,
-    ) -> Result<(Self, u64), String> {
-        if path.is_file() {
-            let incarnation = Self::read_incarnation(path)?;
-            let database = Self::open(path, root, incarnation)?;
-            return Ok((database, incarnation));
-        }
-        if path.exists() {
-            return Err(format!(
-                "local automations database path is not a regular file: {}",
-                path.display()
-            ));
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_nanos() as u64)
-            .unwrap_or(1);
-        let incarnation = ((nanos ^ (u64::from(std::process::id()) << 32) ^ 0x4C4F_4341_4C41_5554)
-            & (i64::MAX as u64))
-            .max(1);
-        let database = Self::create_seeded(
-            path,
-            root,
-            incarnation,
-            &Store::empty_without_default_project(),
-        )?;
-        Ok((database, incarnation))
     }
 
     pub fn durable_generation(&self) -> Result<u64, String> {
@@ -621,59 +481,6 @@ impl SqliteV4 {
         })
     }
 
-    pub fn commit_hybrid_local(
-        &mut self,
-        changes: &[EntityChange],
-        metadata: &[MetadataDelta],
-        dedup_key: &str,
-    ) -> Result<u64, String> {
-        let incarnation_sql = sql_i64(self.incarnation, "incarnation")?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| format!("cannot begin local automation commit: {error}"))?;
-        let existing: Option<i64> = transaction
-            .query_row(
-                "SELECT generation FROM commits WHERE intent_hash=?1",
-                [dedup_key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| format!("cannot check local automation dedup key: {error}"))?;
-        if let Some(generation) = existing {
-            drop(transaction);
-            return u64::try_from(generation)
-                .map_err(|_| format!("invalid local automation generation {generation}"));
-        }
-        let durable: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(generation),0) FROM commits",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("cannot read durable local generation: {error}"))?;
-        let next_gen = durable
-            .checked_add(1)
-            .ok_or_else(|| "local automation generation overflow".to_string())?;
-        for change in changes {
-            apply_change(&transaction, change, &self.root, next_gen)?;
-        }
-        for delta in metadata {
-            apply_metadata(&transaction, delta)?;
-        }
-        transaction
-            .execute(
-                "INSERT INTO commits(generation,workspace,base,intent_hash,effects,committed_at) VALUES(?1,?2,?3,?4,'[]',?5)",
-                params![next_gen, incarnation_sql, durable, dedup_key, now()],
-            )
-            .map_err(|error| format!("cannot record local automation commit: {error}"))?;
-        transaction
-            .commit()
-            .map_err(|error| format!("cannot commit local automation changes: {error}"))?;
-        u64::try_from(next_gen)
-            .map_err(|_| format!("invalid local automation generation {next_gen}"))
-    }
-
     fn seed_store(&mut self, store: &Store) -> Result<(), String> {
         let transaction = self
             .connection
@@ -707,22 +514,6 @@ impl SqliteV4 {
             apply_change(
                 &transaction,
                 &EntityChange::Upsert(EntityPayload::Run(run.clone())),
-                &self.root,
-                0,
-            )?;
-        }
-        for automation in store.automations() {
-            apply_change(
-                &transaction,
-                &EntityChange::Upsert(EntityPayload::Automation(automation.clone())),
-                &self.root,
-                0,
-            )?;
-        }
-        for occurrence in store.all_occurrences() {
-            apply_change(
-                &transaction,
-                &EntityChange::Upsert(EntityPayload::Occurrence(occurrence.clone())),
                 &self.root,
                 0,
             )?;
@@ -796,10 +587,6 @@ impl SqliteV4 {
             &meta,
             "max_concurrent_runs",
         )?));
-        store.set_metadata(MetadataDelta::MaxConcurrentAutomations(parse_meta(
-            &meta,
-            "max_concurrent_automations",
-        )?));
         store.set_metadata(MetadataDelta::ResearchConfig(parse_meta(
             &meta,
             "research_config",
@@ -818,10 +605,6 @@ impl SqliteV4 {
         store.set_metadata(MetadataDelta::LastActiveProject(parse_meta(
             &meta,
             "last_active_project",
-        )?));
-        store.set_metadata(MetadataDelta::AutomationSchemaVersion(parse_meta(
-            &meta,
-            "automation_schema_version",
         )?));
         store.set_metadata(MetadataDelta::PublishingConfig(parse_meta(
             &meta,
@@ -886,14 +669,7 @@ impl SqliteV4 {
         )?)?;
         let (runs, lazy_bodies) = load_runs(&transaction, &self.root, include_bodies)?;
         store.policies(load_policies(&transaction)?)?;
-        let automations = load_rows(
-            &transaction,
-            "automations",
-            &self.root,
-            WorkTable::Automations,
-        )?;
-        let occurrences = load_occurrences(&transaction)?;
-        store.runs(runs, automations, occurrences)?;
+        store.runs(runs)?;
         let mut store = store.finish();
         store.resolve_loaded_planning_links(&planning_markers);
         for run_id in lazy_bodies {
@@ -903,105 +679,6 @@ impl SqliteV4 {
             .commit()
             .map_err(|error| format!("cannot finish read transaction: {error}"))?;
         Ok(store)
-    }
-
-    pub fn page(&self, query: &PageQuery) -> Result<HistoryPage, String> {
-        let limit = query.limit.clamp(1, 1000);
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .map_err(|error| format!("cannot start page transaction: {error}"))?;
-        let latest: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(generation),0) FROM commits",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let latest = latest as u64;
-        let watermark = query.watermark.unwrap_or(latest);
-        let (total, total_count_vm_steps) = count_on(&transaction, query.automation, false)?;
-        let (unread, unread_count_vm_steps) = count_on(&transaction, query.automation, true)?;
-        if latest > watermark {
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(HistoryPage {
-                contract: PageContract::Invalidated { watermark, latest },
-                rows: Vec::new(),
-                next: None,
-                total,
-                unread,
-                metrics: PageMetrics {
-                    occurrence_rows: 0,
-                    run_rows: 0,
-                    fullscan_steps: 0,
-                    page_vm_steps: 0,
-                    total_count_vm_steps,
-                    unread_count_vm_steps,
-                    body_reads: self.body_reads.get(),
-                },
-            });
-        }
-        let values = page_values(query, watermark, limit)?;
-        let mut statement = transaction
-            .prepare(&page_sql(query))
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(
-                params_from_iter(values.iter().map(|value| value.as_ref())),
-                |row| {
-                    let payload: String = row.get(8)?;
-                    let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-                    let run_ids = value
-                        .get("run_ids")
-                        .and_then(Value::as_array)
-                        .map(|items| items.iter().filter_map(Value::as_u64).collect::<Vec<u64>>())
-                        .unwrap_or_default();
-                    Ok(HistoryRow {
-                        id: row.get::<_, i64>(0)? as u64,
-                        automation_id: row.get::<_, i64>(1)? as u64,
-                        status: row.get(2)?,
-                        unread: row.get::<_, i64>(3)? != 0,
-                        activity_utc: row.get(4)?,
-                        activity_rank: row.get::<_, i64>(5)? as u8,
-                        activity_seq: row.get::<_, i64>(6)? as u64,
-                        reference_time: row.get(7)?,
-                        run_ids,
-                    })
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        let fullscan_steps = statement.get_status(rusqlite::StatementStatus::FullscanStep) as usize;
-        let page_vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep) as usize;
-        drop(statement);
-        let next = if rows.len() == limit {
-            rows.last().map(|row| ActivityCursor {
-                activity_utc: row.activity_utc,
-                activity_rank: row.activity_rank,
-                id: row.id,
-            })
-        } else {
-            None
-        };
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(HistoryPage {
-            contract: PageContract::Stable { watermark },
-            metrics: PageMetrics {
-                occurrence_rows: rows.len(),
-                run_rows: 0,
-                fullscan_steps,
-                page_vm_steps,
-                total_count_vm_steps,
-                unread_count_vm_steps,
-                body_reads: self.body_reads.get(),
-            },
-            rows,
-            next,
-            total,
-            unread,
-        })
     }
 
     /// Fetch one report body on demand. This is the only API that reads
@@ -1032,13 +709,13 @@ impl SqliteV4 {
         let tables: i64 = self
             .connection
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tasks','projects','runs','automations','automation_occurrences','meta')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tasks','projects','runs','meta')",
                 [],
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        if tables != 6 {
-            return Err("workspace v4 schema is incomplete".into());
+        if tables != 4 {
+            return Err("workspace schema is incomplete".into());
         }
         Ok(())
     }
@@ -1050,29 +727,6 @@ impl SqliteV4 {
             })
             .map(|_| ())
             .map_err(|error| format!("cannot checkpoint WAL: {error}"))
-    }
-
-    #[cfg(test)]
-    fn page_plan(&self, query: &PageQuery) -> Result<String, String> {
-        let watermark = query.watermark.unwrap_or(0);
-        let sql = format!("EXPLAIN QUERY PLAN {}", page_sql(query));
-        let values = page_values(query, watermark, query.limit.clamp(1, 1000))?;
-        let mut statement = self
-            .connection
-            .prepare(&sql)
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(
-                params_from_iter(values.iter().map(|value| value.as_ref())),
-                |row| row.get::<_, String>(3),
-            )
-            .map_err(|error| error.to_string())?;
-        let mut plan = String::new();
-        for row in rows {
-            plan.push_str(&row.map_err(|error| error.to_string())?);
-            plan.push('\n');
-        }
-        Ok(plan)
     }
 }
 
@@ -1091,9 +745,12 @@ fn resolve_bootstrap_path(text: &mut String, root: &Path) -> Result<(), String> 
             return Err("Workspace storage root must be absolute".into());
         }
         if text.contains('\\')
-            || original
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+            || original.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
         {
             return Err("Invalid relative workspace path".into());
         }
@@ -1190,11 +847,6 @@ pub fn store_from_bootstrap_wire(
         "max_concurrent_runs",
         defaults.max_concurrent_runs(),
     )?));
-    loader.set_metadata(MetadataDelta::MaxConcurrentAutomations(parse_meta_or(
-        &meta,
-        "max_concurrent_automations",
-        defaults.max_concurrent_automations(),
-    )?));
     loader.set_metadata(MetadataDelta::ResearchConfig(parse_meta_or(
         &meta,
         "research_config",
@@ -1220,11 +872,6 @@ pub fn store_from_bootstrap_wire(
         "last_active_project",
         defaults.last_active_project(),
     )?));
-    loader.set_metadata(MetadataDelta::AutomationSchemaVersion(parse_meta_or(
-        &meta,
-        "automation_schema_version",
-        defaults.automation_schema_version(),
-    )?));
     loader.set_metadata(MetadataDelta::PublishingConfig(parse_meta_or(
         &meta,
         "report_publishing",
@@ -1235,11 +882,13 @@ pub fn store_from_bootstrap_wire(
         "recovery_snapshot",
         String::new(),
     )?));
-    loader.set_metadata(MetadataDelta::Publications(if !wire.publications.is_empty() {
-        publications
-    } else {
-        parse_meta_or(&meta, "publications", defaults.publications().to_vec())?
-    }));
+    loader.set_metadata(MetadataDelta::Publications(
+        if !wire.publications.is_empty() {
+            publications
+        } else {
+            parse_meta_or(&meta, "publications", defaults.publications().to_vec())?
+        },
+    ));
     loader.set_metadata(MetadataDelta::NotificationConfig(parse_meta_or(
         &meta,
         "notification_config",
@@ -1317,37 +966,6 @@ pub fn store_from_bootstrap_wire(
     }
     loader.policies(policies)?;
 
-    let mut automations = Vec::with_capacity(wire.automations.len());
-    for row in sorted_wire_rows(&wire.automations) {
-        automations.push(serde_json::from_str(&row.payload).map_err(|e| e.to_string())?);
-    }
-
-    let snapshots: std::collections::HashMap<&str, &str> = wire
-        .occurrence_snapshots
-        .iter()
-        .filter(|row| !row.hash.is_empty())
-        .map(|row| (row.hash.as_str(), row.payload.as_str()))
-        .collect();
-
-    let mut occurrences = Vec::with_capacity(wire.automation_occurrences.len());
-    for row in sorted_wire_rows(&wire.automation_occurrences) {
-        if let Ok(occ) = serde_json::from_str::<AutomationOccurrence>(&row.payload) {
-            occurrences.push(occ);
-        } else {
-            let mut value: Value =
-                serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
-            if value.get("snapshot").is_none()
-                && !row.snapshot_hash.is_empty()
-                && let Some(snap_payload) = snapshots.get(row.snapshot_hash.as_str())
-            {
-                value["snapshot"] =
-                    serde_json::from_str(snap_payload).map_err(|e| e.to_string())?;
-            }
-            crate::domain::normalize_legacy_stage_value(&mut value);
-            occurrences.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
-        }
-    }
-
     let mut runs = Vec::with_capacity(wire.runs.len());
     let mut lazy_bodies = Vec::new();
     for row in sorted_wire_rows(&wire.runs) {
@@ -1376,7 +994,7 @@ pub fn store_from_bootstrap_wire(
         }
         runs.push(run);
     }
-    loader.runs(runs, automations, occurrences)?;
+    loader.runs(runs)?;
     let mut store = loader.finish();
     store.resolve_loaded_planning_links(&planning_markers);
     for run_id in lazy_bodies {
@@ -1448,11 +1066,6 @@ pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
         "max_concurrent_runs",
         defaults.max_concurrent_runs(),
     )?));
-    loader.set_metadata(MetadataDelta::MaxConcurrentAutomations(parse_meta_or(
-        &meta,
-        "max_concurrent_automations",
-        defaults.max_concurrent_automations(),
-    )?));
     loader.set_metadata(MetadataDelta::ResearchConfig(parse_meta_or(
         &meta,
         "research_config",
@@ -1477,11 +1090,6 @@ pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
         &meta,
         "last_active_project",
         defaults.last_active_project(),
-    )?));
-    loader.set_metadata(MetadataDelta::AutomationSchemaVersion(parse_meta_or(
-        &meta,
-        "automation_schema_version",
-        defaults.automation_schema_version(),
     )?));
     loader.set_metadata(MetadataDelta::PublishingConfig(parse_meta_or(
         &meta,
@@ -1587,49 +1195,6 @@ pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
     }
     loader.policies(policies)?;
 
-    let mut automations = Vec::new();
-    for row in sorted_payloads(bootstrap, "automations")? {
-        let payload = row
-            .get("payload")
-            .and_then(Value::as_str)
-            .ok_or("remote automations row is missing payload")?;
-        automations.push(serde_json::from_str(payload).map_err(|e| e.to_string())?);
-    }
-
-    let mut snapshots = std::collections::HashMap::new();
-    if let Some(rows) = bootstrap.get("occurrence_snapshots").and_then(Value::as_array) {
-        for row in rows {
-            if let (Some(hash), Some(payload)) = (
-                row.get("hash").and_then(Value::as_str),
-                row.get("payload").and_then(Value::as_str),
-            ) {
-                snapshots.insert(hash, payload);
-            }
-        }
-    }
-
-    let mut occurrences = Vec::new();
-    for row in sorted_payloads(bootstrap, "automation_occurrences")? {
-        let payload = row
-            .get("payload")
-            .and_then(Value::as_str)
-            .ok_or("remote automation_occurrences row is missing payload")?;
-        if let Ok(occ) = serde_json::from_str::<AutomationOccurrence>(payload) {
-            occurrences.push(occ);
-        } else {
-            let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
-            if value.get("snapshot").is_none()
-                && let Some(snap_hash) = row.get("snapshot_hash").and_then(Value::as_str)
-                && let Some(snap_payload) = snapshots.get(snap_hash)
-            {
-                value["snapshot"] =
-                    serde_json::from_str(snap_payload).map_err(|e| e.to_string())?;
-            }
-            crate::domain::normalize_legacy_stage_value(&mut value);
-            occurrences.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
-        }
-    }
-
     let mut runs = Vec::new();
     let mut lazy_bodies = Vec::new();
     for row in sorted_payloads(bootstrap, "runs")? {
@@ -1648,13 +1213,190 @@ pub fn store_from_bootstrap_json(bootstrap: &Value) -> Result<Store, String> {
         }
         runs.push(run);
     }
-    loader.runs(runs, automations, occurrences)?;
+    loader.runs(runs)?;
     let mut store = loader.finish();
     store.resolve_loaded_planning_links(&planning_markers);
     for run_id in lazy_bodies {
         store.mark_lazy_body(run_id);
     }
     Ok(store)
+}
+
+/// Legacy removed entities no longer belong to the domain model. Bootstrap
+/// and warm-snapshot payloads from an older release may still mention removed
+/// project containers, rows or columns; strip them before hydration so they
+/// never reach the live store.
+pub fn sanitize_removed_entities(payload: &mut Value) {
+    if payload.get("store").is_some() {
+        if let Some(store) = payload.get_mut("store") {
+            sanitize_removed_tables(store);
+        }
+        return;
+    }
+    sanitize_removed_tables(payload);
+    if let Some(rows) = payload.get_mut("meta").and_then(Value::as_array_mut) {
+        rows.retain(|row| {
+            !row.get("key")
+                .and_then(Value::as_str)
+                .is_some_and(is_removed_meta_key)
+        });
+    }
+}
+
+fn is_removed_meta_key(key: &str) -> bool {
+    matches!(
+        key,
+        "automations"
+            | "automation_occurrences"
+            | "occurrence_snapshots"
+            | "automation_schema_version"
+            | "max_concurrent_automations"
+    )
+}
+
+fn sanitize_removed_tables(root: &mut Value) {
+    let Some(object) = root.as_object_mut() else {
+        return;
+    };
+    for table in [
+        "automations",
+        "automation_occurrences",
+        "occurrence_snapshots",
+    ] {
+        object.remove(table);
+    }
+
+    let removed_projects = matching_ids(object.get("projects"), |entry| {
+        entry_string(entry, "kind").is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("automation") || kind.eq_ignore_ascii_case("automations")
+        })
+    });
+    retain_rows(object, "projects", |entry| {
+        entry_id(entry).is_none_or(|id| !removed_projects.contains(&id))
+    });
+
+    let removed_topics = matching_ids(object.get("topics"), |entry| {
+        entry_field(entry, "automation_id").is_some()
+            || entry_u64(entry, "project_id").is_some_and(|id| removed_projects.contains(&id))
+    });
+    retain_rows(object, "topics", |entry| {
+        entry_id(entry).is_none_or(|id| !removed_topics.contains(&id))
+    });
+    strip_rows(object, "topics", &["automation_id"]);
+
+    let removed_tasks = matching_ids(object.get("tasks"), |entry| {
+        entry_field(entry, "automation_id").is_some()
+            || entry_u64(entry, "project_id").is_some_and(|id| removed_projects.contains(&id))
+    });
+    retain_rows(object, "tasks", |entry| {
+        entry_id(entry).is_none_or(|id| !removed_tasks.contains(&id))
+    });
+    strip_rows(object, "tasks", &["automation_id"]);
+
+    retain_rows(object, "runs", |entry| {
+        !(entry_field(entry, "occurrence_id").is_some()
+            || entry_field(entry, "automation_occurrence_id").is_some()
+            || entry_u64(entry, "task_id").is_some_and(|id| removed_tasks.contains(&id))
+            || entry_u64(entry, "project_plan").is_some_and(|id| removed_projects.contains(&id)))
+    });
+    strip_rows(
+        object,
+        "runs",
+        &["occurrence_id", "automation_occurrence_id"],
+    );
+
+    retain_rows(object, "research_requests", |entry| {
+        !(entry_field(entry, "automation_id").is_some()
+            || entry_u64(entry, "project_id").is_some_and(|id| removed_projects.contains(&id))
+            || entry_u64(entry, "topic_id").is_some_and(|id| removed_topics.contains(&id)))
+    });
+    strip_rows(object, "research_requests", &["automation_id"]);
+
+    for table in ["publications", "notification_jobs"] {
+        retain_rows(object, table, |entry| {
+            !(entry_field(entry, "occurrence").is_some()
+                || entry_u64(entry, "topic").is_some_and(|id| removed_topics.contains(&id)))
+        });
+        strip_rows(object, table, &["occurrence"]);
+    }
+}
+
+fn matching_ids(
+    rows: Option<&Value>,
+    predicate: impl Fn(&Value) -> bool,
+) -> std::collections::BTreeSet<u64> {
+    rows.and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|entry| predicate(entry))
+                .filter_map(entry_id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn retain_rows(
+    object: &mut serde_json::Map<String, Value>,
+    table: &str,
+    predicate: impl Fn(&Value) -> bool,
+) {
+    if let Some(rows) = object.get_mut(table).and_then(Value::as_array_mut) {
+        rows.retain(|entry| predicate(entry));
+    }
+}
+
+fn strip_rows(object: &mut serde_json::Map<String, Value>, table: &str, fields: &[&str]) {
+    if let Some(rows) = object.get_mut(table).and_then(Value::as_array_mut) {
+        for entry in rows {
+            strip_entry_fields(entry, fields);
+        }
+    }
+}
+
+/// Read a row-level field, falling back to the JSON payload used by the
+/// bootstrap projection. Missing and null values both return `None`.
+fn entry_field(entry: &Value, field: &str) -> Option<Value> {
+    if let Some(value) = entry.get(field) {
+        if !value.is_null() {
+            return Some(value.clone());
+        }
+    }
+    let payload: Value = serde_json::from_str(entry.get("payload")?.as_str()?).ok()?;
+    let value = payload.get(field)?;
+    (!value.is_null()).then(|| value.clone())
+}
+
+fn entry_id(entry: &Value) -> Option<u64> {
+    entry_field(entry, "id")?.as_u64()
+}
+
+fn entry_u64(entry: &Value, field: &str) -> Option<u64> {
+    entry_field(entry, field)?.as_u64()
+}
+
+fn entry_string(entry: &Value, field: &str) -> Option<String> {
+    entry_field(entry, field)?.as_str().map(str::to_owned)
+}
+
+fn strip_entry_fields(entry: &mut Value, fields: &[&str]) {
+    let Some(object) = entry.as_object_mut() else {
+        return;
+    };
+    for field in fields {
+        object.remove(*field);
+    }
+    let Some(payload) = object.get("payload").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(mut payload_value) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    if let Some(payload_object) = payload_value.as_object_mut() {
+        for field in fields {
+            payload_object.remove(*field);
+        }
+        object.insert("payload".into(), Value::String(payload_value.to_string()));
+    }
 }
 
 pub fn store_from_remote_bootstrap(
@@ -1738,7 +1480,6 @@ pub fn store_from_remote_bootstrap(
             "topic_id",
             "stage",
             "archived",
-            "automation_id",
             "payload",
         ],
         bootstrap.get("tasks"),
@@ -1749,47 +1490,11 @@ pub fn store_from_remote_bootstrap(
         bootstrap.get("policies"),
     )?;
     insert(
-        "automations",
-        &[
-            "position",
-            "id",
-            "project_id",
-            "status",
-            "updated_at",
-            "payload",
-        ],
-        bootstrap.get("automations"),
-    )?;
-    insert(
-        "occurrence_snapshots",
-        &["hash", "payload", "refs"],
-        bootstrap.get("occurrence_snapshots"),
-    )?;
-    insert(
-        "automation_occurrences",
-        &[
-            "position",
-            "id",
-            "automation_id",
-            "status",
-            "unread",
-            "activity_utc",
-            "activity_rank",
-            "activity_seq",
-            "reference_time",
-            "trigger_key",
-            "snapshot_hash",
-            "payload",
-        ],
-        bootstrap.get("automation_occurrences"),
-    )?;
-    insert(
         "runs",
         &[
             "position",
             "id",
             "task_id",
-            "occurrence_id",
             "status",
             "research_kind",
             "has_body",
@@ -1854,43 +1559,6 @@ impl CommitSink for SqliteV4 {
             Err(error) => Err(format!("{error:?}")),
         }
     }
-}
-
-fn page_sql(query: &PageQuery) -> String {
-    let select = "SELECT id,automation_id,status,unread,activity_utc,activity_rank,activity_seq,reference_time,payload FROM automation_occurrences";
-    let order = "ORDER BY activity_utc DESC, activity_rank DESC, id DESC";
-    match (query.automation.is_some(), query.cursor.is_some()) {
-        (false, false) => format!("{select} WHERE activity_seq<=?1 {order} LIMIT ?2"),
-        (false, true) => format!(
-            "{select} WHERE activity_seq<=?1 AND (activity_utc,activity_rank,id) < (?2,?3,?4) {order} LIMIT ?5"
-        ),
-        (true, false) => {
-            format!("{select} WHERE automation_id=?1 AND activity_seq<=?2 {order} LIMIT ?3")
-        }
-        (true, true) => format!(
-            "{select} WHERE automation_id=?1 AND activity_seq<=?2 AND (activity_utc,activity_rank,id) < (?3,?4,?5) {order} LIMIT ?6"
-        ),
-    }
-}
-
-fn page_values(
-    query: &PageQuery,
-    watermark: u64,
-    limit: usize,
-) -> Result<Vec<Box<dyn ToSql>>, String> {
-    let cursor = query.cursor.as_ref();
-    let mut values: Vec<Box<dyn ToSql>> = Vec::new();
-    if let Some(automation) = query.automation {
-        values.push(Box::new(sql_i64(automation, "automation filter")?));
-    }
-    values.push(Box::new(sql_i64(watermark, "watermark")?));
-    if let Some(cursor) = cursor {
-        values.push(Box::new(cursor.activity_utc));
-        values.push(Box::new(cursor.activity_rank as i64));
-        values.push(Box::new(sql_i64(cursor.id, "cursor id")?));
-    }
-    values.push(Box::new(sql_i64(limit as u64, "limit")?));
-    Ok(values)
 }
 
 fn configure_connection(connection: &Connection) -> Result<(), String> {
@@ -2000,7 +1668,7 @@ fn upsert_payload(
     transaction: &rusqlite::Transaction<'_>,
     payload: &EntityPayload,
     root: &Path,
-    activity_seq: i64,
+    _activity_seq: i64,
 ) -> Result<(), String> {
     match payload {
         EntityPayload::Task(task) => upsert_task(transaction, task),
@@ -2011,10 +1679,6 @@ fn upsert_payload(
         }
         EntityPayload::Policy(policy) => upsert_policy(transaction, policy),
         EntityPayload::Run(run) => upsert_run(transaction, run, root),
-        EntityPayload::Automation(automation) => upsert_automation(transaction, automation, root),
-        EntityPayload::Occurrence(occurrence) => {
-            upsert_occurrence(transaction, occurrence, activity_seq)
-        }
     }
 }
 
@@ -2024,9 +1688,9 @@ fn upsert_task(transaction: &rusqlite::Transaction<'_>, task: &Task) -> Result<(
     let position = position_for(transaction, "tasks", "id", id)?;
     transaction
         .execute(
-            "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
-             ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,topic_id=excluded.topic_id,stage=excluded.stage,archived=excluded.archived,automation_id=excluded.automation_id,payload=excluded.payload",
+            "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,payload) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7) \
+             ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,topic_id=excluded.topic_id,stage=excluded.stage,archived=excluded.archived,payload=excluded.payload",
             params![
                 position,
                 id,
@@ -2034,7 +1698,6 @@ fn upsert_task(transaction: &rusqlite::Transaction<'_>, task: &Task) -> Result<(
                 sql_opt_i64(task.topic_id, "task topic id")?,
                 task.stage.key(),
                 task.archived as i64,
-                sql_opt_i64(task.automation_id, "task automation id")?,
                 value.to_string(),
             ],
         )
@@ -2051,10 +1714,7 @@ fn upsert_project(
     transform_entity_paths(&mut value, WorkTable::Projects, root, true)?;
     let id = sql_i64(project.id, "project id")?;
     let position = position_for(transaction, "projects", "id", id)?;
-    let kind = match project.kind {
-        ProjectKind::User => "user",
-        ProjectKind::Automation => "automation",
-    };
+    let kind = "user";
     transaction
         .execute(
             "INSERT INTO projects(position,id,kind,payload) VALUES(?1,?2,?3,?4) \
@@ -2082,32 +1742,6 @@ fn upsert_policy(
     Ok(())
 }
 
-fn upsert_automation(
-    transaction: &rusqlite::Transaction<'_>,
-    automation: &AutomationDefinition,
-    root: &Path,
-) -> Result<(), String> {
-    let mut value = serde_json::to_value(automation).map_err(|error| error.to_string())?;
-    transform_entity_paths(&mut value, WorkTable::Automations, root, true)?;
-    let id = sql_i64(automation.id, "automation id")?;
-    let position = position_for(transaction, "automations", "id", id)?;
-    transaction
-        .execute(
-            "INSERT INTO automations(position,id,project_id,status,updated_at,payload) VALUES(?1,?2,?3,?4,?5,?6) \
-             ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status=excluded.status,updated_at=excluded.updated_at,payload=excluded.payload",
-            params![
-                position,
-                id,
-                sql_i64(automation.project_id, "automation project id")?,
-                automation.status.label(),
-                automation.updated_at,
-                value.to_string(),
-            ],
-        )
-        .map_err(|error| format!("cannot write automation {}: {error}", automation.id))?;
-    Ok(())
-}
-
 fn upsert_run(
     transaction: &rusqlite::Transaction<'_>,
     run: &AgentRun,
@@ -2125,14 +1759,13 @@ fn upsert_run(
     let kind = run.research_kind.map(|kind| kind.label());
     transaction
         .execute(
-            "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
-             ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,occurrence_id=excluded.occurrence_id,status=excluded.status,research_kind=excluded.research_kind,has_body=excluded.has_body,body_bytes=excluded.body_bytes,payload=excluded.payload",
+            "INSERT INTO runs(position,id,task_id,status,research_kind,has_body,body_bytes,payload) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
+             ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,status=excluded.status,research_kind=excluded.research_kind,has_body=excluded.has_body,body_bytes=excluded.body_bytes,payload=excluded.payload",
             params![
                 position,
                 id,
                 sql_i64(run.task_id, "run task id")?,
-                sql_opt_i64(run.automation_occurrence_id, "run occurrence id")?,
                 run.status.as_str(),
                 kind,
                 (!output.is_empty()) as i64,
@@ -2154,81 +1787,6 @@ fn upsert_run(
             )
             .map_err(|error| format!("cannot write run body {}: {error}", run.id))?;
     }
-    Ok(())
-}
-
-fn upsert_occurrence(
-    transaction: &rusqlite::Transaction<'_>,
-    occurrence: &AutomationOccurrence,
-    activity_seq: i64,
-) -> Result<(), String> {
-    let mut value = serde_json::to_value(occurrence).map_err(|error| error.to_string())?;
-    let snapshot = value
-        .as_object_mut()
-        .and_then(|object| object.remove("snapshot"))
-        .ok_or_else(|| format!("occurrence {} has no snapshot", occurrence.id))?;
-    let snapshot_json = snapshot.to_string();
-    let snapshot_hash = canonical_hash(&snapshot)?;
-    let occurrence_id = sql_i64(occurrence.id, "occurrence id")?;
-    let old_hash: Option<String> = transaction
-        .query_row(
-            "SELECT snapshot_hash FROM automation_occurrences WHERE id=?1",
-            [occurrence_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    if old_hash.as_deref() != Some(snapshot_hash.as_str()) {
-        if let Some(old_hash) = old_hash.as_deref() {
-            decrement_snapshot(transaction, old_hash)?;
-        }
-        transaction
-            .execute(
-                "INSERT INTO occurrence_snapshots(hash,payload,refs) VALUES(?1,?2,1) \
-                 ON CONFLICT(hash) DO UPDATE SET refs=refs+1",
-                params![snapshot_hash, snapshot_json],
-            )
-            .map_err(|error| format!("cannot write snapshot: {error}"))?;
-    }
-    let activity = occurrence_activity(occurrence);
-    let position = position_for(transaction, "automation_occurrences", "id", occurrence_id)?;
-    transaction
-        .execute(
-            "INSERT INTO automation_occurrences(position,id,automation_id,status,unread,activity_utc,activity_rank,activity_seq,reference_time,trigger_key,snapshot_hash,payload) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
-             ON CONFLICT(id) DO UPDATE SET automation_id=excluded.automation_id,status=excluded.status,unread=excluded.unread,activity_utc=excluded.activity_utc,activity_rank=excluded.activity_rank,activity_seq=excluded.activity_seq,reference_time=excluded.reference_time,trigger_key=excluded.trigger_key,snapshot_hash=excluded.snapshot_hash,payload=excluded.payload",
-            params![
-                position,
-                occurrence_id,
-                sql_i64(occurrence.automation_id, "occurrence automation id")?,
-                occurrence.status.label(),
-                occurrence.unread as i64,
-                activity.utc,
-                activity.kind as i64,
-                activity_seq,
-                occurrence.reference_time,
-                occurrence.trigger_key.as_str(),
-                snapshot_hash,
-                value.to_string(),
-            ],
-        )
-        .map_err(|error| format!("cannot write occurrence {}: {error}", occurrence.id))?;
-    Ok(())
-}
-
-fn decrement_snapshot(transaction: &rusqlite::Transaction<'_>, hash: &str) -> Result<(), String> {
-    transaction
-        .execute(
-            "UPDATE occurrence_snapshots SET refs=refs-1 WHERE hash=?1",
-            [hash],
-        )
-        .map_err(|error| error.to_string())?;
-    transaction
-        .execute(
-            "DELETE FROM occurrence_snapshots WHERE hash=?1 AND refs<=0",
-            [hash],
-        )
-        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -2265,34 +1823,6 @@ fn delete_entity(transaction: &rusqlite::Transaction<'_>, key: &EntityKey) -> Re
         EntityKey::Policy(stage) => {
             transaction
                 .execute("DELETE FROM policies WHERE stage=?1", [*stage as i64])
-                .map_err(|error| error.to_string())?;
-        }
-        EntityKey::Automation(id) => {
-            transaction
-                .execute(
-                    "DELETE FROM automations WHERE id=?1",
-                    [sql_i64(*id, "automation id")?],
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        EntityKey::Occurrence(id) => {
-            let occurrence_id = sql_i64(*id, "occurrence id")?;
-            let hash: Option<String> = transaction
-                .query_row(
-                    "SELECT snapshot_hash FROM automation_occurrences WHERE id=?1",
-                    [occurrence_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?;
-            if let Some(hash) = hash.as_deref() {
-                decrement_snapshot(transaction, hash)?;
-            }
-            transaction
-                .execute(
-                    "DELETE FROM automation_occurrences WHERE id=?1",
-                    [occurrence_id],
-                )
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -2390,9 +1920,7 @@ pub fn metadata_value(delta: &MetadataDelta) -> Result<Value, String> {
         MetadataDelta::LiquidGlass(value) => serde_json::to_value(value),
         MetadataDelta::InterfaceLanguage(value) => serde_json::to_value(value),
         MetadataDelta::LastActiveProject(value) => serde_json::to_value(value),
-        MetadataDelta::AutomationSchemaVersion(value) => serde_json::to_value(value),
         MetadataDelta::MaxConcurrentRuns(value) => serde_json::to_value(value),
-        MetadataDelta::MaxConcurrentAutomations(value) => serde_json::to_value(value),
         MetadataDelta::ResearchConfig(value) => serde_json::to_value(value),
         MetadataDelta::ModelProfiles(value) => serde_json::to_value(value),
         MetadataDelta::ActiveModelProfile(value) => serde_json::to_value(value),
@@ -2432,10 +1960,6 @@ fn seed_metadata(connection: &Connection, store: &Store) -> Result<(), String> {
             serde_json::to_value(store.max_concurrent_runs()),
         ),
         (
-            "max_concurrent_automations",
-            serde_json::to_value(store.max_concurrent_automations()),
-        ),
-        (
             "research_config",
             serde_json::to_value(&store.research_config()),
         ),
@@ -2449,14 +1973,7 @@ fn seed_metadata(connection: &Connection, store: &Store) -> Result<(), String> {
             "last_active_project",
             serde_json::to_value(store.last_active_project()),
         ),
-        (
-            "automation_schema_version",
-            serde_json::to_value(store.automation_schema_version()),
-        ),
-        (
-            "execution_state_version",
-            serde_json::to_value(3u64),
-        ),
+        ("execution_state_version", serde_json::to_value(3u64)),
         (
             "report_publishing",
             serde_json::to_value(&store.report_publishing()),
@@ -2519,105 +2036,6 @@ fn parse_meta_or<T: DeserializeOwned>(
     }
 }
 
-fn load_rows<T: DeserializeOwned>(
-    connection: &Connection,
-    table: &str,
-    root: &Path,
-    work_table: WorkTable,
-) -> Result<Vec<T>, String> {
-    let mut statement = connection
-        .prepare(&format!("SELECT payload FROM {table} ORDER BY position"))
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?;
-    let mut values = Vec::new();
-    for row in rows {
-        let payload = row.map_err(|error| error.to_string())?;
-        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        transform_entity_paths(&mut value, work_table, root, false)?;
-        crate::domain::normalize_legacy_stage_value(&mut value);
-        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
-    }
-    Ok(values)
-}
-
-fn load_policies(connection: &Connection) -> Result<Vec<StagePolicy>, String> {
-    let mut statement = connection
-        .prepare("SELECT payload FROM policies ORDER BY position")
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?;
-    let mut values = Vec::new();
-    for row in rows {
-        let payload = row.map_err(|error| error.to_string())?;
-        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        crate::domain::normalize_legacy_stage_value(&mut value);
-        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
-    }
-    Ok(values)
-}
-
-fn load_runs(
-    connection: &Connection,
-    root: &Path,
-    include_bodies: bool,
-) -> Result<(Vec<AgentRun>, Vec<u64>), String> {
-    let mut statement = connection
-        .prepare(if include_bodies {
-            "SELECT r.payload,r.has_body,b.body FROM runs r LEFT JOIN run_bodies b ON b.run_id=r.id ORDER BY r.position"
-        } else {
-            "SELECT r.payload,r.has_body,NULL FROM runs r ORDER BY r.position"
-        })
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)? != 0,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut values = Vec::new();
-    let mut lazy_bodies = Vec::new();
-    for row in rows {
-        let (payload, has_body, body) = row.map_err(|error| error.to_string())?;
-        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-        value["output"] = Value::String(body.unwrap_or_default());
-        transform_entity_paths(&mut value, WorkTable::Runs, root, false)?;
-        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
-        if !include_bodies && has_body {
-            lazy_bodies.push(id);
-        }
-    }
-    Ok((values, lazy_bodies))
-}
-
-fn load_occurrences(connection: &Connection) -> Result<Vec<AutomationOccurrence>, String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT o.payload,s.payload FROM automation_occurrences o JOIN occurrence_snapshots s ON s.hash=o.snapshot_hash ORDER BY o.position",
-        )
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut values = Vec::new();
-    for row in rows {
-        let (payload, snapshot) = row.map_err(|error| error.to_string())?;
-        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-        value["snapshot"] = serde_json::from_str(&snapshot).map_err(|error| error.to_string())?;
-        crate::domain::normalize_legacy_stage_value(&mut value);
-        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
-    }
-    Ok(values)
-}
-
 pub fn transform_entity_paths(
     value: &mut Value,
     table: WorkTable,
@@ -2627,7 +2045,6 @@ pub fn transform_entity_paths(
     let key = match table {
         WorkTable::Projects => "projects",
         WorkTable::Runs => "runs",
-        WorkTable::Automations => "automations",
         _ => return Ok(()),
     };
     let mut wrapper = json!({ key: [value.clone()] });
@@ -2712,35 +2129,81 @@ fn sql_opt_i64(value: Option<u64>, label: &str) -> Result<Option<i64>, String> {
     value.map(|value| sql_i64(value, label)).transpose()
 }
 
-fn count_on(
+fn load_rows<T: DeserializeOwned>(
     connection: &Connection,
-    automation: Option<u64>,
-    unread_only: bool,
-) -> Result<(usize, usize), String> {
-    let (sql, values): (&str, Vec<Box<dyn ToSql>>) = match (automation, unread_only) {
-        (Some(automation), false) => (
-            "SELECT COUNT(*) FROM automation_occurrences WHERE automation_id=?1",
-            vec![Box::new(sql_i64(automation, "automation filter")?)],
-        ),
-        (Some(automation), true) => (
-            "SELECT COUNT(*) FROM automation_occurrences WHERE automation_id=?1 AND unread=1",
-            vec![Box::new(sql_i64(automation, "automation filter")?)],
-        ),
-        (None, false) => ("SELECT COUNT(*) FROM automation_occurrences", Vec::new()),
-        (None, true) => (
-            "SELECT COUNT(*) FROM automation_occurrences WHERE unread=1",
-            Vec::new(),
-        ),
-    };
-    let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-    let value = statement
-        .query_row(
-            params_from_iter(values.iter().map(|value| value.as_ref())),
-            |row| row.get::<_, i64>(0),
-        )
+    table: &str,
+    root: &Path,
+    work_table: WorkTable,
+) -> Result<Vec<T>, String> {
+    let mut statement = connection
+        .prepare(&format!("SELECT payload FROM {table} ORDER BY position"))
         .map_err(|error| error.to_string())?;
-    let vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep) as usize;
-    Ok((value as usize, vm_steps))
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    let mut values = Vec::new();
+    for row in rows {
+        let payload = row.map_err(|error| error.to_string())?;
+        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+        transform_entity_paths(&mut value, work_table, root, false)?;
+        crate::domain::normalize_legacy_stage_value(&mut value);
+        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
+    }
+    Ok(values)
+}
+
+fn load_policies(connection: &Connection) -> Result<Vec<StagePolicy>, String> {
+    let mut statement = connection
+        .prepare("SELECT payload FROM policies ORDER BY position")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    let mut values = Vec::new();
+    for row in rows {
+        let payload = row.map_err(|error| error.to_string())?;
+        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+        crate::domain::normalize_legacy_stage_value(&mut value);
+        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
+    }
+    Ok(values)
+}
+
+fn load_runs(
+    connection: &Connection,
+    root: &Path,
+    include_bodies: bool,
+) -> Result<(Vec<AgentRun>, Vec<u64>), String> {
+    let mut statement = connection
+        .prepare(if include_bodies {
+            "SELECT r.payload,r.has_body,b.body FROM runs r LEFT JOIN run_bodies b ON b.run_id=r.id ORDER BY r.position"
+        } else {
+            "SELECT r.payload,r.has_body,NULL FROM runs r ORDER BY r.position"
+        })
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut values = Vec::new();
+    let mut lazy_bodies = Vec::new();
+    for row in rows {
+        let (payload, has_body, body) = row.map_err(|error| error.to_string())?;
+        let mut value: Value = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+        let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+        value["output"] = Value::String(body.unwrap_or_default());
+        transform_entity_paths(&mut value, WorkTable::Runs, root, false)?;
+        values.push(serde_json::from_value(value).map_err(|error| error.to_string())?);
+        if !include_bodies && has_body {
+            lazy_bodies.push(id);
+        }
+    }
+    Ok((values, lazy_bodies))
 }
 
 // ---------------------------------------------------------------------------
@@ -2909,6 +2372,162 @@ fn migrate_inner(
     Ok(MigrationOutcome::Migrated { backup })
 }
 
+fn migrate_v4_schema_to_current(
+    connection: &mut Connection,
+    path: &Path,
+    root: &Path,
+) -> Result<(), String> {
+    let backup = unique_sibling(path, "before-schema-v5", "sqlite3");
+    vacuum_backup(path, &backup)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("cannot begin schema-v5 migration: {error}"))?;
+    let removed_projects: std::collections::BTreeSet<u64> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT id FROM projects WHERE kind='automation' \
+                 OR json_extract(payload,'$.kind')='automation'",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?;
+        let mut ids = std::collections::BTreeSet::new();
+        for row in rows {
+            let id = row.map_err(|error| error.to_string())?;
+            ids.insert(u64::try_from(id).map_err(|_| "invalid project id".to_string())?);
+        }
+        ids
+    };
+    transaction
+        .execute_batch(
+            "DELETE FROM run_bodies WHERE run_id IN (\
+                 SELECT id FROM runs WHERE occurrence_id IS NOT NULL OR task_id IN (\
+                     SELECT id FROM tasks WHERE automation_id IS NOT NULL OR project_id IN (\
+                         SELECT id FROM projects WHERE kind='automation' \
+                         OR json_extract(payload,'$.kind')='automation'\
+                     )\
+                 )\
+             );\
+             DELETE FROM runs WHERE occurrence_id IS NOT NULL OR task_id IN (\
+                 SELECT id FROM tasks WHERE automation_id IS NOT NULL OR project_id IN (\
+                     SELECT id FROM projects WHERE kind='automation' \
+                     OR json_extract(payload,'$.kind')='automation'\
+                 )\
+             );\
+             DELETE FROM tasks WHERE automation_id IS NOT NULL OR project_id IN (\
+                 SELECT id FROM projects WHERE kind='automation' \
+                 OR json_extract(payload,'$.kind')='automation'\
+             );\
+             DELETE FROM projects WHERE kind='automation' \
+                 OR json_extract(payload,'$.kind')='automation';\
+             DELETE FROM run_bodies WHERE run_id NOT IN (SELECT id FROM runs);\
+             DROP INDEX IF EXISTS idx_runs_occurrence;\
+             ALTER TABLE tasks DROP COLUMN automation_id;\
+             ALTER TABLE runs DROP COLUMN occurrence_id;\
+             DROP TABLE IF EXISTS automations;\
+             DROP TABLE IF EXISTS automation_occurrences;\
+             DROP TABLE IF EXISTS occurrence_snapshots;",
+        )
+        .map_err(|error| format!("cannot clean schema-v4 rows: {error}"))?;
+
+    let mut removed_topic_ids = std::collections::BTreeSet::new();
+    let mut meta_rows: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare("SELECT key,payload FROM meta")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut values = Vec::new();
+        for row in rows {
+            values.push(row.map_err(|error| error.to_string())?);
+        }
+        values
+    };
+    // Topic ownership must be known before requests, publications and jobs are
+    // filtered against the removed topic ids.
+    meta_rows.sort_by_key(|(key, _)| key != "topics");
+    for (key, payload) in meta_rows {
+        if matches!(
+            key.as_str(),
+            "automation_schema_version" | "max_concurrent_automations"
+        ) || key == "automations"
+            || key == "automation_occurrences"
+        {
+            transaction
+                .execute("DELETE FROM meta WHERE key=?1", params![key])
+                .map_err(|error| error.to_string())?;
+            continue;
+        }
+        if !matches!(
+            key.as_str(),
+            "topics" | "research_requests" | "publications" | "notification_jobs"
+        ) {
+            continue;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
+        let Some(items) = value.as_array_mut() else {
+            continue;
+        };
+        items.retain(|item| {
+            let project = item.get("project_id").and_then(Value::as_u64);
+            let topic = item.get("topic").and_then(Value::as_u64);
+            let topic_id = item.get("id").and_then(Value::as_u64);
+            let owned = match key.as_str() {
+                "topics" => {
+                    let removed = item
+                        .get("automation_id")
+                        .is_some_and(|value| !value.is_null())
+                        || project.is_some_and(|id| removed_projects.contains(&id));
+                    if removed && let Some(id) = topic_id {
+                        removed_topic_ids.insert(id);
+                    }
+                    removed
+                }
+                "research_requests" => {
+                    item.get("automation_id")
+                        .is_some_and(|value| !value.is_null())
+                        || project.is_some_and(|id| removed_projects.contains(&id))
+                        || topic.is_some_and(|id| removed_topic_ids.contains(&id))
+                }
+                "publications" => topic.is_some_and(|id| removed_topic_ids.contains(&id)),
+                _ => {
+                    item.get("occurrence").is_some_and(|value| !value.is_null())
+                        || topic.is_some_and(|id| removed_topic_ids.contains(&id))
+                }
+            };
+            !owned
+        });
+        transaction
+            .execute(
+                "UPDATE meta SET payload=?1 WHERE key=?2",
+                params![value.to_string(), key],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| format!("cannot set schema version: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot commit schema-v5 migration: {error}"))?;
+    let verification = SqliteV4 {
+        connection: Connection::open(path)
+            .map_err(|error| format!("cannot open migrated database: {error}"))?,
+        root: root.to_path_buf(),
+        incarnation: 0,
+        body_reads: Cell::new(0),
+    };
+    configure_connection(&verification.connection)?;
+    verification.load_store()?;
+    Ok(())
+}
+
 fn checkpoint_original(path: &Path) -> Result<(), String> {
     let connection = Connection::open(path)
         .map_err(|error| format!("cannot open source for checkpoint: {error}"))?;
@@ -2954,31 +2573,6 @@ fn validate_store(store: &Store) -> Result<(), String> {
     for run in store.runs() {
         if !ids.insert(run.id) {
             return Err(format!("duplicate run id {} before migration", run.id));
-        }
-    }
-    let mut ids = HashSet::new();
-    for automation in store.automations() {
-        if !ids.insert(automation.id) {
-            return Err(format!(
-                "duplicate automation id {} before migration",
-                automation.id
-            ));
-        }
-    }
-    let mut ids = HashSet::new();
-    let mut triggers = HashSet::new();
-    for occurrence in store.all_occurrences() {
-        if !ids.insert(occurrence.id) {
-            return Err(format!(
-                "duplicate occurrence id {} before migration",
-                occurrence.id
-            ));
-        }
-        if !triggers.insert((occurrence.automation_id, occurrence.trigger_key.clone())) {
-            return Err(format!(
-                "duplicate trigger key {} for automation {} before migration",
-                occurrence.trigger_key, occurrence.automation_id
-            ));
         }
     }
     Ok(())
@@ -3094,9 +2688,7 @@ fn fsync_dir(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automation::{AutomationMaterial, AutomationShape};
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
-    use crate::persistence_journal::ChangeJournal;
+    use crate::domain::{Stage, Store};
     use crate::research::Source;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3105,7 +2697,7 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "t14-v4-{name}-{}-{}",
+            "t14-v5-{name}-{}-{}",
             std::process::id(),
             TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -3114,9 +2706,8 @@ mod tests {
         root
     }
 
-    fn make_run(id: u64, task: u64, occurrence: Option<u64>, body: &str) -> AgentRun {
+    fn make_run(id: u64, task: u64, body: &str) -> AgentRun {
         AgentRun {
-            automation_occurrence_id: occurrence,
             planning_owner: None,
             deadline_at: None,
             auto_retry_attempt: 0,
@@ -3150,7 +2741,7 @@ mod tests {
         }
     }
 
-    fn fixture_store(root: &Path) -> Store {
+    fn ordinary_fixture(root: &Path) -> Store {
         let mut store = Store::mock();
         let project_directory = root.join("project");
         fs::create_dir_all(&project_directory).unwrap();
@@ -3158,1742 +2749,168 @@ mod tests {
             project_directory.to_string_lossy().into_owned();
         store.set_default_model("qa/model".into());
         store.research_config_mut().models = std::array::from_fn(|_| "qa/model".into());
-        let schedule = Schedule {
-            spec: ScheduleSpec::Interval { minutes: 10 },
-            timezone: "UTC".into(),
-        };
         let body = "Representative report body. ".repeat(80);
-
-        let quick_template = crate::automation_execution::build_quick_template(
-            "Check one changed public value and cite its source.",
-            "One short answer with a source.",
-        )
-        .unwrap();
-        let quick = store
-            .create_automation_draft(
+        let goal = store
+            .create_research_goal(
+                "Ordinary research".into(),
+                "Preserve ordinary research across storage changes.".into(),
                 1,
-                AutomationShape::Quick,
-                "Quick fixture".into(),
-                "Check one changed public value and cite its source.".into(),
-                "One short answer with a source.".into(),
-                schedule.clone(),
-                Default::default(),
-                Some(quick_template),
-                1_000,
             )
             .unwrap();
-        store.approve_and_enable(quick, Vec::new(), 1_000).unwrap();
-        let mut materialized = store
-            .request_manual_occurrence(quick, "quick-manual-1", 1_100)
+        let step = store
+            .create_task("Collect", 1, Stage::Done, Some(goal))
             .unwrap();
-        let goal = materialized.research_goal_id.unwrap();
-        let mut run_ids = Vec::new();
-        for task in store.research_children(goal) {
-            let run = make_run(
-                store.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1,
-                task,
-                Some(materialized.id),
-                &body,
-            );
-            run_ids.push(run.id);
-            store.push_run(run);
-        }
-        materialized.run_ids = run_ids.clone();
-        materialized.final_run_id = run_ids.last().copied();
-        materialized.retry_requested_at = Some(1_200);
-        materialized.unread = true;
-        materialized.snapshot.materials.push(AutomationMaterial {
-            task_id: goal,
-            name: "brief.pdf".into(),
-            signature: "a".repeat(64),
-        });
-        let materialized_id = materialized.id;
-        *store.occurrence_mut(materialized_id).unwrap() = materialized;
-
-        let research_template = crate::automation_execution::build_template(
-            "Track one recurring public change and cite sources.",
-            "A report with sources and evidence gaps.",
-        )
-        .unwrap();
-        let research = store
-            .create_automation_draft(
-                1,
-                AutomationShape::Research,
-                "Research fixture".into(),
-                "Track one recurring public change and cite sources.".into(),
-                "A report with sources and evidence gaps.".into(),
-                schedule,
-                Default::default(),
-                Some(research_template),
-                1_300,
-            )
-            .unwrap();
+        store.push_run(make_run(1, step, &body));
         store
-            .approve_and_enable(research, Vec::new(), 1_300)
-            .unwrap();
-        store.automation_mut(research).unwrap().cursor = Some(1_900);
-        let mut materialized = store
-            .request_manual_occurrence(research, "research-manual-1", 1_400)
-            .unwrap();
-        let goal = materialized.research_goal_id.unwrap();
-        let mut run_ids = Vec::new();
-        for task in store.research_children(goal) {
-            let run = make_run(
-                store.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1,
-                task,
-                Some(materialized.id),
-                &body,
-            );
-            run_ids.push(run.id);
-            store.push_run(run);
-        }
-        materialized.run_ids = run_ids.clone();
-        materialized.final_run_id = run_ids.last().copied();
-        materialized.unread = false;
-        let materialized_id = materialized.id;
-        *store.occurrence_mut(materialized_id).unwrap() = materialized;
-
-        let planning_id = store.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1;
-        let mut planning = make_run(planning_id, goal, None, "planning output");
-        planning.status = "Succeeded".into();
-        planning.planning_owner = Some(PlanningOwner {
-            request_id: 1,
-            revision: 2,
-            automation_id: Some(research),
-        });
-        planning.input_signature = "[\"plan-signature\"]".into();
-        store.push_run(planning);
-
-        let mut stale = store.runs().last().unwrap().clone();
-        stale.id += 1_000;
-        stale.input_signature = "[\"stale-before-move\"]".into();
-        stale.output = "stale report".into();
-        store.push_run(stale);
-
-        store.push_request(ResearchRequest {
-            id: 1,
-            project_id: 1,
-            topic_id: None,
-            automation_id: Some(research),
-            expected_result: Some("A report with sources and evidence gaps.".into()),
-            revision: 2,
-            provisional_topic_name: None,
-            input: "Track one recurring public change and cite sources.".into(),
-            submitted_at: "2026-11-08T00:00:00Z".into(),
-            planning_run_id: Some(planning_id),
-            goal_ids: vec![goal],
-            brief: None,
-            understanding_required: false,
-            understanding: None,
-            understanding_confirmed: false,
-            understanding_feedback: String::new(),
-            understanding_source_signature: String::new(),
-            understanding_turns: Vec::new(),
-            understanding_draft: String::new(),
-            attachments: Vec::new(),
-        });
-        let next_id = store
-            .runs()
-            .iter()
-            .map(|run| run.id)
-            .max()
-            .unwrap_or(store.next_id())
-            .max(store.next_id())
-            + 1;
-        store.set_next_id(next_id);
-        store
-    }
-
-    fn add_plain_occurrences(store: &mut Store, count: usize) {
-        let template = store.all_occurrences()[0].clone();
-        for index in 0..count {
-            let id = store.next_occurrence_id().unwrap();
-            let mut occurrence = template.clone();
-            occurrence.id = id;
-            occurrence.automation_id = template.automation_id;
-            occurrence.trigger_key = format!("manual:plain-{id}");
-            occurrence.status = crate::automation::OccurrenceStatus::Succeeded;
-            occurrence.unread = false;
-            occurrence.reference_time = 2_000 + index as i64;
-            occurrence.scheduled_for = Some(2_000 + index as i64);
-            occurrence.requested_at = Some(2_000 + index as i64);
-            occurrence.actual_started_at = Some(2_000 + index as i64);
-            occurrence.retry_requested_at = None;
-            occurrence.research_goal_id = None;
-            occurrence.research_goal_ids.clear();
-            occurrence.run_ids.clear();
-            occurrence.final_run_id = None;
-            store
-                .record_occurrence_without_research(occurrence)
-                .unwrap();
-        }
     }
 
     #[test]
-    fn seeded_v4_round_trips_and_uses_indexes() {
+    fn ordinary_store_round_trips_with_lazy_body() {
         let root = temp_root("roundtrip");
-        let store = fixture_store(&root);
+        let store = ordinary_fixture(&root);
         let path = root.join("workspace.sqlite3");
         let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
         assert_eq!(database.load_store().unwrap(), store);
-        assert_eq!(
-            database
-                .connection
-                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
-                .unwrap()
-                .to_lowercase(),
-            "wal"
-        );
-        assert_eq!(
-            database
-                .connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            4
-        );
-        let snapshot_count: i64 = database
-            .connection
-            .query_row("SELECT COUNT(*) FROM occurrence_snapshots", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert!(snapshot_count >= 1);
-        let body_count: i64 = database
-            .connection
-            .query_row("SELECT COUNT(*) FROM run_bodies", [], |row| row.get(0))
-            .unwrap();
-        assert!(body_count > 0);
-    }
-
-    #[test]
-    fn nonzero_run_floor_survives_v4_seed_reopen_and_incremental_metadata() {
-        let root = temp_root("run-floor");
-        let mut store = fixture_store(&root);
-        store.set_run_id_floor(50_001);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        assert_eq!(database.load_store().unwrap().run_id_floor(), 50_001);
-        drop(database);
-
-        let reopened = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(reopened.load_store().unwrap().run_id_floor(), 50_001);
-        drop(reopened);
-
-        let mut database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage_with_metadata(
-                Vec::new(),
-                vec![MetadataDelta::RunIdFloor(50_002)],
-                Vec::new(),
-            )
-            .unwrap();
-        assert_eq!(
-            database.commit_group(&group).unwrap(),
-            CommitOutcome::Committed { generation: 1 }
-        );
-        drop(database);
-        let reopened = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(reopened.load_store().unwrap().run_id_floor(), 50_002);
-        drop(reopened);
-
-        let database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        database
-            .connection
-            .execute("DELETE FROM meta WHERE key='run_id_floor'", [])
-            .unwrap();
-        // Missing field in an older v4 database means no reservation floor.
-        assert_eq!(database.load_store().unwrap().run_id_floor(), 0);
-    }
-
-    #[test]
-    fn liquid_glass_survives_seed_incremental_write_and_defaults_off_when_missing() {
-        let root = temp_root("liquid-glass");
-        let mut store = fixture_store(&root);
-        store.set_liquid_glass(true);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        assert!(database.load_store().unwrap().liquid_glass());
-        drop(database);
-        let mut database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert!(database.load_store().unwrap().liquid_glass());
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage_with_metadata(
-                Vec::new(),
-                vec![MetadataDelta::LiquidGlass(false)],
-                Vec::new(),
-            )
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        drop(database);
-        let database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert!(!database.load_store().unwrap().liquid_glass());
-        database
-            .connection
-            .execute("DELETE FROM meta WHERE key='liquid_glass'", [])
-            .unwrap();
-        assert!(!database.load_store().unwrap().liquid_glass());
-        database
-            .connection
-            .execute(
-                "INSERT INTO meta(key,payload) VALUES('liquid_glass','42')",
-                [],
-            )
-            .unwrap();
-        assert!(database.load_store().is_err());
-    }
-
-    #[test]
-    fn interface_language_survives_seed_and_incremental_write_and_defaults_to_english() {
-        let root = temp_root("interface-language");
-        let mut store = fixture_store(&root);
-        store.set_interface_language(crate::i18n::InterfaceLanguage::SimplifiedChinese);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        assert_eq!(
-            database.load_store().unwrap().interface_language(),
-            crate::i18n::InterfaceLanguage::SimplifiedChinese
-        );
-        drop(database);
-        let mut database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage_with_metadata(
-                Vec::new(),
-                vec![MetadataDelta::InterfaceLanguage(
-                    crate::i18n::InterfaceLanguage::English,
-                )],
-                Vec::new(),
-            )
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        drop(database);
-        let database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(
-            database.load_store().unwrap().interface_language(),
-            crate::i18n::InterfaceLanguage::English
-        );
-        database
-            .connection
-            .execute("DELETE FROM meta WHERE key='interface_language'", [])
-            .unwrap();
-        assert_eq!(
-            database.load_store().unwrap().interface_language(),
-            crate::i18n::InterfaceLanguage::English
-        );
-    }
-
-    #[test]
-    fn commit_writes_only_changed_rows_and_persists_receipt() {
-        let root = temp_root("commit");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let mut changed = store.task(1).unwrap().clone();
-        changed.title = "changed through v4".into();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage_with_effects(
-                vec![EntityChange::Upsert(EntityPayload::Task(changed.clone()))],
-                vec![9],
-            )
-            .unwrap();
-        let before = database.connection.total_changes();
-        let outcome = database.commit_group(&group).unwrap();
-        let after = database.connection.total_changes();
-        assert_eq!(outcome, CommitOutcome::Committed { generation: 1 });
-        assert!(
-            after - before <= 4,
-            "only the task row and receipt may change, got {} changes",
-            after - before
-        );
-        assert_eq!(database.durable_generation().unwrap(), 1);
-        assert_eq!(database.receipt(1).unwrap(), Some(vec![9]));
-        drop(database);
-        let reopened = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(
-            reopened.load_store().unwrap().task(1).unwrap().title,
-            changed.title
-        );
-    }
-
-    #[test]
-    fn commit_faults_are_atomic_and_uncertain_commit_is_idempotent() {
-        let root = temp_root("fault");
-        let store = fixture_store(&root);
-        let _path = root.join("workspace.sqlite3");
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let mut changed = store.task(1).unwrap().clone();
-        changed.title = "faulted title".into();
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(changed))])
-            .unwrap();
-
-        for fault in [Fault::MidGroup, Fault::BeforeCommit] {
-            let fault_path = root.join(format!("{fault:?}.sqlite3"));
-            let mut database =
-                SqliteV4::create_seeded(&fault_path, &root, INCARNATION, &store).unwrap();
-            assert!(database.commit_group_with_fault(&group, fault).is_err());
-            assert_eq!(database.load_store().unwrap(), store);
-            assert_eq!(database.durable_generation().unwrap(), 0);
-            let commits: i64 = database
-                .connection
-                .query_row("SELECT COUNT(*) FROM commits", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(commits, 0);
-        }
-
-        let after_path = root.join("after.sqlite3");
-        let mut database =
-            SqliteV4::create_seeded(&after_path, &root, INCARNATION, &store).unwrap();
-        assert!(
-            database
-                .commit_group_with_fault(&group, Fault::AfterCommit)
-                .is_err()
-        );
-        assert_eq!(database.durable_generation().unwrap(), 1);
-        let applied = database.load_store().unwrap();
-        assert_eq!(applied.task(1).unwrap().title, "faulted title");
-        assert_eq!(
-            database.commit_group(&group).unwrap(),
-            CommitOutcome::AlreadyDurable {
-                generation: 1,
-                effects: Vec::new()
-            }
-        );
-        let mut different = applied.task(1).unwrap().clone();
-        different.title = "different payload".into();
-        let mut other_journal = ChangeJournal::new(INCARNATION);
-        let conflicting = other_journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(different))])
-            .unwrap();
-        assert_eq!(
-            database.commit_group(&conflicting).unwrap_err(),
-            CommitError::IntentConflict { generation: 1 }
-        );
-        assert_eq!(
-            database.load_store().unwrap().task(1).unwrap().title,
-            "faulted title"
-        );
-    }
-
-    #[test]
-    fn two_handles_cannot_both_commit_the_same_generation() {
-        let root = temp_root("two-handles");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let mut first = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        let mut second = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let mut changed = store.task(1).unwrap().clone();
-        changed.title = "first writer".into();
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(changed))])
-            .unwrap();
-        first.commit_group(&group).unwrap();
-        assert_eq!(
-            second.commit_group(&group).unwrap(),
-            CommitOutcome::AlreadyDurable {
-                generation: 1,
-                effects: Vec::new()
-            }
-        );
-        let mut different = store.task(1).unwrap().clone();
-        different.title = "second writer".into();
-        let mut other = ChangeJournal::new(INCARNATION);
-        let conflict = other
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(different))])
-            .unwrap();
-        assert_eq!(
-            second.commit_group(&conflict).unwrap_err(),
-            CommitError::IntentConflict { generation: 1 }
-        );
-        assert_eq!(
-            first.load_store().unwrap().task(1).unwrap().title,
-            "first writer"
-        );
-    }
-
-    #[test]
-    fn open_preflight_creates_nothing_and_rejects_foreign_databases() {
-        let root = temp_root("preflight");
-        let path = root.join("missing.sqlite3");
-        let before = file_names(&root);
-        assert!(SqliteV4::open(&path, &root, INCARNATION).is_err());
-        assert!(!path.exists());
-        assert_eq!(file_names(&root), before);
-
-        let store = fixture_store(&root);
-        let good = root.join("good.sqlite3");
-        let db = SqliteV4::create_seeded(&good, &root, INCARNATION, &store).unwrap();
-        db.checkpoint().unwrap();
-        drop(db);
-        assert_eq!(
-            SqliteV4::open(&good, &root, INCARNATION)
-                .unwrap()
-                .connection
-                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
-                .unwrap()
-                .to_lowercase(),
-            "wal"
-        );
-
-        let future = root.join("future.sqlite3");
-        fs::copy(&good, &future).unwrap();
-        set_user_version(&future, 99);
-        let hash = file_hash(&future);
-        let files = file_names(&root);
-        assert!(SqliteV4::open(&future, &root, INCARNATION).is_err());
-        assert_eq!(file_hash(&future), hash);
-        assert_eq!(file_names(&root), files);
-
-        let wrong = root.join("wrong.sqlite3");
-        fs::copy(&good, &wrong).unwrap();
-        let hash = file_hash(&wrong);
-        let files = file_names(&root);
-        assert!(SqliteV4::open(&wrong, &root, INCARNATION + 1).is_err());
-        assert_eq!(file_hash(&wrong), hash);
-        assert_eq!(file_names(&root), files);
-    }
-
-    #[test]
-    fn page_uses_activity_index_cursor_and_lazy_bodies() {
-        let root = temp_root("page");
-        let mut store = fixture_store(&root);
-        add_plain_occurrences(&mut store, 30);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let page = database
-            .page(&PageQuery {
-                automation: None,
-                cursor: None,
-                watermark: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert!(matches!(page.contract, PageContract::Stable { .. }));
-        let mut expected: Vec<_> = store.all_occurrences().iter().collect();
-        expected
-            .sort_by(|left, right| crate::automation_activity::compare_newest_first(left, right));
-        let expected_ids: Vec<u64> = expected.iter().take(10).map(|value| value.id).collect();
-        assert_eq!(
-            page.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            expected_ids
-        );
-        assert_eq!(page.metrics.run_rows, 0);
-        assert_eq!(page.metrics.body_reads, 0);
-        let plan = database
-            .page_plan(&PageQuery {
-                automation: None,
-                cursor: None,
-                watermark: None,
-                limit: 10,
-            })
-            .unwrap();
-        assert!(plan.contains("idx_occ"), "unexpected plan: {plan}");
-        let run = store
-            .runs()
-            .iter()
-            .find(|run| !run.output.is_empty())
-            .unwrap()
-            .clone();
-        assert!(
-            database
-                .body(run.id)
-                .unwrap()
-                .unwrap()
-                .contains("Representative")
-        );
-        assert_eq!(database.body_reads.get(), 1);
-    }
-
-    #[test]
-    fn lazy_load_keeps_body_presence_without_reading_history_bodies() {
-        let root = temp_root("lazy-presence");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let run = store
-            .runs()
-            .iter()
-            .find(|run| {
-                !run.output.is_empty()
-                    && store
-                        .task(run.task_id)
-                        .is_some_and(|task| task.research.is_some())
-            })
-            .expect("fixture research run with body")
-            .clone();
         let lazy = database.load_store_lazy().unwrap();
-        assert_eq!(database.body_reads.get(), 0, "startup must not read bodies");
-        assert!(lazy.run_body_is_lazy(run.id));
-        assert!(
-            lazy.runs()
-                .iter()
-                .find(|value| value.id == run.id)
-                .is_some_and(|value| value.output.is_empty())
-        );
-        assert!(
-            lazy.research_result(run.task_id).is_none(),
-            "empty unloaded content must not be returned as a report"
-        );
-        assert!(
-            database
-                .body(run.id)
-                .unwrap()
-                .unwrap()
-                .contains("Representative")
-        );
-    }
-
-    #[test]
-    fn storage_projection_compacts_terminal_non_advise_prompts() {
-        let root = temp_root("prompt-projection");
-        let mut store = Store::mock();
-        store.clear_runs();
-
-        let mut analyze = make_run(1, 1, None, "analysis body");
-        analyze.research_kind = Some(ResearchKind::Analyze);
-        analyze.prompt = "full analyze prompt".into();
-        let advise = make_run(2, 1, None, "report body");
-
-        store.push_run(analyze);
-        store.push_run(advise);
-
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let loaded = database.load_store().unwrap();
-        let analyze = loaded.runs().iter().find(|run| run.id == 1).unwrap();
-        assert_eq!(analyze.prompt, "");
-        assert_eq!(analyze.output, "analysis body");
-        let advise = loaded.runs().iter().find(|run| run.id == 2).unwrap();
-        assert_eq!(advise.prompt, "prompt");
-        assert_eq!(advise.output, "report body");
-    }
-
-    #[test]
-    fn reopened_multistep_lazy_bodies_keep_status_and_avoid_empty_content() {
-        let root = temp_root("lazy-multistep");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let mut lazy = database.load_store_lazy().unwrap();
-        let occurrence = lazy
-            .all_occurrences()
-            .iter()
-            .find(|occurrence| {
-                occurrence.run_ids.len() > 1 && !occurrence.research_goal_ids.is_empty()
-            })
-            .cloned()
-            .expect("multi-step fixture occurrence");
-        let goal = occurrence.research_goal_ids[0];
-        let steps = lazy.research_children(goal);
-        assert!(steps.len() > 1);
-        let mut lazy_steps = 0;
-        for step in &steps {
-            for run in lazy.runs().iter().filter(|run| run.task_id == *step) {
-                if lazy.run_body_is_lazy(run.id) {
-                    lazy_steps += 1;
-                    assert!(
-                        lazy.research_result(*step).is_none(),
-                        "lazy body must never be returned as empty report content"
-                    );
-                }
-            }
-        }
-        assert!(lazy_steps >= steps.len(), "every step body remains lazy");
-        let body_run = lazy
-            .runs()
-            .iter()
-            .find(|run| lazy.run_body_is_lazy(run.id))
-            .map(|run| (run.id, run.task_id))
-            .expect("lazy run");
-        let body = database.body(body_run.0).unwrap().unwrap();
-        assert!(lazy.hydrate_run_body(body_run.0, body));
-        assert!(!lazy.run_body_is_lazy(body_run.0));
-        assert!(
-            !lazy
-                .runs()
-                .iter()
-                .find(|run| run.id == body_run.0)
-                .unwrap()
-                .output
-                .is_empty()
-        );
-        // A later non-Simulated attempt is authoritative even before its body.
-        let next_id = lazy.runs().iter().map(|run| run.id).max().unwrap_or(0) + 1;
-        let mut failed = make_run(next_id, body_run.1, Some(occurrence.id), "later");
-        failed.status = "Failed".into();
-        lazy.push_run(failed);
-        assert!(lazy.research_result(body_run.1).is_none());
-    }
-
-    #[test]
-    fn pagination_invalidates_on_retry_or_insert_and_restarts() {
-        let root = temp_root("pagination");
-        let mut store = fixture_store(&root);
-        add_plain_occurrences(&mut store, 20);
-        let path = root.join("workspace.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let first = database
-            .page(&PageQuery {
-                automation: None,
-                cursor: None,
-                watermark: None,
-                limit: 5,
-            })
-            .unwrap();
-        let watermark = match first.contract {
-            PageContract::Stable { watermark } => watermark,
-            other => panic!("expected stable first page, got {other:?}"),
-        };
-        assert!(first.next.is_some());
-        let unseen = store
-            .all_occurrences()
-            .iter()
-            .find(|occurrence| !first.rows.iter().any(|row| row.id == occurrence.id))
-            .unwrap()
-            .clone();
-        let mut retried = unseen.clone();
-        retried.retry_requested_at = Some(9_000);
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Occurrence(
-                retried,
-            ))])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        let second = database
-            .page(&PageQuery {
-                automation: None,
-                cursor: first.next.clone(),
-                watermark: Some(watermark),
-                limit: 5,
-            })
-            .unwrap();
-        assert_eq!(
-            second.contract,
-            PageContract::Invalidated {
-                watermark,
-                latest: 1
-            }
-        );
-        assert!(second.rows.is_empty());
-        let restarted = database
-            .page(&PageQuery {
-                automation: None,
-                cursor: None,
-                watermark: None,
-                limit: 5,
-            })
-            .unwrap();
-        assert_eq!(restarted.rows[0].id, unseen.id);
-        assert_eq!(
-            restarted
-                .rows
-                .iter()
-                .filter(|row| row.id == unseen.id)
-                .count(),
-            1
-        );
-
-        let mut inserted = unseen.clone();
-        inserted.id = store.next_occurrence_id().unwrap();
-        inserted.trigger_key = format!("manual:inserted-{}", inserted.id);
-        inserted.retry_requested_at = None;
-        inserted.reference_time = 9_500;
-        inserted.requested_at = Some(9_500);
-        inserted.actual_started_at = Some(9_500);
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Occurrence(
-                inserted,
-            ))])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        let third = database
-            .page(&PageQuery {
-                automation: None,
-                cursor: restarted.next.clone(),
-                watermark: match restarted.contract {
-                    PageContract::Stable { watermark } => Some(watermark),
-                    _ => None,
-                },
-                limit: 5,
-            })
-            .unwrap();
-        assert!(matches!(third.contract, PageContract::Invalidated { .. }));
-    }
-
-    #[test]
-    fn cursor_occurrence_and_run_link_commit_atomically() {
-        let root = temp_root("atomic");
-        let store = fixture_store(&root);
-        let automation = store.automations()[0].id;
-        let occurrence = store.all_occurrences()[0].clone();
-        let new_run_id = store.runs().iter().map(|run| run.id).max().unwrap() + 500;
-        let mut run = store.runs()[0].clone();
-        run.id = new_run_id;
-        run.automation_occurrence_id = Some(occurrence.id);
-        run.output = "new linked body".into();
-        let mut definition = store.automation(automation).unwrap().clone();
-        definition.cursor = Some(8_888);
-        let mut period = occurrence.clone();
-        period.run_ids.push(new_run_id);
-        period.final_run_id = Some(new_run_id);
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![
-                EntityChange::Upsert(EntityPayload::Automation(definition)),
-                EntityChange::Upsert(EntityPayload::Occurrence(period)),
-                EntityChange::Upsert(EntityPayload::Run(run)),
-            ])
-            .unwrap();
-        let fault_path = root.join("atomic-fault.sqlite3");
-        let mut faulted = SqliteV4::create_seeded(&fault_path, &root, INCARNATION, &store).unwrap();
-        assert!(
-            faulted
-                .commit_group_with_fault(&group, Fault::BeforeCommit)
-                .is_err()
-        );
-        assert_eq!(faulted.load_store().unwrap(), store);
-        assert_eq!(faulted.durable_generation().unwrap(), 0);
-
-        let path = root.join("atomic.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        database.commit_group(&group).unwrap();
-        let loaded = database.load_store().unwrap();
-        assert_eq!(loaded.automation(automation).unwrap().cursor, Some(8_888));
-        let linked = loaded.occurrence(occurrence.id).unwrap();
-        assert!(linked.run_ids.contains(&new_run_id));
-        assert_eq!(linked.final_run_id, Some(new_run_id));
-        assert_eq!(
-            loaded
-                .runs()
-                .iter()
-                .find(|run| run.id == new_run_id)
-                .unwrap()
-                .output,
-            "new linked body"
-        );
-    }
-
-    #[test]
-    fn wal_safe_backup_includes_committed_wal_content() {
-        let root = temp_root("wal-backup");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let mut changed = store.task(1).unwrap().clone();
-        changed.title = "wal-backed title".into();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(changed))])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        let expected = database.load_store().unwrap();
-        drop(database);
-        let backup = root.join("wal-backup.sqlite3");
-        backup_v4_verified(&path, &backup, &root, INCARNATION).unwrap();
-        let restored = SqliteV4::open(&backup, &root, INCARNATION)
-            .unwrap()
-            .load_store()
-            .unwrap();
-        assert_eq!(restored, expected);
-    }
-
-    fn add_plain_occurrences_for(store: &mut Store, count: usize, automation: u64, prefix: &str) {
-        let template = store.all_occurrences()[0].clone();
-        let start = store
-            .all_occurrences()
-            .iter()
-            .map(|occurrence| occurrence.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        for index in 0..count {
-            let id = start + index as u64;
-            let mut occurrence = template.clone();
-            occurrence.id = id;
-            occurrence.automation_id = automation;
-            occurrence.trigger_key = format!("{prefix}-{id}");
-            occurrence.status = crate::automation::OccurrenceStatus::Succeeded;
-            occurrence.unread = false;
-            occurrence.reference_time = 20_000 + index as i64;
-            occurrence.scheduled_for = Some(20_000 + index as i64);
-            occurrence.requested_at = Some(20_000 + index as i64);
-            occurrence.actual_started_at = Some(20_000 + index as i64);
-            occurrence.retry_requested_at = None;
-            occurrence.research_goal_id = None;
-            occurrence.research_goal_ids.clear();
-            occurrence.run_ids.clear();
-            occurrence.final_run_id = None;
-            store.push_occurrence(occurrence);
-        }
-        store.set_next_id(store.next_id().max(start + count as u64));
-    }
-
-    #[test]
-    fn deep_page_at_43200_periods_is_index_bounded() {
-        let root = temp_root("deep-page");
-        let mut store = fixture_store(&root);
-        let other = store.automations()[0].id;
-        let target = store.automations()[1].id;
-        add_plain_occurrences_for(&mut store, 43_188, other, "manual:other");
-        add_plain_occurrences_for(&mut store, 10, target, "manual:target");
-        assert_eq!(store.all_occurrences().len(), 43_200);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let count: i64 = database
-            .connection
-            .query_row("SELECT COUNT(*) FROM automation_occurrences", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, 43_200);
-        let (utc, rank, id): (i64, i64, i64) = database
-            .connection
-            .query_row(
-                "SELECT activity_utc,activity_rank,id FROM automation_occurrences ORDER BY activity_utc DESC,activity_rank DESC,id DESC LIMIT 1 OFFSET 30000",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        let deep = PageQuery {
-            automation: None,
-            cursor: Some(ActivityCursor {
-                activity_utc: utc,
-                activity_rank: rank as u8,
-                id: id as u64,
-            }),
-            watermark: Some(0),
-            limit: 20,
-        };
-        let page = database.page(&deep).unwrap();
-        assert_eq!(page.rows.len(), 20);
-        assert!(
-            page.metrics.fullscan_steps <= 100,
-            "deep page walked {} rows; plan {}",
-            page.metrics.fullscan_steps,
-            database.page_plan(&deep).unwrap()
-        );
-        let plan = database.page_plan(&deep).unwrap();
-        assert!(plan.contains("idx_occ_activity"), "plan: {plan}");
-        assert!(
-            plan.contains("SEARCH"),
-            "deep cursor must seek, not scan: {plan}"
-        );
-
-        let target_count: i64 = database
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM automation_occurrences WHERE automation_id=?1",
-                [target as i64],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(target_count, 11, "fixture occurrence plus ten target rows");
-        let (utc, rank, id): (i64, i64, i64) = database
-            .connection
-            .query_row(
-                "SELECT activity_utc,activity_rank,id FROM automation_occurrences WHERE automation_id=?1 ORDER BY activity_utc DESC,activity_rank DESC,id DESC LIMIT 1 OFFSET 5",
-                [target as i64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        let rare = PageQuery {
-            automation: Some(target),
-            cursor: Some(ActivityCursor {
-                activity_utc: utc,
-                activity_rank: rank as u8,
-                id: id as u64,
-            }),
-            watermark: Some(0),
-            limit: 5,
-        };
-        let rare_page = database.page(&rare).unwrap();
-        assert_eq!(rare_page.rows.len(), 5);
-        assert!(rare_page.rows.iter().all(|row| row.automation_id == target));
-        assert!(rare_page.metrics.fullscan_steps <= 50);
-        assert!(rare_page.metrics.page_vm_steps <= 200);
-        let rare_plan = database.page_plan(&rare).unwrap();
-        assert!(
-            rare_plan.contains("idx_occ_auto_activity"),
-            "plan: {rare_plan}"
-        );
-        assert!(rare_plan.contains("SEARCH"), "plan: {rare_plan}");
-        // Counts are reported separately in the metrics; SQLite may optimize a
-        // COUNT(*) to fewer VM steps than the select, so equality is not assumed.
-        assert_eq!(page.metrics.occurrence_rows, 20);
-    }
-
-    #[test]
-    fn equal_time_ties_paginate_without_loss_or_duplicates() {
-        let root = temp_root("ties");
-        let mut store = fixture_store(&root);
-        add_plain_occurrences(&mut store, 8);
-        let ids: Vec<u64> = store
-            .all_occurrences()
-            .iter()
-            .map(|occurrence| occurrence.id)
-            .collect();
-        for id in ids {
-            let occurrence = store.occurrence_mut(id).unwrap();
-            occurrence.reference_time = 7_000;
-            occurrence.scheduled_for = Some(7_000);
-            occurrence.requested_at = Some(7_000);
-            occurrence.actual_started_at = Some(7_000);
-            occurrence.retry_requested_at = None;
-        }
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let mut expected: Vec<_> = store.all_occurrences().iter().collect();
-        expected
-            .sort_by(|left, right| crate::automation_activity::compare_newest_first(left, right));
-        let expected_ids: Vec<u64> = expected.iter().map(|value| value.id).collect();
-        let mut seen = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = database
-                .page(&PageQuery {
-                    automation: None,
-                    cursor,
-                    watermark: Some(0),
-                    limit: 3,
-                })
-                .unwrap();
-            assert!(matches!(page.contract, PageContract::Stable { .. }));
-            seen.extend(page.rows.iter().map(|row| row.id));
-            cursor = page.next.clone();
-            if cursor.is_none() {
-                break;
-            }
-        }
-        assert_eq!(seen, expected_ids);
-        let unique: HashSet<_> = seen.iter().copied().collect();
-        assert_eq!(unique.len(), seen.len());
-    }
-
-    #[test]
-    fn migration_preserves_state_and_backup_and_is_idempotent() {
-        let root = temp_root("migration");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        crate::sqlite_storage::save(&path, &root, &store).unwrap();
-        let before = fs::read(&path).unwrap();
-        let outcome = migrate_v3_to_v4(&path, &root, INCARNATION).unwrap();
-        let backup = match outcome {
-            MigrationOutcome::Migrated { backup } => backup,
-            other => panic!("expected migration, got {other:?}"),
-        };
-        assert_ne!(fs::read(&path).unwrap(), before);
-        let migrated = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(migrated.load_store().unwrap(), store);
-        assert_eq!(
-            crate::sqlite_storage::load(&backup, &root)
-                .unwrap()
-                .unwrap(),
-            store
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let integrity: String = Connection::open(&backup)
-            .unwrap()
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok");
-        assert_eq!(
-            migrate_v3_to_v4(&path, &root, INCARNATION).unwrap(),
-            MigrationOutcome::AlreadyCurrent
-        );
-    }
-
-    #[test]
-    fn legacy_stage_values_open_from_v4_rows() {
-        let root = temp_root("legacy-stage");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        let connection = Connection::open(&path).unwrap();
-        for table in ["tasks", "runs", "policies"] {
-            connection
-                .execute(
-                    &format!(
-                        "UPDATE {table} SET payload=replace(payload, '\"InProgress\"', '\"Planned\"')"
-                    ),
-                    [],
-                )
-                .unwrap();
-        }
-        drop(connection);
-        let loaded = database.load_store().unwrap();
-        assert!(loaded.tasks().iter().all(|task| matches!(
-            task.stage,
-            Stage::Backlog | Stage::InProgress | Stage::Review | Stage::Done | Stage::Cancelled
-        )));
-        assert!(loaded.runs().iter().all(|run| matches!(
-            run.stage,
-            Stage::Backlog | Stage::InProgress | Stage::Review | Stage::Done | Stage::Cancelled
-        )));
-        assert!(loaded.policies().iter().all(|policy| matches!(
-            policy.stage,
-            Stage::Backlog | Stage::InProgress | Stage::Review | Stage::Done | Stage::Cancelled
-        )));
-    }
-
-    #[test]
-    fn migration_requires_exclusive_lock_and_valid_current_identity() {
-        let root = temp_root("migration-lock");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        crate::sqlite_storage::save(&path, &root, &store).unwrap();
-        let before = fs::read(&path).unwrap();
-        {
-            let _lock = crate::persistence::Storage::new(path.clone())
-                .acquire_lock()
-                .unwrap();
-            assert!(migrate_v3_to_v4(&path, &root, INCARNATION).is_err());
-        }
-        assert_eq!(fs::read(&path).unwrap(), before);
-
-        let current = root.join("current.sqlite3");
-        SqliteV4::create_seeded(&current, &root, INCARNATION, &store).unwrap();
-        let hash = file_hash(&current);
-        assert!(migrate_v3_to_v4(&current, &root, INCARNATION + 1).is_err());
-        assert_eq!(file_hash(&current), hash);
-    }
-
-    #[test]
-    fn verified_backup_does_not_mutate_a_wal_source() {
-        let root = temp_root("wal-preserve");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
-        // Establish a checkpointed baseline, then make the new title WAL-only.
-        database.checkpoint().unwrap();
-        database
-            .connection
-            .pragma_update(None, "wal_autocheckpoint", 0)
-            .unwrap();
-        let mut changed = store.task(1).unwrap().clone();
-        changed.title = "wal source latest".into();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(changed))])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        // Keep the source connection open: closing the last connection may
-        // checkpoint and remove the WAL, which would make the central claim
-        // vacuous.
-        let wal = PathBuf::from(format!("{}-wal", path.display()));
-        assert!(wal.exists(), "source WAL was not created");
-        assert!(fs::metadata(&wal).unwrap().len() > 0, "source WAL is empty");
-        let main_before = file_hash(&path);
-        let wal_before = file_hash(&wal);
-
-        // The latest commit is only in WAL: an immutable main-file read must
-        // still see the old title.
-        let main_only = Connection::open_with_flags(
-            immutable_uri(&path),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .unwrap();
-        let payload: String = main_only
-            .query_row("SELECT payload FROM tasks WHERE id=1", [], |row| row.get(0))
-            .unwrap();
-        let main_task: Value = serde_json::from_str(&payload).unwrap();
-        assert_ne!(main_task["title"], "wal source latest");
-
-        let backup = root.join("preserve-backup.sqlite3");
-        backup_v4_verified(&path, &backup, &root, INCARNATION).unwrap();
-        assert_eq!(
-            file_hash(&path),
-            main_before,
-            "backup mutated the main file"
-        );
-        assert!(wal.exists(), "backup removed the source WAL");
-        assert_eq!(
-            file_hash(&wal),
-            wal_before,
-            "backup checkpointed the source WAL"
-        );
-        let restored = SqliteV4::open(&backup, &root, INCARNATION)
-            .unwrap()
-            .load_store()
-            .unwrap();
-        assert_eq!(restored.task(1).unwrap().title, "wal source latest");
-    }
-
-    #[test]
-    fn wal_migration_faults_preserve_source_and_latest_committed_state() {
-        let root = temp_root("wal-migration");
-        let store = fixture_store(&root);
-        let base = root.join("base.sqlite3");
-        crate::sqlite_storage::save(&base, &root, &store).unwrap();
-        for fault in [
-            MigrationFault::AfterBackup,
-            MigrationFault::AfterTemp,
-            MigrationFault::AfterCheckpoint,
-        ] {
-            let path = root.join(format!("wal-{fault:?}.sqlite3"));
-            fs::copy(&base, &path).unwrap();
-            let writer = Connection::open(&path).unwrap();
-            writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-            writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-            writer
-                .execute(
-                    "UPDATE tasks SET payload=json_set(payload,'$.title','wal latest title') WHERE json_extract(payload,'$.id')=1",
-                    [],
-                )
-                .unwrap();
-            let wal = PathBuf::from(format!("{}-wal", path.display()));
-            assert!(wal.exists() && fs::metadata(&wal).unwrap().len() > 0);
-            let main_before = file_hash(&path);
-            let wal_before = file_hash(&wal);
-            assert!(migrate_inner(&path, &root, INCARNATION, fault, false).is_err());
-            // Only the pre-backup failure is required to leave the source bytes
-            // untouched. Later stages may checkpoint the source after the
-            // verified backup; logical latest state remains authoritative.
-            if fault == MigrationFault::AfterBackup {
-                assert_eq!(file_hash(&path), main_before);
-                assert_eq!(file_hash(&wal), wal_before);
-            }
-            let latest = crate::sqlite_storage::load(&path, &root).unwrap().unwrap();
-            assert_eq!(latest.task(1).unwrap().title, "wal latest title");
-            let backups: Vec<_> = fs::read_dir(&root)
-                .unwrap()
-                .filter_map(|entry| {
-                    let path = entry.unwrap().path();
-                    path.file_name()
-                        .unwrap()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("before-schema-v4-"))
-                        .then_some(path)
-                })
-                .collect();
-            assert!(!backups.is_empty());
-            assert_eq!(
-                crate::sqlite_storage::load(&backups[0], &root)
-                    .unwrap()
-                    .unwrap()
-                    .task(1)
-                    .unwrap()
-                    .title,
-                "wal latest title"
-            );
-            drop(writer);
-        }
-    }
-
-    #[test]
-    fn successful_migration_moves_old_sidecars_without_replay() {
-        let root = temp_root("wal-sidecars");
-        let store = fixture_store(&root);
-        let path = root.join("workspace.sqlite3");
-        crate::sqlite_storage::save(&path, &root, &store).unwrap();
-        let writer = Connection::open(&path).unwrap();
-        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        writer
-            .execute(
-                "UPDATE tasks SET payload=json_set(payload,'$.title','v3 wal title') WHERE json_extract(payload,'$.id')=1",
-                [],
-            )
-            .unwrap();
-        let wal = PathBuf::from(format!("{}-wal", path.display()));
-        assert!(wal.exists());
-        migrate_v3_to_v4(&path, &root, INCARNATION).unwrap();
-        drop(writer);
-        // The checkpoint under the exclusive lock makes the old main file
-        // self-contained; any old sidecar is moved aside or truncated and must
-        // not be replayed into the new v4 database.
-        let mut database = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(
-            database.load_store().unwrap().task(1).unwrap().title,
-            "v3 wal title"
-        );
-        let mut changed = database.load_store().unwrap().task(1).unwrap().clone();
-        changed.title = "v4 after migration".into();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![EntityChange::Upsert(EntityPayload::Task(changed))])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        drop(database);
-        let reopened = SqliteV4::open(&path, &root, INCARNATION).unwrap();
-        assert_eq!(
-            reopened.load_store().unwrap().task(1).unwrap().title,
-            "v4 after migration"
-        );
-    }
-
-    #[test]
-    fn migration_faults_leave_original_and_reject_future_or_duplicates() {
-        let root = temp_root("migration-fault");
-        let store = fixture_store(&root);
-        let base = root.join("base.sqlite3");
-        crate::sqlite_storage::save(&base, &root, &store).unwrap();
-        for fault in [
-            MigrationFault::AfterBackup,
-            MigrationFault::AfterTemp,
-            MigrationFault::AfterCheckpoint,
-        ] {
-            let path = root.join(format!("{fault:?}.sqlite3"));
-            fs::copy(&base, &path).unwrap();
-            let before = fs::read(&path).unwrap();
-            assert!(migrate_inner(&path, &root, INCARNATION, fault, false).is_err());
-            assert_eq!(fs::read(&path).unwrap(), before);
-            assert_eq!(
-                crate::sqlite_storage::load(&path, &root).unwrap().unwrap(),
-                store
-            );
-        }
-        let future = root.join("future.sqlite3");
-        fs::copy(&base, &future).unwrap();
-        set_user_version(&future, 99);
-        let hash = file_hash(&future);
-        assert!(migrate_v3_to_v4(&future, &root, INCARNATION).is_err());
-        assert_eq!(file_hash(&future), hash);
-
-        let duplicate = root.join("duplicate.sqlite3");
-        let mut duplicate_store = store.clone();
-        let mut extra = duplicate_store.all_occurrences()[0].clone();
-        extra.id += 1_000;
-        extra.trigger_key = duplicate_store.all_occurrences()[0].trigger_key.clone();
-        duplicate_store.push_occurrence(extra);
-        crate::sqlite_storage::save(&duplicate, &root, &duplicate_store).unwrap();
-        let duplicate_hash = file_hash(&duplicate);
-        assert!(migrate_v3_to_v4(&duplicate, &root, INCARNATION).is_err());
-        assert_eq!(file_hash(&duplicate), duplicate_hash);
-    }
-
-    #[test]
-    fn relocation_codec_preserves_paths_and_stale_signatures() {
-        let root = temp_root("relocate");
-        let mut store = fixture_store(&root);
-        let project_directory = store.projects()[0].directory.clone();
-        let automation = store.automations()[0].id;
-        let signature = format!(
-            "[1,\"name\",\"brief\",\"scope\",null,\"{}\",null,null]",
-            project_directory
-        );
-        store.automation_mut(automation).unwrap().plan_binding = Some(AutomationPlanBinding {
-            request_id: 1,
-            revision: 1,
-            project_id: 1,
-            input_signature: signature,
-        });
-        let path = root.join("workspace.sqlite3");
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
+        assert!(lazy.runs()[0].output.is_empty());
+        assert!(lazy.run_body_is_lazy(1));
+        assert_eq!(database.body(1).unwrap().unwrap(), store.runs()[0].output);
         assert_eq!(database.load_store().unwrap(), store);
-        drop(database);
-        let moved = root.with_extension("moved");
-        fs::rename(&root, &moved).unwrap();
-        let relocated = SqliteV4::open(&moved.join("workspace.sqlite3"), &moved, INCARNATION)
-            .unwrap()
-            .load_store()
-            .unwrap();
-        assert!(Path::new(&relocated.projects()[0].directory).starts_with(&moved));
-        let binding = relocated
-            .automation(automation)
-            .unwrap()
-            .plan_binding
-            .clone()
-            .unwrap();
-        assert!(
-            binding
-                .input_signature
-                .contains(moved.to_string_lossy().as_ref())
-        );
-        let stale = relocated
-            .runs()
-            .iter()
-            .find(|run| run.input_signature == "[\"stale-before-move\"]");
-        assert!(stale.is_some());
-    }
-
-    fn set_user_version(path: &Path, version: i64) {
-        let connection = Connection::open(path).unwrap();
-        connection
-            .pragma_update(None, "user_version", version)
-            .unwrap();
-        let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, i64>(0)
-        });
-    }
-
-    fn file_hash(path: &Path) -> String {
-        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
-    }
-
-    fn file_names(root: &Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn planning_link_meta_rows_never_regress_attempts() {
-        let root = temp_root("planning-link-meta");
+    fn version_four_database_with_removed_data_migrates_cleanly() {
+        let root = temp_root("migration");
+        let store = ordinary_fixture(&root);
         let path = root.join("workspace.sqlite3");
-        let mut database =
-            SqliteV4::create_seeded(&path, &root, INCARNATION, &Store::empty()).unwrap();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let newer = journal
-            .stage(vec![EntityChange::PlanRequestMapping {
-                request_id: 1,
-                revision: 1,
-                run_id: 20,
-            }])
+        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &store).unwrap();
+        database.checkpoint().unwrap();
+        drop(database);
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE tasks ADD COLUMN automation_id INTEGER;\
+                 ALTER TABLE runs ADD COLUMN occurrence_id INTEGER;\
+                 CREATE INDEX idx_runs_occurrence ON runs(occurrence_id);\
+                 CREATE TABLE automations (position INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE,project_id INTEGER NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,payload TEXT NOT NULL);\
+                 CREATE TABLE occurrence_snapshots (hash TEXT PRIMARY KEY,payload TEXT NOT NULL,refs INTEGER NOT NULL);\
+                 CREATE TABLE automation_occurrences (position INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE,automation_id INTEGER NOT NULL,status TEXT NOT NULL,unread INTEGER NOT NULL,activity_utc INTEGER NOT NULL,activity_rank INTEGER NOT NULL,activity_seq INTEGER NOT NULL,reference_time INTEGER NOT NULL,trigger_key TEXT NOT NULL,snapshot_hash TEXT NOT NULL,payload TEXT NOT NULL);\
+                 PRAGMA user_version=4;",
+            )
             .unwrap();
-        assert!(matches!(
-            database.commit_group(&newer).unwrap(),
-            CommitOutcome::Committed { .. }
-        ));
-        let older = journal
-            .stage(vec![EntityChange::PlanRequestMapping {
-                request_id: 1,
-                revision: 1,
-                run_id: 10,
-            }])
+        connection
+            .execute(
+                "INSERT INTO projects(position,id,kind,payload) VALUES(999,9009,'automation',?1)",
+                params![
+                    json!({
+                        "id": 9009, "name": "Automations", "key": "AUTO9009",
+                        "directory": root.join("automations").display().to_string(),
+                        "research_brief": "", "kind": "automation"
+                    })
+                    .to_string()
+                ],
+            )
             .unwrap();
-        assert!(matches!(
-            database.commit_group(&older).unwrap(),
-            CommitOutcome::Committed { .. }
-        ));
-        let payload: String = database
+        connection
+            .execute(
+                "INSERT INTO tasks(position,id,project_id,topic_id,stage,archived,automation_id,payload) \
+                 VALUES(999,9009,9009,NULL,'Backlog',0,5,?1)",
+                params![json!({
+                    "id": 9009, "created_at": "", "title": "Removed", "description": "",
+                    "project_id": 9009, "topic_id": null, "approved_plan": null,
+                    "stage": "Backlog", "labels": [], "due_date": "", "parent_id": null,
+                    "comments": [], "activity": [], "archived": false,
+                    "attachments": [], "research": null
+                })
+                .to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO runs(position,id,task_id,occurrence_id,status,research_kind,has_body,body_bytes,payload) \
+                 VALUES(999,9009,9009,5,'Succeeded','advise',1,7,?1)",
+                params![make_run(9009, 9009, "removed").storage_value().unwrap().to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO run_bodies(run_id,body) VALUES(9,'removed')",
+                [],
+            )
+            .unwrap();
+        let mut topics: Value = connection
+            .query_row("SELECT payload FROM meta WHERE key='topics'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap();
+        topics.as_array_mut().unwrap().push(json!({
+            "id": 9009, "project_id": 9009, "name": "Removed topic", "archived": false,
+            "automation_id": 5
+        }));
+        connection
+            .execute(
+                "UPDATE meta SET payload=?1 WHERE key='topics'",
+                [topics.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO meta(key,payload) VALUES('automation_schema_version','1')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let migrated = SqliteV4::open(&path, &root, INCARNATION).unwrap();
+        let version: i64 = migrated
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        let tables: i64 = migrated
             .connection
             .query_row(
-                "SELECT payload FROM meta WHERE key='request_plan:1:1'",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('automations','automation_occurrences','occurrence_snapshots')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(payload, "20", "an older replayed link must not win");
-    }
-
-    #[test]
-    fn ensure_request_replaces_only_an_older_revision() {
-        let root = temp_root("ensure-request-revision");
-        let path = root.join("workspace.sqlite3");
-        let mut base = Store::mock();
-        let id = base.create_research_request(1, None, "old input").unwrap();
-        let mut newer = base
-            .research_requests()
-            .iter()
-            .find(|request| request.id == id)
-            .cloned()
-            .unwrap();
-        newer.revision = 2;
-        newer.input = "new input".into();
-        let older = base
-            .research_requests()
-            .iter()
-            .find(|request| request.id == id)
-            .cloned()
-            .unwrap();
-        let mut database = SqliteV4::create_seeded(&path, &root, INCARNATION, &base).unwrap();
-        let mut journal = ChangeJournal::new(INCARNATION);
-        let group = journal
-            .stage(vec![EntityChange::EnsureResearchRequest(newer)])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        let durable = database.durable_generation().unwrap();
-        let mut journal = ChangeJournal::resume(INCARNATION, durable);
-        let group = journal
-            .stage(vec![EntityChange::EnsureResearchRequest(older)])
-            .unwrap();
-        database.commit_group(&group).unwrap();
-        drop(database);
-        let reopened = SqliteV4::open(&path, &root, INCARNATION)
-            .unwrap()
-            .load_store()
-            .unwrap();
-        let request = reopened
-            .research_requests()
-            .iter()
-            .find(|request| request.id == id)
-            .unwrap();
-        assert_eq!(request.revision, 2);
-        assert_eq!(request.input, "new input");
-    }
-
-    #[test]
-    fn orphan_planning_link_is_ignored_on_load() {
-        let root = temp_root("orphan-planning-link");
-        let path = root.join("workspace.sqlite3");
-        let mut base = Store::mock();
-        let id = base
-            .create_research_request(1, None, "orphan input")
-            .unwrap();
-        let database = SqliteV4::create_seeded(&path, &root, INCARNATION, &base).unwrap();
-        database
+        assert_eq!(tables, 0, "removed tables must be dropped");
+        let task_columns: Vec<String> = migrated
             .connection
-            .execute(
-                "INSERT INTO meta(key,payload) VALUES('request_plan:1:1','99')",
-                [],
-            )
-            .unwrap();
-        drop(database);
-        let reopened = SqliteV4::open(&path, &root, INCARNATION)
+            .prepare("PRAGMA table_info(tasks)")
             .unwrap()
-            .load_store()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
+        assert!(!task_columns.iter().any(|column| column == "automation_id"));
+        let run_columns: Vec<String> = migrated
+            .connection
+            .prepare("PRAGMA table_info(runs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!run_columns.iter().any(|column| column == "occurrence_id"));
+
+        let loaded = migrated.load_store().unwrap();
+        assert!(loaded.projects().iter().all(|project| project.id != 9009));
+        assert!(loaded.tasks().iter().all(|task| task.id != 9009));
+        assert!(loaded.runs().iter().all(|run| run.id != 9009));
+        assert!(loaded.topics().iter().all(|topic| topic.id != 9009));
+        assert_eq!(loaded.projects(), store.projects());
+        assert_eq!(loaded.tasks(), store.tasks());
+        assert_eq!(loaded.runs(), store.runs());
+        assert_eq!(migrated.body(9009).unwrap(), None);
         assert_eq!(
-            reopened
-                .research_requests()
-                .iter()
-                .find(|request| request.id == id)
-                .and_then(|request| request.planning_run_id),
-            None,
-            "a link without the owning run must not create an orphan mapping"
+            migrated.body(1).unwrap(),
+            Some(store.runs()[0].output.clone())
         );
+        let _ = fs::remove_dir_all(root);
     }
-
-    #[test]
-    fn remote_bootstrap_folds_collection_tables_into_meta() {
-        let root = temp_root("remote-bootstrap-collections");
-        let temporary = root.join("bootstrap.sqlite3");
-        let project = Project {
-            id: 1,
-            name: "Project".into(),
-            key: "P".into(),
-            directory: String::new(),
-            research_brief: String::new(),
-            kind: ProjectKind::User,
-        };
-        let topic = crate::domain::Topic {
-            id: 7,
-            project_id: 1,
-            name: "Remote topic".into(),
-            automation_id: None,
-            archived: false,
-            replanned_from: None,
-        };
-        let request = ResearchRequest {
-            id: 11,
-            project_id: 1,
-            topic_id: Some(7),
-            automation_id: None,
-            expected_result: None,
-            revision: 3,
-            provisional_topic_name: None,
-            input: "Remote request".into(),
-            submitted_at: "2026-12-01T00:00:00Z".into(),
-            planning_run_id: None,
-            goal_ids: Vec::new(),
-            brief: None,
-            understanding_required: false,
-            understanding: None,
-            understanding_confirmed: false,
-            understanding_feedback: String::new(),
-            understanding_source_signature: String::new(),
-            understanding_turns: Vec::new(),
-            understanding_draft: String::new(),
-            attachments: Vec::new(),
-        };
-        let publication = crate::report_publish::Publication {
-            id: "remote-report".into(),
-            topic: 7,
-            fingerprint: "fingerprint".into(),
-            config: Default::default(),
-            title: "Remote report".into(),
-            markdown: "# Report".into(),
-            status: "Pushed".into(),
-            commit: None,
-            message: String::new(),
-            path_prefix: String::new(),
-        };
-        let bootstrap = json!({
-            "server_rev": 1,
-            "meta": [{
-                "key": "publications",
-                "payload": "[]",
-                "rev": 1
-            }],
-            "projects": [{
-                "position": 1,
-                "id": 1,
-                "kind": "user",
-                "payload": serde_json::to_string(&project).unwrap(),
-                "rev": 1
-            }],
-            "topics": [{
-                "position": 1,
-                "id": 7,
-                "project_id": 1,
-                "payload": serde_json::to_string(&topic).unwrap(),
-                "rev": 1
-            }],
-            "research_requests": [{
-                "position": 1,
-                "id": 11,
-                "owner_key": "project:1",
-                "payload": serde_json::to_string(&request).unwrap(),
-                "rev": 1
-            }],
-            "publications": [{
-                "position": 1,
-                "id": "remote-report",
-                "payload": serde_json::to_string(&publication).unwrap(),
-                "rev": 1
-            }],
-            "tasks": [],
-            "policies": [],
-            "automations": [],
-            "occurrence_snapshots": [],
-            "automation_occurrences": [],
-            "runs": []
-        });
-
-        let store = store_from_remote_bootstrap(&root, &temporary, &bootstrap).unwrap();
-        assert_eq!(store.projects().len(), 1);
-        assert_eq!(store.topics().len(), 1);
-        assert_eq!(store.topics()[0].name, "Remote topic");
-        assert_eq!(store.research_requests().len(), 1);
-        assert_eq!(store.research_requests()[0].revision, 3);
-        assert_eq!(store.publications().len(), 1);
-        assert_eq!(store.publications()[0].id, "remote-report");
-        assert!(!temporary.exists());
-    }
-}
-
-#[cfg(feature = "qa")]
-pub fn crash_child() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = args.get(1).map(String::as_str).unwrap_or("missing");
-    let path = PathBuf::from(args.get(2).cloned().unwrap_or_default());
-    let root = PathBuf::from(args.get(3).cloned().unwrap_or_default());
-    let incarnation: u64 = args
-        .get(4)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(51);
-    let marker = path.with_extension("marker");
-    let fail = |message: String| -> ! {
-        eprintln!("v4 crash child {mode}: {message}");
-        std::process::exit(2);
-    };
-    match mode {
-        "seed" => {
-            let store = crash_fixture(&root);
-            SqliteV4::create_seeded(&path, &root, incarnation, &store)
-                .unwrap_or_else(|error| fail(error));
-        }
-        "seed-v3" => {
-            let mut store = Store::mock();
-            let directory = root.join("project");
-            std::fs::create_dir_all(&directory).unwrap();
-            store.project_at_mut(0).unwrap().directory = directory.to_string_lossy().into_owned();
-            crate::sqlite_storage::save(&path, &root, &store).unwrap_or_else(|error| fail(error));
-        }
-        "after-commit" => {
-            let mut database =
-                SqliteV4::open(&path, &root, incarnation).unwrap_or_else(|error| fail(error));
-            let store = database.load_store().unwrap_or_else(|error| fail(error));
-            let group = crash_group(&store, database.durable_generation().unwrap_or(0));
-            database
-                .commit_group(&group)
-                .unwrap_or_else(|error| fail(format!("{error:?}")));
-            std::fs::write(&marker, b"after-commit").unwrap();
-            // Abrupt death immediately after COMMIT, before ack/effects/drop.
-            std::process::abort();
-        }
-        "retry-same" => {
-            let mut database =
-                SqliteV4::open(&path, &root, incarnation).unwrap_or_else(|error| fail(error));
-            let store = database.load_store().unwrap_or_else(|error| fail(error));
-            let group = crash_group(&store, 0);
-            match database.commit_group(&group) {
-                Ok(CommitOutcome::AlreadyDurable { generation: 1, .. }) => {
-                    std::fs::write(&marker, b"retry-ok").unwrap();
-                }
-                other => fail(format!("retry was not idempotent: {other:?}")),
-            }
-        }
-        "mid-group" => {
-            let mut database =
-                SqliteV4::open(&path, &root, incarnation).unwrap_or_else(|error| fail(error));
-            let store = database.load_store().unwrap_or_else(|error| fail(error));
-            let group = crash_group(&store, database.durable_generation().unwrap_or(0));
-            let _ = database.commit_group_with_fault(&group, Fault::CrashMidGroup);
-            fail("mid-group fault returned instead of aborting".into());
-        }
-        "migration-crash" => {
-            let _ = migrate_inner(
-                &path,
-                &root,
-                incarnation,
-                MigrationFault::CrashAfterCheckpoint,
-                false,
-            );
-            fail("migration crash fault returned instead of aborting".into());
-        }
-        other => fail(format!("unknown mode {other}")),
-    }
-}
-
-#[cfg(feature = "qa")]
-fn crash_fixture(root: &Path) -> Store {
-    use crate::automation::AutomationShape;
-    use crate::automation_schedule::{Schedule, ScheduleSpec};
-    let mut store = Store::mock();
-    let directory = root.join("project");
-    std::fs::create_dir_all(&directory).unwrap();
-    store.project_at_mut(0).unwrap().directory = directory.to_string_lossy().into_owned();
-    store.set_default_model("qa/model".into());
-    store.research_config_mut().models = std::array::from_fn(|_| "qa/model".into());
-    let template =
-        crate::automation_execution::build_quick_template("Check one value.", "One answer.")
-            .unwrap();
-    let automation = store
-        .create_automation_draft(
-            1,
-            AutomationShape::Quick,
-            "Crash fixture".into(),
-            "Check one value.".into(),
-            "One answer.".into(),
-            Schedule {
-                spec: ScheduleSpec::Interval { minutes: 10 },
-                timezone: "UTC".into(),
-            },
-            Default::default(),
-            Some(template),
-            1_000,
-        )
-        .unwrap();
-    store
-        .approve_and_enable(automation, Vec::new(), 1_000)
-        .unwrap();
-    let _ = store
-        .request_manual_occurrence(automation, "crash-manual", 1_100)
-        .unwrap();
-    store
-}
-
-#[cfg(feature = "qa")]
-fn crash_group(store: &Store, _durable: u64) -> StagedGroup {
-    use crate::persistence_journal::ChangeJournal;
-    let automation = store.automations()[0].id;
-    let occurrence = store.all_occurrences()[0].clone();
-    let mut definition = store.automation(automation).unwrap().clone();
-    definition.cursor = Some(9_999);
-    let mut period = occurrence.clone();
-    period.unread = true;
-    let mut journal = ChangeJournal::new(51);
-    journal
-        .stage(vec![
-            EntityChange::Upsert(EntityPayload::Automation(definition)),
-            EntityChange::Upsert(EntityPayload::Occurrence(period)),
-        ])
-        .unwrap()
 }

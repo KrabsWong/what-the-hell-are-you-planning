@@ -34,12 +34,6 @@ impl SaveAcceptance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AutomationSaveReceipt {
-    pub input: crate::domain_command::AutomationDraftInput,
-    pub form_epoch: u64,
-}
-
 impl LiveCompletion {
     pub(crate) fn exit_token(&self) -> Option<u64> {
         match self {
@@ -114,30 +108,12 @@ pub(crate) enum LiveCompletion {
         effects: Vec<crate::domain_command::CommandEffect>,
         /// Exact dirty-exit operation waiting for this receipt.
         exit_token: Option<u64>,
-        /// Explicit completion for a standalone automation Save draft.
-        automation_save: Option<AutomationSaveReceipt>,
-        /// Exact enable/pause/resume command waiting for this receipt.
-        automation_command: Option<crate::automation_views::AutomationCommandReceipt>,
     },
-    /// Deferred post-commit effects for automation/runtime transitions. These
-    /// must never run when the write failed.
-    AutomationTicks {
-        queued: Vec<u64>,
-        superseded: Vec<u64>,
-        notice: Option<String>,
-    },
-    EnqueueNext {
-        occurrence: u64,
-    },
+    /// Deferred post-commit retry of one queued research run.
     RetryQueued {
         run_id: u64,
-        occurrence: Option<u64>,
         goal: Option<u64>,
         notice: Option<String>,
-    },
-    ClearStopIntent {
-        occurrence: u64,
-        resume_recovery: bool,
     },
 }
 
@@ -152,8 +128,8 @@ pub(crate) struct LivePending {
 }
 
 /// One submitted ordinary/runtime group and every continuation that becomes
-/// eligible when that exact epoch is durable. Distinct occurrence/run IDs are
-/// never merged across entries: each completion is retained verbatim.
+/// eligible when that exact epoch is durable. Distinct run IDs are never merged
+/// across entries: each completion is retained verbatim.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveGroup {
     pub generation: u64,
@@ -191,6 +167,13 @@ pub(crate) const MAX_LIVE_FOLLOWUP_GROUPS: usize = 16;
 /// new actions instead of growing an unbounded effect queue.
 pub(crate) const MAX_RETAINED_COMPLETIONS: usize = 256;
 pub(crate) const MAX_RETAINED_COMPLETION_BYTES: usize = 256 * 1024;
+
+/// Local database a remote/server history reader falls back to for saved report
+/// bodies. In those modes the body itself is fetched from the central backend,
+/// so an absent local database only makes the Local fallback unavailable.
+fn history_database(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("workspace.sqlite3")
+}
 
 /// Pure quit/close safety decision. An unavailable incremental backend with
 /// dirty edits is never considered safe, even though no worker is attached.
@@ -238,12 +221,7 @@ impl LiveCompletion {
     fn is_effect(&self) -> bool {
         matches!(
             self,
-            Self::Command { .. }
-                | Self::ResearchUnderstanding { .. }
-                | Self::AutomationTicks { .. }
-                | Self::EnqueueNext { .. }
-                | Self::ClearStopIntent { .. }
-                | Self::RetryQueued { .. }
+            Self::Command { .. } | Self::ResearchUnderstanding { .. } | Self::RetryQueued { .. }
         )
     }
 
@@ -258,19 +236,9 @@ impl LiveCompletion {
             Self::ResearchUnderstanding { signature, .. } => {
                 base.saturating_add(signature.capacity())
             }
-            Self::AutomationTicks {
-                queued,
-                superseded,
-                notice,
-            } => base
-                .saturating_add(queued.capacity().saturating_mul(8))
-                .saturating_add(superseded.capacity().saturating_mul(8))
-                .saturating_add(notice.as_ref().map_or(0, |text| text.capacity())),
-            Self::EnqueueNext { .. } => base.saturating_add(8),
             Self::RetryQueued { notice, .. } => base
                 .saturating_add(8)
                 .saturating_add(notice.as_ref().map_or(0, |text| text.capacity())),
-            Self::ClearStopIntent { .. } => base.saturating_add(8),
             // Form/command completions are primary-only; count a conservative
             // slot if one is ever retained as an auxiliary effect.
             Self::Command { effects, .. } => base.saturating_add(
@@ -852,9 +820,7 @@ impl TaskApp {
             return;
         }
         // A failed lifecycle save is retained in live_primary/live_followups
-        // for the ordered retry path. Do not release automation_command_inflight
-        // here: the same receipt may still become durable, and clearing it would
-        // allow a duplicate Enable/Pause/Resume dispatch.
+        // for the ordered retry path; the same receipt may still become durable.
         let failed_token = if matches_primary {
             self.live_primary
                 .as_ref()
@@ -915,8 +881,8 @@ impl TaskApp {
     }
 
     /// Replay one-shot runtime callbacks once continuation capacity frees.
-    /// Identities only; the underlying run/occurrence state stays in the live
-    /// store, so replaying performs the transition exactly once.
+    /// Identities only; the underlying run state stays in the live store, so
+    /// replaying performs the transition exactly once.
     pub(crate) fn drain_live_deferred_runtime(&mut self, cx: &mut Context<Self>) {
         if !self.live_persistence_active() {
             return;
@@ -929,34 +895,17 @@ impl TaskApp {
                 self.complete_research_run(run_id, cx);
                 continue;
             }
-            if let Some((occurrence, run_id)) = self.live_deferred_after_run.pop_front() {
-                self.automation_after_run(occurrence, run_id, cx);
-                continue;
-            }
-            if self.live_deferred_recovery {
-                self.live_deferred_recovery = false;
-                self.recover_automations(cx);
-                continue;
-            }
             break;
         }
     }
 
     pub(crate) fn live_has_deferred_runtime(&self) -> bool {
         !self.live_deferred_runs.is_empty()
-            || !self.live_deferred_after_run.is_empty()
-            || self.live_deferred_recovery
     }
 
     pub(crate) fn defer_run_completion(&mut self, run_id: u64) {
         if !self.live_deferred_runs.contains(&run_id) {
             self.live_deferred_runs.push_back(run_id);
-        }
-    }
-
-    pub(crate) fn defer_after_run(&mut self, occurrence: u64, run_id: u64) {
-        if !self.live_deferred_after_run.contains(&(occurrence, run_id)) {
-            self.live_deferred_after_run.push_back((occurrence, run_id));
         }
     }
 
@@ -980,11 +929,13 @@ impl TaskApp {
         &mut self,
         runtime: &crate::remote_storage::RemoteRuntime,
     ) {
-        match crate::history_reader::HistoryReader::start_hybrid(
-            runtime.api.clone(),
-            &runtime.local_automations_db,
+        let source: std::sync::Arc<dyn crate::history_reader::RemoteBodySource> =
+            std::sync::Arc::new(runtime.api.clone());
+        match crate::history_reader::HistoryReader::start_server(
+            source,
+            &history_database(runtime.data_dir.as_path()),
             &runtime.data_dir,
-            runtime.local_automations_incarnation,
+            runtime.workspace,
         ) {
             Ok(reader) => self.history_reader = Some(reader),
             Err(error) => {
@@ -1003,9 +954,9 @@ impl TaskApp {
             std::sync::Arc::new(session.client.clone());
         match crate::history_reader::HistoryReader::start_server(
             source,
-            &session.local_automations_db,
+            &history_database(session.data_dir.as_path()),
             &session.data_dir,
-            session.local_automations_incarnation,
+            session.workspace,
         ) {
             Ok(reader) => self.history_reader = Some(reader),
             Err(error) => {
@@ -1016,50 +967,13 @@ impl TaskApp {
         }
     }
 
-    pub(crate) fn current_history_automation(&self) -> Option<u64> {
-        self.automation_detail_id().or(self.automation_ui.selected)
-    }
-
-    fn next_history_request(&mut self) -> u64 {
-        self.history_request_seq = self.history_request_seq.wrapping_add(1).max(1);
-        self.history_request_seq
-    }
-
-    pub(crate) fn request_history_page(&mut self, automation: u64, cx: &mut Context<Self>) {
-        let (cursor, watermark, reset) = self
-            .history_cache
-            .get(&automation)
-            .map(|cache| (cache.next.clone(), cache.watermark, cache.rows.is_empty()))
-            .unwrap_or((None, None, true));
-        let request_id = self.next_history_request();
-        let result = match self.history_reader.as_ref() {
-            Some(reader) => reader.request_page(request_id, automation, cursor, watermark, 20),
-            None => return,
-        };
-        match result {
-            Ok(()) => {
-                let cache = self.history_cache.entry(automation).or_default();
-                cache.state = crate::history_reader::HistoryLoad::Loading { request_id };
-                cache.reset = reset;
-                cx.notify();
-            }
-            Err(error) => {
-                let cache = self.history_cache.entry(automation).or_default();
-                cache.state = crate::history_reader::HistoryLoad::Failed {
-                    error,
-                    retry_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
-                };
-            }
-        }
-    }
-
     /// True while indexed history or a lazy body is still expected. Keeps the
     /// bounded pump alive only until the reader answers, then lets it idle.
     pub(crate) fn history_needs_pump(&self) -> bool {
         if self.history_reader.is_none() {
             return false;
         }
-        if self.pending_result_navigation.is_some() || self.automation_ui.pending_period.is_some() {
+        if self.pending_result_navigation.is_some() {
             return true;
         }
         if self
@@ -1096,44 +1010,6 @@ impl TaskApp {
         {
             return true;
         }
-        if let Some(occurrence) = self
-            .period_overlay()
-            .and_then(|id| self.store.occurrence(id))
-        {
-            if let Some(run_id) = occurrence
-                .final_run_id
-                .or_else(|| occurrence.run_ids.last().copied())
-                && self.store.run_body_is_lazy(run_id)
-                && state_pending(run_id)
-            {
-                return true;
-            }
-            let goals: Vec<u64> = if occurrence.research_goal_ids.is_empty() {
-                occurrence.research_goal_id.into_iter().collect()
-            } else {
-                occurrence.research_goal_ids.clone()
-            };
-            for goal in goals {
-                for task in self.store.research_children(goal) {
-                    if let Some(run_id) = self.store.research_result_body_pending(task)
-                        && state_pending(run_id)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        if let Some(automation) = self.current_history_automation() {
-            return match self.history_cache.get(&automation) {
-                None => true,
-                Some(cache) => matches!(
-                    &cache.state,
-                    crate::history_reader::HistoryLoad::NotRequested
-                        | crate::history_reader::HistoryLoad::Loading { .. }
-                        | crate::history_reader::HistoryLoad::Failed { .. }
-                ),
-            };
-        }
         false
     }
 
@@ -1156,16 +1032,9 @@ impl TaskApp {
         let _ = self.request_run_body(run_id);
     }
 
-    pub(crate) fn retry_occurrence_body(&mut self, occurrence: u64) -> bool {
-        let Some(run_id) = self
-            .store
-            .occurrence(occurrence)
-            .and_then(|value| value.final_run_id.or_else(|| value.run_ids.last().copied()))
-        else {
-            return false;
-        };
-        self.retry_run_body(run_id);
-        true
+    fn next_history_request(&mut self) -> u64 {
+        self.history_request_seq = self.history_request_seq.wrapping_add(1).max(1);
+        self.history_request_seq
     }
 
     pub(crate) fn request_run_body(&mut self, run_id: u64) -> bool {
@@ -1202,15 +1071,7 @@ impl TaskApp {
             .iter()
             .find(|run| run.id == run_id)
             .map(crate::history_reader::RunBodyRevision::capture);
-        let is_local_automation = self
-            .store
-            .runs()
-            .iter()
-            .find(|run| run.id == run_id)
-            .is_some_and(|run| self.store.run_is_automation_owned(run));
-        let target = if (self.remote_attach.is_some() || self.server_attach.is_some())
-            && !is_local_automation
-        {
+        let target = if self.remote_attach.is_some() || self.server_attach.is_some() {
             crate::history_reader::BodyTarget::Remote
         } else {
             crate::history_reader::BodyTarget::Local
@@ -1283,87 +1144,13 @@ impl TaskApp {
         bodies
     }
 
-    /// Bounded poll of indexed pages and lazy report bodies. Never blocks.
+    /// Bounded poll of lazy report bodies. Never blocks.
     pub(crate) fn poll_history_io(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         if let Some(reader) = self.history_reader.as_mut() {
             for response in reader.poll(8) {
                 changed = true;
                 match response {
-                    crate::history_reader::ReaderResponse::Page {
-                        request_id,
-                        automation,
-                        result,
-                    } => {
-                        let Some(cache) = self.history_cache.get_mut(&automation) else {
-                            continue;
-                        };
-                        if !matches!(
-                            cache.state,
-                            crate::history_reader::HistoryLoad::Loading {
-                                request_id: active
-                            } if active == request_id
-                        ) {
-                            // A stale response for an older cursor/reset must not
-                            // overwrite or clear the newer request.
-                            continue;
-                        }
-                        match result {
-                            Ok(page) => {
-                                if matches!(
-                                    page.contract,
-                                    crate::sqlite_v4::PageContract::Invalidated { .. }
-                                ) {
-                                    // Concurrent insert/retry changed activity after
-                                    // the watermark: restart from page one rather
-                                    // than silently skipping a row.
-                                    self.history_cache.insert(
-                                        automation,
-                                        crate::history_reader::HistoryCache::default(),
-                                    );
-                                    self.request_history_page(automation, cx);
-                                    continue;
-                                }
-                                if let crate::sqlite_v4::PageContract::Stable { watermark } =
-                                    page.contract
-                                {
-                                    cache.watermark = Some(watermark);
-                                }
-                                cache.total = page.total;
-                                if cache.reset {
-                                    cache.rows.clear();
-                                }
-                                for row in page.rows {
-                                    if let Some(existing) =
-                                        cache.rows.iter_mut().find(|existing| existing.id == row.id)
-                                    {
-                                        *existing = row;
-                                    } else {
-                                        cache.rows.push(row);
-                                    }
-                                }
-                                cache.rows.sort_by(|a, b| {
-                                    b.activity_utc
-                                        .cmp(&a.activity_utc)
-                                        .then(b.activity_rank.cmp(&a.activity_rank))
-                                        .then(b.id.cmp(&a.id))
-                                });
-                                cache.next = page.next;
-                                cache.state = if cache.rows.is_empty() {
-                                    crate::history_reader::HistoryLoad::LoadedEmpty
-                                } else {
-                                    crate::history_reader::HistoryLoad::Loaded
-                                };
-                            }
-                            Err(error) => {
-                                cache.state = crate::history_reader::HistoryLoad::Failed {
-                                    error,
-                                    retry_at: std::time::Instant::now()
-                                        + std::time::Duration::from_secs(2),
-                                };
-                            }
-                        }
-                    }
                     crate::history_reader::ReaderResponse::Body {
                         request_id,
                         run_id,
@@ -1422,30 +1209,7 @@ impl TaskApp {
                 }
             }
         }
-        // Start only missing/expired-retry requests; loaded/empty/absent states
-        // are terminal and never re-request on every poll.
-        if let Some(automation) = self.current_history_automation() {
-            let request = match self.history_cache.get(&automation) {
-                None => true,
-                Some(cache) => {
-                    matches!(
-                        cache.state,
-                        crate::history_reader::HistoryLoad::NotRequested
-                    ) || matches!(
-                        cache.state,
-                        crate::history_reader::HistoryLoad::Failed { retry_at, .. }
-                            if retry_at <= std::time::Instant::now()
-                    )
-                }
-            };
-            if request {
-                self.request_history_page(automation, cx);
-            }
-        }
         let mut body_targets: Vec<u64> = Vec::new();
-        if let Some(id) = self.automation_ui.pending_period {
-            body_targets.extend(self.pending_period_bodies(id));
-        }
         if let Some(pending) = &self.pending_result_navigation {
             body_targets.push(pending.run_id);
         }
@@ -1457,35 +1221,10 @@ impl TaskApp {
         // instead of leaving a completed upstream step looking missing after
         // restart.
         body_targets.extend(self.visible_dependency_bodies());
-        if let Some(occurrence) = self
-            .period_overlay()
-            .and_then(|id| self.store.occurrence(id))
-        {
-            if let Some(run_id) = occurrence
-                .final_run_id
-                .or_else(|| occurrence.run_ids.last().copied())
-            {
-                body_targets.push(run_id);
-            }
-            // A reopened multi-step period needs every step's lazy result body,
-            // bounded by the approved step count, not the whole history.
-            let goals: Vec<u64> = if occurrence.research_goal_ids.is_empty() {
-                occurrence.research_goal_id.into_iter().collect()
-            } else {
-                occurrence.research_goal_ids.clone()
-            };
-            for goal in goals {
-                for task in self.store.research_children(goal) {
-                    if let Some(run_id) = self.store.research_result_body_pending(task) {
-                        body_targets.push(run_id);
-                    }
-                }
-            }
-        }
         body_targets.sort_unstable();
         body_targets.dedup();
         // Loaded/loading/absent targets do not consume the per-poll budget, so
-        // an occurrence with more than 32 steps still makes progress.
+        // a long goal still makes progress.
         let mut sent = 0usize;
         for run_id in body_targets {
             if sent >= 32 {
@@ -1498,73 +1237,6 @@ impl TaskApp {
         if changed {
             cx.notify();
         }
-    }
-
-    fn finish_automation_draft_save(
-        &mut self,
-        subject: Option<u64>,
-        target: AutomationSaveReceipt,
-        cx: &mut Context<Self>,
-    ) {
-        let same_form = self.automation_ui.form_epoch == target.form_epoch
-            && self.automation_draft_input(cx).ok().as_ref() == Some(&target.input);
-        let planning_receipt = self
-            .automation_ui
-            .planning_save_inflight
-            .as_ref()
-            .is_some_and(|pending| {
-                pending.form_epoch == target.form_epoch && pending.input == target.input
-            });
-        if !same_form {
-            // Durable, but a newer form owns the surface: never overwrite it,
-            // and never let an older planning receipt consume it.
-            if planning_receipt {
-                self.clear_planning_save_inflight();
-            }
-            self.clear_pending_automation_planning();
-            return;
-        }
-        if self.navigation.pending_saved_exit.is_some() {
-            // A dirty-exit decision owns the close/route. Keep the wizard
-            // identity intact so its exact-form poll can execute the exit.
-            return;
-        }
-        if planning_receipt {
-            self.clear_planning_save_inflight();
-            if self.automation_ui.creating && self.automation_ui.step == 3 {
-                // The reviewed Generate plan intent consumes this exact receipt.
-                self.resume_automation_planning_after_save(subject, &target, cx);
-            } else {
-                // Back/Cancel/newer surface cancelled the wait. Keep the wizard
-                // identity; do not run the ordinary draft completion.
-                self.clear_pending_automation_planning();
-            }
-            return;
-        }
-        let Some(id) = subject.or(self.automation_ui.editing) else {
-            return;
-        };
-        self.automation_ui.editing = Some(id);
-        self.automation_ui.selected = Some(id);
-        self.automation_ui.creating = false;
-        let status = self
-            .store
-            .automation(id)
-            .map(|definition| definition.status);
-        let message = match status {
-            Some(crate::automation::DefinitionStatus::Enabled) => {
-                "Saved. The enabled version remains approved."
-            }
-            Some(crate::automation::DefinitionStatus::Paused) => {
-                "Saved. The automation remains paused."
-            }
-            Some(crate::automation::DefinitionStatus::NeedsAttention) => {
-                "No changes. Resolve the listed problem before it can run."
-            }
-            _ => "Draft saved. Nothing will run until you enable it.",
-        };
-        self.automation_ui.feedback = Some(Ok(message.into()));
-        self.toast = "Automation saved locally".into();
     }
 
     /// Everything that could still be lost on an immediate normal quit.
@@ -1605,7 +1277,6 @@ impl TaskApp {
     }
 
     fn begin_quit_shutdown(&mut self, cx: &mut Context<Self>) {
-        self.cancel_automation_timer();
         self.research_sequences.clear();
         for (id, _) in std::mem::take(&mut self.queued_runs) {
             if let Some(run) = self.store.run_mut(id) {
@@ -1785,7 +1456,6 @@ impl TaskApp {
     /// without waiting and writes a durable typed recovery sidecar so the next
     /// start reapplies anything that was not acknowledged.
     pub(crate) fn emergency_shutdown(&mut self) {
-        self.cancel_automation_timer();
         self.research_sequences.clear();
         for active in std::mem::take(&mut self.active_runs) {
             active.handle.cancel();
@@ -1853,16 +1523,12 @@ impl TaskApp {
     /// adapter/ACK must never complete a form in the new workspace.
     pub(crate) fn reset_live_state(&mut self) {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         self.live_primary = None;
         self.live_followups.clear();
         self.history_reader = None;
-        self.history_cache.clear();
         self.run_body_state.clear();
         self.history_request_seq = 0;
         self.live_deferred_runs.clear();
-        self.live_deferred_after_run.clear();
-        self.live_deferred_recovery = false;
         self.live_workspace = None;
         self.remote_attach = None;
         self.server_attach = None;
@@ -1943,8 +1609,6 @@ impl TaskApp {
             }
             LiveCompletion::ArchiveDeleted => {
                 self.undo.clear();
-                self.undo_invalidation =
-                    Some("Permanently deleted research cannot be restored with Undo.".into());
                 self.toast = "Archived research permanently deleted".into();
                 self.error.clear();
             }
@@ -1961,7 +1625,6 @@ impl TaskApp {
                 exit_token,
             } => {
                 self.pending_task_edit = None;
-                self.undo_invalidation = None;
                 if !undo.is_empty() {
                     self.undo.push_task_edit(undo);
                 }
@@ -2002,7 +1665,6 @@ impl TaskApp {
             }
             LiveCompletion::Comment { undo } => {
                 self.pending_comment_edit = None;
-                self.undo_invalidation = None;
                 self.undo.push_comment(undo);
                 self.error.clear();
                 self.toast = "Comment added".into();
@@ -2020,7 +1682,6 @@ impl TaskApp {
                 {
                     self.pending_material_edit = None;
                 }
-                self.undo_invalidation = None;
                 self.undo.push_material(undo);
                 self.error.clear();
                 self.toast = format!("{message} · Undo is available");
@@ -2030,7 +1691,6 @@ impl TaskApp {
                     .push(DeferredUiAction::CloseMaterialImpact { identity });
             }
             LiveCompletion::MaterialUndo { cleanup } => {
-                self.undo_invalidation = None;
                 crate::appearance::apply(self.store.appearance(), None, cx);
                 self.toast = "Last change undone".into();
                 self.error.clear();
@@ -2039,13 +1699,11 @@ impl TaskApp {
                 }
             }
             LiveCompletion::Settings { undo, message } => {
-                self.undo_invalidation = None;
                 self.undo.push_settings(undo);
                 self.toast = message;
                 self.error.clear();
             }
             LiveCompletion::Domain { undo, message } => {
-                self.undo_invalidation = None;
                 if let Some(undo) = undo {
                     self.undo.push_domain(undo);
                 }
@@ -2093,89 +1751,27 @@ impl TaskApp {
                 }
             }
             LiveCompletion::Command {
-                class,
-                subject,
                 effects,
                 exit_token,
-                automation_save,
-                automation_command,
+                ..
             } => {
                 if let Some(token) = exit_token {
                     self.dirty_exit_durable(token);
                 }
-                if let Some(receipt) = automation_save {
-                    self.finish_automation_draft_save(subject, receipt, cx);
-                }
-                if let Some(receipt) = automation_command {
-                    self.finish_automation_command(subject, receipt, cx);
-                }
                 self.storage_error.clear();
-                if class != crate::domain_command::CommandClass::OrdinaryEdit {
-                    self.invalidate_undo_for_automation();
-                }
-                if class == crate::domain_command::CommandClass::StopExternalWork
-                    && let Some(subject) = subject
-                {
-                    self.clear_stop_intent(subject);
-                    self.automation_ui.feedback = Some(Ok(
-                        "Stopped. The cancellation is saved and this period will not restart."
-                            .into(),
-                    ));
-                }
                 self.apply_effects(effects, cx);
-            }
-            LiveCompletion::AutomationTicks {
-                queued,
-                superseded,
-                notice,
-            } => {
-                for id in superseded {
-                    self.cancel_unstarted_automation_work(&[id]);
-                }
-                for id in queued {
-                    self.enqueue_automation_occurrence(id, cx);
-                }
-                if let Some(notice) = notice {
-                    self.toast = notice;
-                }
-            }
-            LiveCompletion::EnqueueNext { occurrence } => {
-                self.enqueue_automation_occurrence(occurrence, cx);
             }
             LiveCompletion::RetryQueued {
                 run_id,
-                occurrence,
                 goal,
                 notice,
             } => {
                 self.queued_runs.push((run_id, vec![]));
-                if let Some(occurrence) = occurrence
-                    && let Some(value) = self.store.occurrence_mut(occurrence)
-                    && !value.run_ids.contains(&run_id)
-                {
-                    value.run_ids.push(run_id);
-                }
                 if let Some(goal) = goal {
                     self.research_sequences.insert(goal);
                 }
                 if let Some(notice) = notice {
                     self.toast = notice;
-                }
-            }
-            LiveCompletion::ClearStopIntent {
-                occurrence,
-                resume_recovery,
-            } => {
-                if let Some(root) = self.workspace_root.clone()
-                    && crate::stop_intent::clear(&root, occurrence).is_ok()
-                {
-                    self.stop_intents
-                        .retain(|value| value.occurrence != occurrence);
-                }
-                if resume_recovery
-                    && (self.stop_intents.is_empty() && self.stop_journal_error.is_none())
-                {
-                    self.recover_automations(cx);
                 }
             }
         }
@@ -2267,28 +1863,6 @@ mod tests {
     }
 
     #[test]
-    fn distinct_enqueue_ids_are_retained_verbatim() {
-        let a = LiveCompletion::EnqueueNext { occurrence: 11 };
-        let b = LiveCompletion::EnqueueNext { occurrence: 22 };
-        let group = group(vec![a.clone(), b.clone()]);
-        assert_eq!(group.completions, vec![a, b]);
-    }
-
-    #[test]
-    fn distinct_clear_stop_intents_are_retained_verbatim() {
-        let a = LiveCompletion::ClearStopIntent {
-            occurrence: 11,
-            resume_recovery: true,
-        };
-        let b = LiveCompletion::ClearStopIntent {
-            occurrence: 22,
-            resume_recovery: false,
-        };
-        let group = group(vec![a.clone(), b.clone()]);
-        assert_eq!(group.completions, vec![a, b]);
-    }
-
-    #[test]
     fn idle_live_workspace_is_clean_for_quit() {
         assert!(quit_state_is_clean(
             true, true, false, false, false, false, false
@@ -2330,9 +1904,7 @@ mod tests {
     #[test]
     fn capacity_bounds_total_retained_completions_not_just_groups() {
         let completions: Vec<_> = (0..MAX_RETAINED_COMPLETIONS)
-            .map(|id| LiveCompletion::EnqueueNext {
-                occurrence: id as u64,
-            })
+            .map(|id| LiveCompletion::Status(format!("retained {id}")))
             .collect();
         let mut groups = std::collections::VecDeque::new();
         groups.push_back(group(completions));

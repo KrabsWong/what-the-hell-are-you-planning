@@ -67,7 +67,6 @@ struct TaskRow<'a> {
     topic_id: Option<u64>,
     stage: &'a str,
     archived: bool,
-    automation_id: Option<u64>,
     payload: String,
 }
 
@@ -83,7 +82,6 @@ struct RunRow<'a> {
     position: u64,
     id: u64,
     task_id: u64,
-    occurrence_id: Option<u64>,
     status: &'a str,
     research_kind: Option<&'static str>,
     has_body: bool,
@@ -119,13 +117,11 @@ pub fn response_bytes(
         MetaRow { key: "model_profiles", payload: serde_json::to_string(store.model_profiles()).unwrap_or_default() },
         MetaRow { key: "active_model_profile", payload: serde_json::to_string(store.active_model_profile()).unwrap_or_default() },
         MetaRow { key: "max_concurrent_runs", payload: serde_json::to_string(&store.max_concurrent_runs()).unwrap_or_default() },
-        MetaRow { key: "max_concurrent_automations", payload: serde_json::to_string(&store.max_concurrent_automations()).unwrap_or_default() },
         MetaRow { key: "research_config", payload: serde_json::to_string(store.research_config()).unwrap_or_default() },
         MetaRow { key: "appearance", payload: serde_json::to_string(&store.appearance()).unwrap_or_default() },
         MetaRow { key: "liquid_glass", payload: serde_json::to_string(&store.liquid_glass()).unwrap_or_default() },
         MetaRow { key: "interface_language", payload: serde_json::to_string(&store.interface_language()).unwrap_or_default() },
         MetaRow { key: "last_active_project", payload: serde_json::to_string(&store.last_active_project()).unwrap_or_default() },
-        MetaRow { key: "automation_schema_version", payload: serde_json::to_string(&store.automation_schema_version()).unwrap_or_default() },
         MetaRow { key: "report_publishing", payload: serde_json::to_string(store.report_publishing()).unwrap_or_default() },
         MetaRow { key: "recovery_snapshot", payload: serde_json::to_string(store.recovery_snapshot()).unwrap_or_default() },
         MetaRow { key: "notification_config", payload: serde_json::to_string(store.notification_config()).unwrap_or_default() },
@@ -178,7 +174,6 @@ pub fn response_bytes(
             topic_id: task.topic_id,
             stage: task.stage.key(),
             archived: task.archived,
-            automation_id: task.automation_id,
             payload: serde_json::to_string(task).unwrap_or_default(),
         })
         .collect();
@@ -208,7 +203,6 @@ pub fn response_bytes(
                 position: position as u64,
                 id: run.id,
                 task_id: run.task_id,
-                occurrence_id: run.automation_occurrence_id,
                 status: &run.status,
                 research_kind: run.research_kind.map(|kind| kind.label()),
                 has_body,
@@ -281,19 +275,11 @@ fn meta_rows(store: &Store) -> Vec<Value> {
         ("model_profiles", json!(store.model_profiles())),
         ("active_model_profile", json!(store.active_model_profile())),
         ("max_concurrent_runs", json!(store.max_concurrent_runs())),
-        (
-            "max_concurrent_automations",
-            json!(store.max_concurrent_automations()),
-        ),
         ("research_config", json!(store.research_config())),
         ("appearance", json!(store.appearance())),
         ("liquid_glass", json!(store.liquid_glass())),
         ("interface_language", json!(store.interface_language())),
         ("last_active_project", json!(store.last_active_project())),
-        (
-            "automation_schema_version",
-            json!(store.automation_schema_version()),
-        ),
         ("report_publishing", json!(store.report_publishing())),
         ("recovery_snapshot", json!(store.recovery_snapshot())),
         ("notification_config", json!(store.notification_config())),
@@ -377,7 +363,6 @@ fn task_rows(store: &Store) -> Vec<Value> {
                 "topic_id": task.topic_id,
                 "stage": task.stage.key(),
                 "archived": task.archived,
-                "automation_id": task.automation_id,
                 "payload": serde_json::to_string(task).unwrap_or_default(),
             })
         })
@@ -415,7 +400,6 @@ fn run_rows(store: &Store) -> Vec<Value> {
                 "position": position as u64,
                 "id": run.id,
                 "task_id": run.task_id,
-                "occurrence_id": run.automation_occurrence_id,
                 "status": run.status,
                 "research_kind": run.research_kind.map(|kind| kind.label()),
                 "has_body": !output.is_empty(),

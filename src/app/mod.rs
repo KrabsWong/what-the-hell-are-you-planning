@@ -47,8 +47,6 @@ pub enum Scope {
     Topic(u64),
     Archive,
     Research,
-    Automations,
-    AutomationRuns,
     Settings,
 }
 /// Result of admitting one run to the execution queue. Navigation is separate:
@@ -57,7 +55,6 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RunDispatch {
     pub run_id: u64,
-    pub automation_owned: bool,
 }
 
 /// Result of a background run submission. `PendingAdmission` means the run is
@@ -66,7 +63,7 @@ pub(crate) struct RunDispatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunSubmission {
     Dispatched(RunDispatch),
-    PendingAdmission { run_id: u64, automation_owned: bool },
+    PendingAdmission { run_id: u64 },
     Rejected,
 }
 
@@ -82,7 +79,7 @@ pub(crate) struct PendingBatchRun {
 }
 
 /// One in-flight durable dispatch tracked by its unique `operation_key`.
-/// Multiple concurrent dispatches (parallel goal steps and automations) can
+/// Multiple concurrent dispatches (parallel goal steps) can
 /// progress independently through Durable -> LaunchClaim -> Queue -> Ack.
 #[derive(Clone, Debug)]
 pub(crate) struct InflightAdmission {
@@ -122,7 +119,6 @@ pub(crate) struct PreparedRunDispatch {
 /// full staged store. Retry rebuilds the run from the current store.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LaunchIntent {
-    Occurrence(u64),
     Task(u64),
     RequestPlan {
         request_id: u64,
@@ -133,7 +129,6 @@ pub(crate) enum LaunchIntent {
     ReportRegeneration {
         source_id: u64,
         style: String,
-        occurrence: Option<u64>,
     },
 }
 
@@ -321,10 +316,6 @@ pub struct TaskApp {
     pub(crate) pending_material_job: Option<crate::material_app::PendingMaterialJob>,
     pub(crate) material_cleanup_reserved: Vec<String>,
     pub(crate) pending_cleanup_retry: Vec<crate::scoped_material::CleanupObligation>,
-    /// Set when a durable automation mutation discarded undo entries that could
-    /// otherwise restore stale definitions, occurrences, cursors or approvals.
-    /// The footer shows this instead of "Nothing to undo".
-    pub undo_invalidation: Option<String>,
     /// Failed fail-closed command retained for reprepare against the current store.
     pub(crate) pending_commit: Option<crate::domain_command::PreparedCommand>,
     /// Failed emergency stop retained for retry; external work is already stopped.
@@ -387,11 +378,6 @@ pub struct TaskApp {
     pub(crate) qa_dispatch_fake: Option<crate::dispatch_admission::FakeDispatchRunner>,
     #[cfg(feature = "qa")]
     pub(crate) qa_storage_writes: std::cell::Cell<usize>,
-    /// Occurrences with a stop intent that must not be auto-restarted.
-    pub(crate) stop_intents: Vec<crate::domain_command::StopIntent>,
-    /// Malformed/unreadable/newer stop journal. Automation recovery and
-    /// admission stay paused until the user resolves it.
-    pub(crate) stop_journal_error: Option<String>,
     pub focus: FocusHandle,
     pub modal_focus: FocusHandle,
     pub new_project: Option<Entity<InputState>>,
@@ -478,7 +464,6 @@ pub struct TaskApp {
     pub(crate) floating_toasts: Vec<crate::views::FloatingToast>,
     pub(crate) next_floating_toast_id: u64,
     pub(crate) last_floating_toast_text: String,
-    pub(crate) last_floating_automation_feedback: Option<Result<String, String>>,
     pub(crate) live_deferred_after_run: std::collections::VecDeque<(u64, u64)>,
     pub(crate) live_deferred_recovery: bool,
     /// Graceful quit/close: the worker and lock stay alive until every accepted
@@ -495,7 +480,6 @@ pub struct TaskApp {
     pub(crate) live_recovery_path: Option<PathBuf>,
     /// T15 off-thread indexed history and on-demand report bodies.
     pub(crate) history_reader: Option<crate::history_reader::HistoryReader>,
-    pub(crate) history_cache: std::collections::BTreeMap<u64, crate::history_reader::HistoryCache>,
     pub(crate) run_body_state: std::collections::BTreeMap<u64, crate::history_reader::BodyLoad>,
     pub(crate) history_request_seq: u64,
     pub(crate) pending_result_navigation: Option<crate::navigation::PendingResultNavigation>,
@@ -559,8 +543,6 @@ pub struct TaskApp {
     pub(crate) sidebar_surface: Option<Entity<crate::shell_surfaces::SidebarSurface>>,
     pub(crate) brand_overlay: Option<Entity<crate::shell_surfaces::BrandOverlay>>,
     pub(crate) content_surface: Option<Entity<crate::shell_surfaces::ContentSurface>>,
-    pub(crate) automation_result_surface:
-        Option<Entity<crate::shell_surfaces::AutomationResultSurface>>,
     pub(crate) footer_bar: Option<Entity<crate::shell_surfaces::FooterBar>>,
     pub materials_focus: FocusHandle,
     pub attachment_status: String,
@@ -581,16 +563,8 @@ pub struct TaskApp {
     >,
     pub render_status_epoch: std::cell::Cell<u64>,
     pub collection_cache: std::cell::RefCell<Option<crate::views::CollectionRowsCache>>,
-    pub automation_ui: crate::automation_views::AutomationUi,
     /// T10 return context and recent-surface memory.
     pub(crate) navigation: crate::navigation_context_app::NavigationState,
-    pub automation_generation: u64,
-    pub automation_timer_armed: bool,
-    pub automation_fake_mode: bool,
-    pub automation_fake_hold: bool,
-    pub automation_backoff_until: Option<Instant>,
-    pub automation_started: std::collections::HashMap<u64, Instant>,
-    pub automation_fake: Option<crate::automation_runtime::FakeAutomationRunner>,
     pub _subscriptions: Vec<Subscription>,
 }
 impl TaskApp {
@@ -700,25 +674,6 @@ impl TaskApp {
             None => Ok(String::new()), // Isolated QA stores configure their own directories.
         }
     }
-    /// The generated automation project keeps every automation result out of the
-    /// user's projects. It is created on demand and never shown in navigation.
-    pub fn ensure_automation_project(&mut self) -> Result<u64, String> {
-        let directory = match &self.workspace_root {
-            Some(root) => crate::workspace::automation_directory(&root.join("workspace"))?,
-            None if self.workspace_required => {
-                return Err("Set up a workspace before creating automations.".into());
-            }
-            // Isolated QA stores have no workspace root; they still need a real,
-            // writable folder because every run validates its working directory.
-            None => {
-                let fallback =
-                    std::env::temp_dir().join("what-the-hell-are-you-planning-automations");
-                std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
-                fallback.to_string_lossy().into_owned()
-            }
-        };
-        self.store.ensure_automation_project(directory)
-    }
     fn check_workspace_directory(&self, path: &std::path::Path) -> Result<(), String> {
         if self.workspace_required {
             return Err("Set up your workspace before running tasks.".into());
@@ -747,7 +702,7 @@ impl TaskApp {
         });
         let global_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::i18n::tr("Search research and automations…"))
+                .placeholder(crate::i18n::tr("Search research…"))
         });
         let global_search_sub = cx.subscribe_in(
             &global_search,
@@ -799,7 +754,6 @@ impl TaskApp {
         let research_models: [_; 4] = std::array::from_fn(|_| {
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("Global default")))
         });
-        let automation_ui = crate::automation_views::AutomationUi::new(window, cx);
         let system_appearance = cx.observe_window_appearance(window, |this, w, cx| {
             if this.store.appearance() == crate::appearance::Appearance::System {
                 crate::appearance::apply(this.store.appearance(), Some(w), cx);
@@ -814,30 +768,6 @@ impl TaskApp {
             release,
             system_appearance,
         ];
-        for input in [
-            &automation_ui.name,
-            &automation_ui.interval,
-            &automation_ui.hour,
-            &automation_ui.minute,
-            &automation_ui.timezone,
-            &automation_ui.delay,
-            &automation_ui.timeout,
-            &automation_ui.failures,
-            &automation_ui.retention,
-        ] {
-            subscriptions.push(cx.subscribe(input, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        }
-        for input in [&automation_ui.objective, &automation_ui.expected] {
-            subscriptions.push(cx.subscribe(input, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        }
         for input in research_models
             .iter()
             .chain([&global_model, &fallback_model])
@@ -945,7 +875,6 @@ impl TaskApp {
             floating_toasts: Vec::new(),
             next_floating_toast_id: 1,
             last_floating_toast_text: String::new(),
-            last_floating_automation_feedback: None,
             live_deferred_after_run: std::collections::VecDeque::new(),
             live_deferred_recovery: false,
             quit_requested: false,
@@ -957,7 +886,6 @@ impl TaskApp {
             pending_workspace_switch: None,
             live_recovery_path: None,
             history_reader: None,
-            history_cache: std::collections::BTreeMap::new(),
             run_body_state: std::collections::BTreeMap::new(),
             history_request_seq: 0,
             pending_result_navigation: None,
@@ -1057,7 +985,6 @@ impl TaskApp {
             pending_material_job: None,
             material_cleanup_reserved: Vec::new(),
             pending_cleanup_retry: Vec::new(),
-            undo_invalidation: None,
             pending_commit: None,
             pending_stop: None,
             pending_dispatch: None,
@@ -1089,8 +1016,6 @@ impl TaskApp {
             qa_dispatch_fake: None,
             #[cfg(feature = "qa")]
             qa_storage_writes: std::cell::Cell::new(0),
-            stop_intents: vec![],
-            stop_journal_error: None,
             focus,
             modal_focus: cx.focus_handle(),
             new_project: None,
@@ -1141,7 +1066,6 @@ impl TaskApp {
             sidebar_surface: None,
             brand_overlay: None,
             content_surface: None,
-            automation_result_surface: None,
             footer_bar: None,
             materials_focus: cx.focus_handle(),
             attachment_status: String::new(),
@@ -1157,15 +1081,7 @@ impl TaskApp {
             render_executions: Default::default(),
             render_status_epoch: Default::default(),
             collection_cache: Default::default(),
-            automation_ui,
             navigation: crate::navigation_context_app::NavigationState::new(),
-            automation_generation: 0,
-            automation_timer_armed: false,
-            automation_fake_mode: false,
-            automation_fake_hold: false,
-            automation_backoff_until: None,
-            automation_started: Default::default(),
-            automation_fake: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1254,7 +1170,6 @@ impl TaskApp {
         if !self.live_persistence_active() {
             self.adopt_saved_store(staged);
         }
-        self.undo_invalidation = None;
         if acceptance.is_durable() && !self.live_persistence_active() {
             // The synchronous path already completed the continuation.
         }
@@ -1272,8 +1187,7 @@ impl TaskApp {
     /// records only its own write set; there is no whole-Store staging clone.
     /// A failed durable save rolls the command back through that same write set.
     /// In central server mode ordinary Research edits are server commands; the
-    /// local Store is never mutated optimistically. Local Automation rows keep
-    /// the existing local command path.
+    /// local Store is never mutated optimistically.
     fn intercept_server_domain_command(
         &mut self,
         command: &crate::scoped_domain::DomainCommand,
@@ -1283,26 +1197,6 @@ impl TaskApp {
         if !self.server_research_mode() {
             return None;
         }
-        let goal_automation = |store: &Store, goal: u64| {
-            store
-                .task(goal)
-                .is_some_and(|task| store.task_is_automation_owned(task))
-        };
-        let task_automation = |store: &Store, task: u64| {
-            store
-                .task(task)
-                .is_some_and(|task| store.task_is_automation_owned(task))
-        };
-        let topic_automation = |store: &Store, topic: u64| {
-            store
-                .topic(topic)
-                .is_some_and(|topic| store.topic_is_automation_owned(topic))
-        };
-        let project_automation = |store: &Store, project: u64| {
-            store
-                .project(project)
-                .is_some_and(|project| project.kind == ProjectKind::Automation)
-        };
         match command {
             DomainCommand::ModelAgent { .. }
             | DomainCommand::FallbackModelAgent { .. }
@@ -1353,18 +1247,12 @@ impl TaskApp {
                 crate::server_client::ServerCommand::CreateProject { name: name.clone() }
             }
             DomainCommand::ProjectRename { project, name } => {
-                if project_automation(&self.store, *project) {
-                    return None;
-                }
                 crate::server_client::ServerCommand::PatchProject {
                     id: *project,
                     body: serde_json::json!({ "name": name }),
                 }
             }
-            DomainCommand::ProjectDirectory { project, .. } => {
-                if project_automation(&self.store, *project) {
-                    return None;
-                }
+            DomainCommand::ProjectDirectory { .. } => {
                 self.show_save_error(
                     "Working folders are managed on the central server and cannot be changed from this Mac.",
                     cx,
@@ -1372,66 +1260,54 @@ impl TaskApp {
                 return Some(None);
             }
             DomainCommand::TopicCreate { project, name } => {
-                if project_automation(&self.store, *project) {
-                    return None;
-                }
                 crate::server_client::ServerCommand::CreateTopic {
                     project: *project,
                     name: name.clone(),
                 }
             }
             DomainCommand::TopicRename { topic, name } => {
-                if topic_automation(&self.store, *topic) {
-                    return None;
-                }
                 crate::server_client::ServerCommand::PatchTopic {
                     id: *topic,
                     body: serde_json::json!({ "name": name }),
                 }
             }
             DomainCommand::TopicArchive { topic, archived } => {
-                if topic_automation(&self.store, *topic) {
-                    return None;
-                }
                 crate::server_client::ServerCommand::PatchTopic {
                     id: *topic,
                     body: serde_json::json!({ "archived": archived }),
                 }
             }
-            DomainCommand::TopicMove { topic, .. } => {
-                if topic_automation(&self.store, *topic) {
-                    return None;
-                }
+            DomainCommand::TopicMove { .. } => {
                 self.show_save_error(
                     "Moving topics between projects is not available in central server mode.",
                     cx,
                 );
                 return Some(None);
             }
-            DomainCommand::GoalTopic { goal, .. } if !goal_automation(&self.store, *goal) => {
+            DomainCommand::GoalTopic { .. } => {
                 self.show_save_error(
                     "Goal and topic links are managed by the central server.",
                     cx,
                 );
                 return Some(None);
             }
-            DomainCommand::TaskParent { task, .. } if !task_automation(&self.store, *task) => {
+            DomainCommand::TaskParent { .. } => {
                 self.show_save_error("Task parents are managed by the central server.", cx);
                 return Some(None);
             }
-            DomainCommand::TaskTitle { task, .. } if !task_automation(&self.store, *task) => {
+            DomainCommand::TaskTitle { .. } => {
                 self.show_save_error("Task titles are managed by the central server.", cx);
                 return Some(None);
             }
-            DomainCommand::TaskLabels { task, .. } if !task_automation(&self.store, *task) => {
+            DomainCommand::TaskLabels { .. } => {
                 self.show_save_error("Task labels are managed by the central server.", cx);
                 return Some(None);
             }
-            DomainCommand::TaskArchive { task, .. } if !task_automation(&self.store, *task) => {
+            DomainCommand::TaskArchive { .. } => {
                 self.show_save_error("Task archiving is managed by the central server.", cx);
                 return Some(None);
             }
-            DomainCommand::RestoreArchived { task } if !task_automation(&self.store, *task) => {
+            DomainCommand::RestoreArchived { .. } => {
                 self.show_save_error("Task restore is managed by the central server.", cx);
                 return Some(None);
             }
@@ -1490,7 +1366,6 @@ impl TaskApp {
                 return None;
             }
         };
-        self.undo_invalidation = None;
         if !acceptance.is_durable() {
             self.toast = "Saving…".into();
         }
@@ -1517,13 +1392,6 @@ impl TaskApp {
         cx: &mut Context<Self>,
     ) -> Option<crate::scoped_domain::DomainOutcome> {
         self.apply_domain_command(command, message, false, cx)
-    }
-
-    /// Automation definitions, occurrences, approvals and cursors are never
-    /// recorded as Undo entries, so there is no whole-store snapshot to
-    /// invalidate. The guard remains as the single lifecycle call point.
-    pub(crate) fn invalidate_undo_for_automation(&mut self) {
-        self.undo_invalidation = None;
     }
 
     pub fn show_save_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -1620,8 +1488,7 @@ impl TaskApp {
         };
         match page.owner() {
             crate::navigation_route::ResultOwner::Task(task)
-            | crate::navigation_route::ResultOwner::Goal { goal: task }
-            | crate::navigation_route::ResultOwner::AutomationTask { task, .. } => Some(task),
+            | crate::navigation_route::ResultOwner::Goal { goal: task } => Some(task),
             _ => None,
         }
     }
@@ -1671,16 +1538,6 @@ impl TaskApp {
             self.settings_scroll.offset().x.as_f32(),
             self.settings_scroll.offset().y.as_f32(),
         );
-        scroll.set(
-            ScrollKey::Dialog,
-            self.automation_ui.dialog_scroll.offset().x.as_f32(),
-            self.automation_ui.dialog_scroll.offset().y.as_f32(),
-        );
-        scroll.set(
-            ScrollKey::PeriodBody,
-            self.automation_ui.scroll.offset().x.as_f32(),
-            self.automation_ui.scroll.offset().y.as_f32(),
-        );
         ReturnFrame {
             route: self.nav.route().clone(),
             overlays: self.nav.overlays().to_vec(),
@@ -1689,8 +1546,7 @@ impl TaskApp {
             page: PageState {
                 query: self.query(),
                 all_status: self.all_status,
-                results_filter: self.automation_ui.result_filter,
-                history_limit: self.automation_ui.history_limit,
+                history_limit: 20,
                 settings_tab: self.settings_section(),
             },
         }
@@ -1716,7 +1572,6 @@ impl TaskApp {
         &mut self,
     ) -> Result<crate::navigation_route::NavEffect, crate::navigation_route::NavReject> {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         self.nav.back(&self.store)
     }
 
@@ -1730,28 +1585,6 @@ impl TaskApp {
         use crate::navigation_route::ScrollKey;
         self.all_status = frame.page.all_status;
         self.navigation.settings_section = frame.page.settings_tab;
-        self.automation_ui.result_filter = frame.page.results_filter;
-        self.automation_ui.history_limit = frame.page.history_limit;
-        match &frame.route {
-            crate::navigation_route::Route::AutomationList => {
-                self.automation_ui.selected = None;
-                self.automation_ui.creating = false;
-                self.automation_ui.editing = None;
-            }
-            crate::navigation_route::Route::AutomationDetail(page) => {
-                self.automation_ui.selected = Some(page.automation());
-                self.automation_ui.creating = false;
-                self.automation_ui.editing = None;
-            }
-            crate::navigation_route::Route::AutomationEditor(page) => {
-                self.automation_ui.creating = true;
-                self.automation_ui.editing = page.editing();
-                if let Some(id) = page.editing() {
-                    self.automation_ui.selected = Some(id);
-                }
-            }
-            _ => {}
-        }
         let query = frame.page.query.clone();
         let _ = self.nav.set_research_query(query.clone());
         self.search
@@ -1776,14 +1609,6 @@ impl TaskApp {
         }
         if let Some((x, y)) = frame.scroll.get(ScrollKey::Settings) {
             self.settings_scroll.set_offset(point(px(x), px(y)));
-        }
-        if let Some((x, y)) = frame.scroll.get(ScrollKey::Dialog) {
-            self.automation_ui
-                .dialog_scroll
-                .set_offset(point(px(x), px(y)));
-        }
-        if let Some((x, y)) = frame.scroll.get(ScrollKey::PeriodBody) {
-            self.automation_ui.scroll.set_offset(point(px(x), px(y)));
         }
     }
 
@@ -1815,7 +1640,6 @@ impl TaskApp {
             let mut planning_run = None;
             if let Some(run) = selected_run
                 && let Some(owner) = run.planning_owner.as_ref()
-                && owner.automation_id.is_none()
                 && self
                     .store
                     .research_requests()
@@ -1836,24 +1660,9 @@ impl TaskApp {
         };
         let owner = match self.store.task(context) {
             None => return,
-            Some(task) if task.automation_id.is_some() => {
-                match self.store.automation_period_for_task(context) {
-                    Some((automation, occurrence)) => ResultOwner::AutomationTask {
-                        automation,
-                        occurrence,
-                        task: context,
-                    },
-                    None => return,
-                }
-            }
             Some(_) => match selected_run {
-                Some(run) if run.task_id == context && !self.store.run_is_automation_owned(run) => {
-                    ResultOwner::Task(context)
-                }
-                Some(run)
-                    if !self.store.run_is_automation_owned(run)
-                        && self.store.owning_research_goal(run.task_id) == Some(context) =>
-                {
+                Some(run) if run.task_id == context => ResultOwner::Task(context),
+                Some(run) if self.store.owning_research_goal(run.task_id) == Some(context) => {
                     ResultOwner::Goal { goal: context }
                 }
                 // A stale/unrelated run must not make the explicit context
@@ -1881,71 +1690,9 @@ impl TaskApp {
         self.navigation.selected_attempt = run;
     }
 
-    /// Automation detail identity carried by the typed route.
-    pub(crate) fn automation_detail_id(&self) -> Option<u64> {
-        match self.nav.route() {
-            crate::navigation_route::Route::AutomationDetail(page) => Some(page.automation()),
-            _ => None,
-        }
-    }
-    /// Occurrence currently open in the period overlay, if any.
-    pub(crate) fn period_overlay(&self) -> Option<u64> {
-        match self
-            .nav
-            .overlay(crate::navigation_route::OverlayKind::AutomationPeriod)
-        {
-            Some(crate::navigation_route::Overlay::AutomationPeriod { occurrence, .. }) => {
-                Some(occurrence)
-            }
-            _ => None,
-        }
-    }
 
-    /// Push the period overlay over its explicit detail/results base. A period
-    /// opened from anywhere else installs the owning detail page first.
-    pub(crate) fn push_period_overlay(&mut self, occurrence: u64) -> bool {
-        self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
-        use crate::navigation_route::{Overlay, Route};
-        let Some(value) = self.store.occurrence(occurrence) else {
-            return false;
-        };
-        let automation = value.automation_id;
-        let base_ok = match self.nav.route() {
-            Route::AutomationDetail(page) => page.automation() == automation,
-            Route::AutomationResults(_) => true,
-            _ => false,
-        };
-        if !base_ok {
-            let route = Route::automation_detail(automation);
-            if !self.install_route(route) {
-                return false;
-            }
-            self.automation_ui.selected = Some(automation);
-        }
-        self.nav
-            .push_overlay(
-                &self.store,
-                Overlay::AutomationPeriod {
-                    automation,
-                    occurrence,
-                },
-            )
-            .is_ok()
-    }
-
-    pub(crate) fn close_period_overlay(&mut self) -> bool {
-        self.automation_ui.pending_period = None;
-        self.nav
-            .remove_overlay(
-                &self.store,
-                crate::navigation_route::OverlayKind::AutomationPeriod,
-            )
-            .is_ok()
-    }
 
     pub(crate) fn clear_typed_overlays(&mut self) {
-        self.automation_ui.pending_period = None;
         self.nav.clear_overlays();
     }
 
@@ -1965,7 +1712,6 @@ impl TaskApp {
 
     pub(crate) fn push_task_editor_overlay(&mut self, task: u64) -> bool {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         self.nav
             .push_overlay(
                 &self.store,
@@ -1983,43 +1729,6 @@ impl TaskApp {
             .is_ok()
     }
 
-    /// Settings over the currently selected automation detail.
-    pub(crate) fn settings_overlay(&self) -> bool {
-        matches!(
-            self.nav
-                .overlay(crate::navigation_route::OverlayKind::AutomationSettings),
-            Some(crate::navigation_route::Overlay::AutomationSettings { .. })
-        )
-    }
-
-    pub(crate) fn open_settings_overlay(&mut self) -> bool {
-        self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
-        use crate::navigation_route::{Overlay, Route};
-        let Some(automation) = self.automation_ui.selected else {
-            return false;
-        };
-        if !matches!(self.nav.route(), Route::AutomationDetail(page) if page.automation() == automation)
-        {
-            if !self.install_route(Route::automation_detail(automation)) {
-                return false;
-            }
-        }
-        let _ = self.close_period_overlay();
-        self.nav
-            .push_overlay(&self.store, Overlay::AutomationSettings { automation })
-            .is_ok()
-    }
-
-    pub(crate) fn close_settings_overlay(&mut self) -> bool {
-        self.nav
-            .remove_overlay(
-                &self.store,
-                crate::navigation_route::OverlayKind::AutomationSettings,
-            )
-            .is_ok()
-    }
-
     pub(crate) fn planning_attempt_overlay(&self) -> Option<u64> {
         match self
             .nav
@@ -2032,15 +1741,12 @@ impl TaskApp {
 
     pub(crate) fn push_planning_attempt_overlay(&mut self, run: u64) -> bool {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
-        let from_settings = self.settings_overlay();
         match self
             .nav
-            .with_planning_attempt(&self.store, run, from_settings)
+            .with_planning_attempt(&self.store, run, false)
         {
             Ok(nav) => {
                 self.nav = nav;
-                self.automation_ui.planning_attempt_origin_settings = from_settings;
                 true
             }
             Err(_) => false,
@@ -2073,9 +1779,9 @@ impl TaskApp {
 
     fn initial_nav(store: &Store) -> crate::navigation_route::NavState {
         use crate::navigation_route::{NavState, Route};
-        let preferred = Route::for_scope(&Scope::Project(1), AllStatus::All, None, 20);
+        let preferred = Route::for_scope(&Scope::Project(1), AllStatus::All);
         NavState::new(store, preferred).unwrap_or_else(|_| {
-            let fallback = Route::for_scope(&Scope::All, AllStatus::All, None, 20);
+            let fallback = Route::for_scope(&Scope::All, AllStatus::All);
             NavState::new(store, fallback).expect("All research is always a valid route")
         })
     }
@@ -2086,13 +1792,8 @@ impl TaskApp {
                 crate::navigation_route::SettingsPage::new(self.settings_section()),
             );
         }
-        crate::navigation_route::Route::for_scope(
-            scope,
-            self.all_status,
-            self.automation_ui.result_filter,
-            self.automation_ui.history_limit,
-        )
-        .with_research_query(self.query())
+        crate::navigation_route::Route::for_scope(scope, self.all_status)
+            .with_research_query(self.query())
     }
 
     /// Apply a route derived from the current page preferences. A rejected
@@ -2100,7 +1801,6 @@ impl TaskApp {
     /// return history; the caller may surface the returned `false` as a notice.
     pub(crate) fn install_route(&mut self, route: crate::navigation_route::Route) -> bool {
         self.pending_result_navigation = None;
-        self.automation_ui.pending_period = None;
         if self.nav.replace_route(&self.store, route.clone()).is_ok() {
             return true;
         }
@@ -2120,9 +1820,7 @@ impl TaskApp {
             }
             Route::ResearchResult(page) => Route::research_list(
                 match page.owner() {
-                    ResultOwner::Task(task)
-                    | ResultOwner::Goal { goal: task }
-                    | ResultOwner::AutomationTask { task, .. } => self
+                    ResultOwner::Task(task) | ResultOwner::Goal { goal: task } => self
                         .store
                         .task(task)
                         .map(|task| {
@@ -2141,11 +1839,7 @@ impl TaskApp {
                 },
                 self.all_status,
             ),
-            Route::AutomationDetail(_) | Route::AutomationEditor(_) => Route::AutomationList,
-            Route::AutomationResults(_) => {
-                Route::automation_results(None, self.automation_ui.history_limit.max(1))
-            }
-            Route::MarketResearch | Route::Settings(_) | Route::AutomationList => {
+            Route::MarketResearch | Route::Settings(_) => {
                 Route::research_list(ResearchScope::All, self.all_status)
             }
         }
@@ -2173,9 +1867,7 @@ impl TaskApp {
 
     pub fn navigate(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.park_research_composer(cx);
-        let removed_modal_focus = self.period_overlay().is_some()
-            || self.settings_overlay()
-            || self.task_editor_overlay().is_some()
+        let removed_modal_focus = self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
             || self.task_detail_modal.is_some();
@@ -2198,11 +1890,6 @@ impl TaskApp {
         };
         if let Some(project) = project {
             self.remember_active_project(project);
-        }
-        if scope == Scope::Automations {
-            self.automation_ui.selected = None;
-            self.automation_ui.creating = false;
-            self.automation_ui.feedback = None;
         }
         let route = self.route_for_scope(&scope);
         if !self.install_route(route) {
@@ -2322,9 +2009,7 @@ impl TaskApp {
         if self.store.task(id).is_none() {
             return;
         }
-        let removed_modal_focus = self.period_overlay().is_some()
-            || self.settings_overlay()
-            || self.task_editor_overlay().is_some()
+        let removed_modal_focus = self.task_editor_overlay().is_some()
             || self.previous_versions_task.is_some()
             || self.research_save_impact.is_some()
             || self.task_detail_modal.is_some();
@@ -2380,16 +2065,10 @@ impl TaskApp {
                 .unwrap_or_default(),
             Scope::Archive => crate::i18n::tr_string("Archive"),
             Scope::Research => crate::i18n::tr_string("Market research"),
-            Scope::Automations => crate::i18n::tr_string("Automations"),
-            Scope::AutomationRuns => crate::i18n::tr_string("Automation results"),
             Scope::Settings => crate::i18n::tr_string("Settings"),
         }
     }
     pub fn matches_scope(&self, t: &Task) -> bool {
-        // Automation research is reached from its own history, never the ordinary research list.
-        if t.automation_id.is_some() {
-            return false;
-        }
         if self.store.task_is_archived(t.id) != (self.scope() == Scope::Archive) {
             return false;
         }
@@ -2632,7 +2311,6 @@ impl TaskApp {
                 self.pending_task_edit = None;
                 self.pending_comment_edit = None;
                 self.research_save_impact = None;
-                self.undo_invalidation = None;
                 crate::appearance::apply(self.store.appearance(), Some(window), cx);
                 self.tabs.retain(|id| self.store.task(*id).is_some());
                 self.reconcile_nav_after_store_change();
@@ -2669,7 +2347,6 @@ impl TaskApp {
                 self.pending_task_edit = None;
                 self.pending_comment_edit = None;
                 self.research_save_impact = None;
-                self.undo_invalidation = None;
                 crate::appearance::apply(self.store.appearance(), Some(window), cx);
                 self.refresh_research_inputs(window, cx);
                 self.refresh_global_model_input(window, cx);
@@ -2699,7 +2376,6 @@ impl TaskApp {
                 if !self.live_persistence_active() {
                     self.adopt_saved_store(staged);
                 }
-                self.undo_invalidation = None;
                 crate::appearance::apply(self.store.appearance(), None, cx);
                 let appearance = self.store.appearance();
                 let _ = crate::workspace::save_appearance_hint(appearance);
@@ -2751,7 +2427,6 @@ impl TaskApp {
                         return;
                     }
                 };
-                self.undo_invalidation = None;
                 self.tabs.retain(|id| self.store.task(*id).is_some());
                 self.reconcile_nav_after_store_change();
                 if let Scope::Project(id) = self.scope()
@@ -2885,12 +2560,7 @@ impl TaskApp {
                 }
                 // Stop intents are loaded and reconciled before recovery can
                 // enqueue or start anything. A malformed journal blocks recovery.
-                let stop_ready = self.prepare_stop_recovery(cx);
-                if stop_ready {
-                    self.recover_automations(cx);
-                } else {
-                    self.cancel_automation_timer();
-                }
+                self.prepare_stop_recovery(cx);
             }
             Err(e) => {
                 self.storage_error = e;
@@ -2934,14 +2604,7 @@ impl TaskApp {
             }
         }
         self.storage = Some(storage);
-        let stop_ready = self.prepare_stop_recovery(cx);
-        if stop_ready {
-            // Automations are device-local in hybrid mode; recover interrupted
-            // local occurrences on startup and arm the schedule timer.
-            self.recover_automations(cx);
-        } else {
-            self.cancel_automation_timer();
-        }
+        self.prepare_stop_recovery(cx);
     }
 
     pub(crate) fn hydrate_loaded_store(
@@ -2955,17 +2618,13 @@ impl TaskApp {
         crate::i18n::set_active(self.store.interface_language());
         window.set_window_title(&crate::i18n::tr_string("What the hell are you planning?"));
         self.refresh_localized_placeholders(window, cx);
-        self.automation_ui.clear_store_caches();
         self.render_statuses.borrow_mut().clear();
         self.render_executions.borrow_mut().clear();
         self.restore_sidebar();
         if remote {
             // Remote workspaces share D1 with other online devices, so local
             // startup must never mark peer in-flight research runs/jobs as
-            // interrupted; automations are strictly local to this device.
-            self.store.recover_interrupted_automation_runs();
-            self.recover_automation_publications();
-            self.recover_automation_notifications();
+            // interrupted.
         } else {
             self.store.recover_interrupted_runs();
             self.recover_publications();
@@ -3149,14 +2808,6 @@ impl TaskApp {
             || self.pending_dispatch.is_some()
         {
             self.retry_pending_saves(cx);
-            cx.notify();
-            return;
-        }
-        if !self.stop_intents.is_empty() || self.stop_journal_error.is_some() {
-            let ready = self.prepare_stop_recovery(cx);
-            if ready {
-                self.recover_automations(cx);
-            }
             cx.notify();
             return;
         }

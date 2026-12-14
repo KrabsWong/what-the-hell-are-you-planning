@@ -13,71 +13,20 @@ use gpui_kit::{
 use std::sync::mpsc;
 
 impl TaskApp {
-    pub(crate) fn enqueue_topic_notification(&mut self, topic: u64, occurrence: Option<u64>) {
+    pub(crate) fn enqueue_topic_notification(&mut self, topic: u64) {
         if !self.store.notification_config().enabled {
             return;
         }
-        if let Some(occurrence) = occurrence {
-            let automation = self
-                .store
-                .occurrence(occurrence)
-                .map(|value| value.automation_id)
-                .unwrap_or_default();
-            if !self.store.automation_notification_enabled(automation) {
-                return;
-            }
-        }
-        let allow_automation = self
-            .store
-            .topic(topic)
-            .is_some_and(|topic| topic.automation_id.is_some());
-        if let Some(occurrence) = occurrence {
-            let automation = self
-                .store
-                .occurrence(occurrence)
-                .map(|value| value.automation_id)
-                .unwrap_or_default();
-            if !self.store.automation_publish_enabled(automation) {
-                // Without a publication there is no online URL to wait for, so
-                // send the answer-first summary directly instead of stranding
-                // the notification job in the waiting state.
-                let Some((title, markdown)) = self
-                    .store
-                    .topic_share_content_with_mode(topic, allow_automation)
-                else {
-                    return;
-                };
-                let summary = crate::notification::publication_summary(&markdown);
-                let fingerprint = fingerprint(&self.store.report_publishing(), &title, &markdown);
-                self.store.enqueue_direct_topic_notification_job(
-                    topic,
-                    occurrence,
-                    title,
-                    summary,
-                    fingerprint,
-                    chrono::Utc::now().timestamp(),
-                );
-                return;
-            }
-        }
-        if self
-            .store
-            .topic_publication_blocker_with_mode(topic, allow_automation)
-            .is_some()
-        {
+        if self.store.topic_publication_blocker(topic).is_some() {
             return;
         }
-        let Some((title, markdown)) = self
-            .store
-            .topic_share_content_with_mode(topic, allow_automation)
-        else {
+        let Some((title, markdown)) = self.store.topic_share_content(topic) else {
             return;
         };
         let fingerprint = fingerprint(&self.store.report_publishing(), &title, &markdown);
         let summary = crate::notification::publication_summary(&markdown);
         self.store.enqueue_notification_job(
             topic,
-            occurrence,
             title,
             summary,
             fingerprint,
@@ -86,31 +35,22 @@ impl TaskApp {
     }
 
     pub(crate) fn recover_publications(&mut self) {
-        self.recover_publications_filtered(false);
-    }
-
-    pub(crate) fn recover_automation_publications(&mut self) {
-        self.recover_publications_filtered(true);
-    }
-
-    fn recover_publications_filtered(&mut self, automation_only: bool) {
         self.publishing_scan_requested = true;
         let ids: Vec<String> = self
             .store
             .publications()
             .iter()
             .filter(|publication| {
-                (!automation_only || self.store.publication_is_automation_owned(publication))
-                    && matches!(
-                        publication.status.as_str(),
-                        "Publishing"
-                            | "Generating HTML"
-                            | "Fetching repository"
-                            | "Preparing report commit"
-                            | "Checking outgoing history"
-                            | "Pushing to GitHub"
-                            | "Pushed · verifying live page"
-                    )
+                matches!(
+                    publication.status.as_str(),
+                    "Publishing"
+                        | "Generating HTML"
+                        | "Fetching repository"
+                        | "Preparing report commit"
+                        | "Checking outgoing history"
+                        | "Pushing to GitHub"
+                        | "Pushed · verifying live page"
+                )
             })
             .map(|publication| publication.id.clone())
             .collect();
@@ -212,12 +152,7 @@ impl TaskApp {
         cx.notify();
     }
     pub(crate) fn request_topic_publication(&mut self, topic: u64, cx: &mut Context<Self>) {
-        if self.server_research_mode()
-            && self
-                .store
-                .topic(topic)
-                .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
-        {
+        if self.server_research_mode() {
             let id = current_publication_index(&self.store.publications(), topic)
                 .map(|index| self.store.publications()[index].id.clone());
             let command = match id {
@@ -246,21 +181,14 @@ impl TaskApp {
             self.show_action_error(error, cx);
             return;
         }
-        let allow_automation = self
-            .store
-            .topic(topic)
-            .is_some_and(|topic| topic.automation_id.is_some());
         if let Some(blocker) = self
             .store
-            .topic_publication_blocker_with_mode(topic, allow_automation)
+            .topic_publication_blocker(topic)
         {
             self.show_action_error(blocker, cx);
             return;
         }
-        let Some((title, markdown)) = self
-            .store
-            .topic_share_content_with_mode(topic, allow_automation)
-        else {
+        let Some((title, markdown)) = self.store.topic_share_content(topic) else {
             self.show_action_error(
                 "Could not prepare the report for this period.".to_string(),
                 cx,
@@ -294,7 +222,7 @@ impl TaskApp {
         self.start_publication(&id, cx);
     }
 
-    /// Shared by the Topic page and the automation period result dialog so a
+    /// Shared by the Topic page and the report result dialog so a
     /// manual publish always gives visible feedback and respects state.
     pub(crate) fn perform_publication_action(
         &mut self,
@@ -386,32 +314,8 @@ impl TaskApp {
                     .into(),
             );
         };
-        let mut local_db: Option<crate::sqlite_v4::SqliteV4> = None;
         for run_id in targets {
-            let is_local_automation = self
-                .store
-                .runs()
-                .iter()
-                .find(|run| run.id == run_id)
-                .is_some_and(|run| self.store.run_is_automation_owned(run));
-            let body = if is_local_automation {
-                let db = match local_db.as_ref() {
-                    Some(db) => db,
-                    None => {
-                        let opened = crate::sqlite_v4::SqliteV4::open(
-                            &runtime.local_automations_db,
-                            &runtime.data_dir,
-                            runtime.local_automations_incarnation,
-                        )
-                        .map_err(|error| format!("Could not open saved report content: {error}"))?;
-                        local_db = Some(opened);
-                        local_db.as_ref().expect("local automation db")
-                    }
-                };
-                db.body(run_id).map_err(|error| {
-                    format!("Could not load saved research result {run_id}: {error}")
-                })?
-            } else if allow_remote_network {
+            let body = if allow_remote_network {
                 crate::history_reader::remote_body(&runtime.api, run_id).map_err(|error| {
                     format!("Could not load saved research result {run_id}: {error}")
                 })?
@@ -435,11 +339,7 @@ impl TaskApp {
                 .iter()
                 .find(|publication| publication.id == id)
                 .map(|publication| publication.topic);
-            if topic.is_none_or(|topic| {
-                self.store
-                    .topic(topic)
-                    .is_some_and(|topic| !self.store.topic_is_automation_owned(topic))
-            }) {
+            if topic.is_none_or(|topic| self.store.topic(topic).is_some()) {
                 if let Err(error) = self.submit_server_command(
                     "Publishing the report on the central server",
                     crate::server_client::ServerCommand::Publish {
@@ -595,24 +495,13 @@ impl TaskApp {
         self.publishing_scan_requested = false;
         let topics: Vec<u64> = self.store.topics().iter().map(|topic| topic.id).collect();
         for topic in topics {
-            let allow_automation = self
-                .store
-                .topic(topic)
-                .is_some_and(|topic| topic.automation_id.is_some());
-            if self
-                .store
-                .topic_publication_blocker_with_mode(topic, allow_automation)
-                .is_some()
-            {
+            if self.store.topic_publication_blocker(topic).is_some() {
                 continue;
             }
             if self.prepare_topic_publication_bodies(topic, false).is_err() {
                 continue;
             }
-            let Some((title, markdown)) = self
-                .store
-                .topic_share_content_with_mode(topic, allow_automation)
-            else {
+            let Some((title, markdown)) = self.store.topic_share_content(topic) else {
                 continue;
             };
             let fingerprint = fingerprint(&self.store.report_publishing(), &title, &markdown);
@@ -663,7 +552,7 @@ impl TaskApp {
                         }))
                 )
             )
-            .child(label("New reports are grouped under research/ and automations/. Existing report URLs stay unchanged.", cx))
+            .child(label("New reports are grouped under research/. Existing report URLs stay unchanged.", cx))
             .child(label("Keep the repository private. EdgeOne must deploy this branch.", cx))
             .child(row().items_center().justify_between().gap_2().w_full().pr_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable("Completion notifications")))
@@ -1304,22 +1193,10 @@ mod tests {
             publication.url(),
             format!("https://report.krabs.wang/research/{}/", publication.id)
         );
-        publication.path_prefix = "automations/7/12".into();
-        assert_eq!(
-            publication.remote_dir(),
-            format!("automations/7/12/{}", publication.id)
-        );
-        assert_eq!(
-            publication.url(),
-            format!(
-                "https://report.krabs.wang/automations/7/12/{}/",
-                publication.id
-            )
-        );
     }
 
     #[test]
-    fn new_publications_are_grouped_by_origin_and_legacy_ones_keep_their_root() {
+    fn new_publications_are_grouped_under_research_and_legacy_ones_keep_their_root() {
         use super::{claim_publication, fingerprint};
         let config = PublishingConfig::default();
         let mut store = Store::empty();
@@ -1355,28 +1232,6 @@ mod tests {
                 "https://report.krabs.wang/research/{}/",
                 store.publications()[0].id
             )
-        );
-
-        let automation_topic = store.create_topic(1, "Automation").unwrap();
-        store.topic_mut(automation_topic).unwrap().automation_id = Some(42);
-        claim_publication(
-            &mut store,
-            automation_topic,
-            config,
-            "Automation".into(),
-            "Report".into(),
-            "automation-snapshot".into(),
-        )
-        .unwrap();
-        let automation = store
-            .publications()
-            .iter()
-            .find(|p| p.topic == automation_topic)
-            .unwrap();
-        assert_eq!(automation.path_prefix, "automations/42");
-        assert_eq!(
-            automation.remote_dir(),
-            format!("automations/42/{}", automation.id)
         );
     }
 }

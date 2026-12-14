@@ -29,17 +29,6 @@ fn sidecar(path: &Path) -> PathBuf {
 }
 
 pub fn normalize_loaded(store: &mut crate::domain::Store) -> Result<(), String> {
-    if store.automation_schema_version() == 0 {
-        store.set_automation_schema_version(crate::automation::AUTOMATION_SCHEMA_VERSION);
-    } else if store.automation_schema_version() > crate::automation::AUTOMATION_SCHEMA_VERSION {
-        return Err(format!(
-            "Unsupported automation schema version {} (expected {}). The workspace was left unchanged.",
-            store.automation_schema_version(),
-            crate::automation::AUTOMATION_SCHEMA_VERSION
-        ));
-    }
-    store.prune_orphan_occurrences();
-    store.validate_automation_integrity()?;
     store.normalize_topics();
     store.normalize_planning_ownership();
     Ok(())
@@ -47,6 +36,11 @@ pub fn normalize_loaded(store: &mut crate::domain::Store) -> Result<(), String> 
 
 fn recovery_sidecar(path: &Path) -> PathBuf {
     path.with_extension("live-recovery.json")
+}
+
+/// Location of the crash-recovery sidecar for one workspace database.
+pub(crate) fn recovery_path(path: &Path) -> PathBuf {
+    recovery_sidecar(path)
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -373,7 +367,7 @@ pub fn select_existing_reporting(
     let version = crate::sqlite_v4::schema_version(path)?;
     let incarnation_path = sidecar(path);
     match version {
-        4 => {
+        version if version >= 4 => {
             let incarnation = match read_sidecar(&incarnation_path)? {
                 Some(value) => value,
                 None => {

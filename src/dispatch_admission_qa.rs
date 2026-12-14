@@ -5,12 +5,6 @@
 //! production workspace is touched.
 
 use crate::app::{LaunchIntent, PendingDispatch, PreparedRunDispatch, TaskApp};
-use crate::automation::{
-    AutomationDefinition, AutomationOccurrence, AutomationOccurrenceSnapshot, AutomationPolicy,
-    AutomationShape, AutomationTemplate, DefinitionStatus, OccurrenceStatus, TriggerSource,
-    WindowRule,
-};
-use crate::automation_schedule::{Schedule, ScheduleSpec};
 use crate::dispatch_admission::FakeDispatchRunner;
 use crate::dispatch_admission::{AdmissionId, AdmissionUpdate, DispatchAdmissionAdapter};
 use crate::domain::{AgentRun, Store};
@@ -710,52 +704,6 @@ fn executor_driven_parallel_fanout_dispatch(root: &Path) {
     });
 }
 
-fn automation_occurrence(id: u64, run_id: u64, unread: bool) -> AutomationOccurrence {
-    let now = chrono::Utc::now().timestamp();
-    AutomationOccurrence {
-        id,
-        automation_id: 1,
-        definition_version: 1,
-        source: TriggerSource::Manual,
-        trigger_key: format!("manual:{id}"),
-        scheduled_for: None,
-        requested_at: Some(now),
-        actual_started_at: Some(now),
-        timezone: "UTC".into(),
-        reference_time: now,
-        data_window: crate::automation::TimeWindow::unresolved("qa"),
-        snapshot: AutomationOccurrenceSnapshot {
-            objective: "qa".into(),
-            expected_result: "qa".into(),
-            shape: Some(AutomationShape::Quick),
-            template: AutomationTemplate {
-                goals: Vec::new(),
-                window_rule: WindowRule::Unresolved,
-            },
-            models: std::array::from_fn(|_| "fixture/model".to_string()),
-            agents: [None, None, None, None],
-            materials: Vec::new(),
-            policy: AutomationPolicy::default(),
-            approval_version: 1,
-            approval_signature: "qa".into(),
-        },
-        status: OccurrenceStatus::Succeeded,
-        reason: None,
-        research_goal_id: None,
-        research_goal_ids: Vec::new(),
-        research_topic_id: None,
-        run_ids: vec![run_id],
-        final_run_id: Some(run_id),
-        unread,
-        skipped_count: 0,
-        skipped_from: None,
-        skipped_to: None,
-        created_at: now,
-        deadline_at: None,
-        retry_requested_at: None,
-    }
-}
-
 fn approved_goal_with_plan(root: &Path, plan: &str) -> (Store, u64, Vec<u64>) {
     let mut store = Store::empty();
     store.project_at_mut(0).unwrap().directory = root.to_string_lossy().into_owned();
@@ -1372,35 +1320,6 @@ fn render_wake_saves_idle_legacy_edit(root: &Path) {
     let task = store
         .create_research_goal("Render wake goal".into(), "Scope".into(), 1)
         .unwrap();
-    store.push_automation(AutomationDefinition {
-        id: 1,
-        version: 1,
-        project_id: 1,
-        shape: AutomationShape::Quick,
-        name: "Render wake QA".into(),
-        objective: "QA".into(),
-        expected_result: "QA".into(),
-        schedule: Schedule {
-            spec: ScheduleSpec::Interval { minutes: 1440 },
-            timezone: "UTC".into(),
-        },
-        status: DefinitionStatus::Draft,
-        template: None,
-        plan_binding: None,
-        approval: None,
-        policy: AutomationPolicy::default(),
-        cursor: None,
-        anchor: None,
-        consecutive_failures: 0,
-        attention_reason: None,
-        created_at: 0,
-        updated_at: 0,
-    });
-    let mut occurrence = automation_occurrence(900, 901, true);
-    occurrence.research_goal_id = Some(task);
-    occurrence.research_goal_ids = vec![task];
-    store.push_occurrence(occurrence);
-
     let path = directory.join("workspace.sqlite3");
     crate::sqlite_v4::SqliteV4::create_seeded(&path, &directory, INCARNATION, &store).unwrap();
     let storage = Storage::new(path.clone());
@@ -1446,94 +1365,6 @@ fn render_wake_saves_idle_legacy_edit(root: &Path) {
         std::thread::sleep(Duration::from_millis(4));
     }
     assert!(idle, "live startup did not become idle");
-
-    // Real idle mark-read mutation and persist, with no notify or start_pump.
-    cx.update_window(handle, |_, _, cx| {
-        app.update(cx, |a, _cx| {
-            a.store.mark_occurrence_read(900);
-            a.persist_if_changed(true);
-        });
-    })
-    .unwrap();
-    let pending_without_pump = cx.update(|cx| {
-        let a = app.read(cx);
-        !a.runtime_pump_active() && a.live_has_pending_receipts()
-    });
-    assert!(
-        pending_without_pump,
-        "mark-read must leave a receipt pending while the pump is idle: {}",
-        cx.update(|cx| {
-            let a = app.read(cx);
-            format!(
-                "pumping={} pending={} dirty={} unread={:?} occurrence={:?} live_active={}",
-                a.runtime_pump_active(),
-                a.live_has_pending_receipts(),
-                a.store.has_tracked_changes(),
-                a.store.occurrence(900).map(|value| value.unread),
-                a.store.occurrence(900).map(|value| value.id),
-                a.live_persistence_active(),
-            )
-        })
-    );
-
-    // A render is the only wake; no manual poll.
-    cx.update_window(handle, |_, w, cx| w.render_frame(cx))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut read_settled = false;
-    while Instant::now() < deadline {
-        cx.advance_clock(Duration::from_millis(40));
-        read_settled = cx.update(|cx| {
-            let a = app.read(cx);
-            !a.live_needs_pump()
-                && !a.runtime_pump_active()
-                && !a.store.has_tracked_changes()
-                && a.store.occurrence(900).is_some_and(|value| !value.unread)
-        });
-        if read_settled {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(4));
-    }
-    let read_settled = read_settled
-        || cx.update(|cx| {
-            let a = app.read(cx);
-            !a.live_needs_pump()
-                && !a.runtime_pump_active()
-                && !a.store.has_tracked_changes()
-                && a.store.occurrence(900).is_some_and(|value| !value.unread)
-        });
-    assert!(
-        read_settled,
-        "the render wake did not carry the mark-read receipt to a saved idle state: {}",
-        cx.update(|cx| {
-            let a = app.read(cx);
-            format!(
-                "pumping={} needs_pump={} pending={} dirty={} unread={:?} saved_unread={:?} primary={} followups={} live_failure={:?} storage_error={:?}",
-                a.runtime_pump_active(),
-                a.live_needs_pump(),
-                a.live_has_pending_receipts(),
-                a.store.has_tracked_changes(),
-                a.store.occurrence(900).map(|value| value.unread),
-                a.last_saved.occurrence(900).map(|value| value.unread),
-                a.live_primary.is_some(),
-                a.live_followups.len(),
-                a.live_failure,
-                a.storage_error,
-            )
-        })
-    );
-
-    let durable_read = crate::sqlite_v4::SqliteV4::open(&path, &directory, INCARNATION)
-        .unwrap()
-        .load_store()
-        .unwrap();
-    assert!(
-        durable_read
-            .occurrence(900)
-            .is_some_and(|value| !value.unread),
-        "the mark-read receipt must be durable in the workspace"
-    );
 
     // Representative other context-free legacy edit: mutate only the store and
     // persist, then rely on the same render wake.
@@ -1700,7 +1531,6 @@ fn resolve_claimed_ambiguity(root: &Path) {
                     .claim_launch(&AdmissionId {
                         operation_key: key.clone(),
                         run_id: run.id,
-                        occurrence: None,
                         generation: 1,
                     })
                     .unwrap();
@@ -1816,7 +1646,6 @@ fn rerun_resolution_admits_distinct_attempt(root: &Path) {
                     .claim_launch(&AdmissionId {
                         operation_key: key.clone(),
                         run_id: run.id,
-                        occurrence: None,
                         generation: 1,
                     })
                     .unwrap();
@@ -1917,7 +1746,6 @@ fn persisted_status_gates_claim_cleanup(root: &Path) {
                     .claim_launch(&AdmissionId {
                         operation_key: key.clone(),
                         run_id: run.id,
-                        occurrence: None,
                         generation: 1,
                     })
                     .unwrap();
@@ -2094,10 +1922,7 @@ pub fn crash_child() {
     }
     let (store, task) = fixture(&root);
     let run = queued_run(&store, task, 4_000);
-    let command = Command::DispatchRun {
-        occurrence: None,
-        run,
-    };
+    let command = Command::DispatchRun { run };
     let prepared = store
         .prepare_command(command.id(), CommandClass::StartOrExtend, command)
         .unwrap();

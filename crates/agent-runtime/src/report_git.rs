@@ -363,7 +363,6 @@ fn report_page_title(html: &str) -> String {
 fn report_group(relative: &str) -> &'static str {
     match relative.split('/').next().unwrap_or("") {
         "research" => "## Research reports",
-        "automations" => "## Automation reports",
         _ => "## Earlier reports",
     }
 }
@@ -386,7 +385,7 @@ fn collect_report_page(
     Ok(())
 }
 
-/// Walks the two report namespaces plus legacy root-level report directories.
+/// Walks the research namespace plus legacy root-level report directories.
 /// Private repository files at any level are skipped because only report-id
 /// leaf directories are collected.
 fn scan_report_pages(
@@ -419,13 +418,9 @@ fn scan_report_pages(
         };
         if is_report_id(&name) {
             collect_report_page(root, &child, out)?;
-        } else if relative.is_empty() && matches!(name.as_str(), "research" | "automations") {
+        } else if relative.is_empty() && name == "research" {
             scan_report_pages(root, &child, out)?;
-        } else if relative == "research"
-            || relative == "automations"
-            || relative.starts_with("research/")
-            || relative.starts_with("automations/")
-        {
+        } else if relative == "research" || relative.starts_with("research/") {
             scan_report_pages(root, &child, out)?;
         }
     }
@@ -919,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_report_namespaces_are_indexed_and_deployed() {
+    fn research_report_namespace_is_indexed_and_deployed() {
         let root = std::env::temp_dir().join(format!(
             "report-git-nested-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
@@ -927,23 +922,11 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let cleanup = Checkout(root.clone());
         let regular = "a".repeat(32);
-        let automated = "b".repeat(32);
         let regular_dir = root.join("research").join(&regular);
-        let automation_dir = root
-            .join("automations")
-            .join("7")
-            .join("12")
-            .join(&automated);
         fs::create_dir_all(&regular_dir).unwrap();
-        fs::create_dir_all(&automation_dir).unwrap();
         fs::write(
             regular_dir.join("index.html"),
             "<title>Regular report</title>body",
-        )
-        .unwrap();
-        fs::write(
-            automation_dir.join("index.html"),
-            "<title>Automation report</title>body",
         )
         .unwrap();
         fs::write(root.join("README.md"), "# Notes\n").unwrap();
@@ -951,13 +934,8 @@ mod tests {
         prepare_repository_index(&root, "https://reports.example.com").unwrap();
         let readme = fs::read_to_string(root.join("README.md")).unwrap();
         assert!(readme.contains("## Research reports"));
-        assert!(readme.contains("## Automation reports"));
         assert!(readme.contains("Regular report"));
-        assert!(readme.contains("Automation report"));
         assert!(readme.contains(&format!("https://reports.example.com/research/{regular}/")));
-        assert!(readme.contains(&format!(
-            "https://reports.example.com/automations/7/12/{automated}/"
-        )));
 
         let output = node_command()
             .arg("build-reports.mjs")
@@ -974,15 +952,6 @@ mod tests {
             public
                 .join("research")
                 .join(&regular)
-                .join("index.html")
-                .is_file()
-        );
-        assert!(
-            public
-                .join("automations")
-                .join("7")
-                .join("12")
-                .join(&automated)
                 .join("index.html")
                 .is_file()
         );

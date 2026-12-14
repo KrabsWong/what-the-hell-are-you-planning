@@ -25,7 +25,6 @@ pub fn run_failure_detail(run: &AgentRun) -> String {
             "[error] ",
             "[workspace] ",
             "[browser] ",
-            "[automation] ",
             "[recovery] ",
             "[research] ",
             "[process] ",

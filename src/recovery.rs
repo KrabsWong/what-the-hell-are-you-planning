@@ -183,10 +183,6 @@ impl TaskApp {
             || self.recovery.next_check.is_some()
             || !self.recovery.queue.is_empty()
     }
-    #[cfg(feature = "qa")]
-    pub(crate) fn recovery_check_in_flight(&self) -> bool {
-        self.recovery.receiver.is_some() || self.recovery.next_check.is_some()
-    }
     pub(crate) fn poll_recovery(&mut self, cx: &mut Context<Self>) {
         let mut updates = vec![];
         let mut disconnected = false;

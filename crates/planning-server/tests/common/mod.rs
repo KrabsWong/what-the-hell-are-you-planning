@@ -61,6 +61,9 @@ impl MockState {
 
 pub struct MockCloudflare {
     pub address: SocketAddr,
+    /// Locked counters shared with the worker thread. Read only by the e2e
+    /// matrix binary; other test binaries compile this fixture without it.
+    #[allow(dead_code)]
     inner: Arc<Mutex<Inner>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -105,20 +108,30 @@ impl MockCloudflare {
         format!("http://{}", self.address)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// How many full `/v1/bootstrap` hydrations the server requested.
+    ///
+    /// Read by the e2e matrix binary; every other test binary compiles this
+    /// shared fixture without using it.
+    #[allow(dead_code)]
     pub fn bootstrap_calls(&self) -> u64 {
         self.lock().bootstrap_calls
     }
 
     /// How many incremental `/v1/changes` hydrations the server requested.
+    ///
+    /// Read by the e2e matrix binary; every other test binary compiles this
+    /// shared fixture without using it.
+    #[allow(dead_code)]
     pub fn changes_calls(&self) -> u64 {
         self.lock().changes_calls
+    }
+
+    /// Shared fixture handle for counter assertions in the e2e matrix binary.
+    #[allow(dead_code)]
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn cloudflare_config(&self) -> CloudflareConfig {

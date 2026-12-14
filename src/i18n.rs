@@ -6,9 +6,9 @@
 
 use gpui_kit::SharedString;
 
-pub use planning_core::i18n::{
-    InterfaceLanguage, active, set_active, tr_result_gap_summary, tr_string,
-};
+pub use planning_core::i18n::{InterfaceLanguage, set_active, tr_result_gap_summary, tr_string};
+#[cfg(feature = "qa")]
+pub use planning_core::i18n::active;
 
 /// Translate an application-owned string for the active display language.
 /// Unknown values pass through unchanged so user content is preserved.

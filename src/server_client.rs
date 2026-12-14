@@ -29,20 +29,17 @@ use std::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
-/// The first startup bootstrap must fail promptly so the desktop can show a
-/// retry state instead of blocking on a cold or unreachable server.
-const STARTUP_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keep the transient stream bounded; the durable result replaces it on finish.
 const SERVER_RUN_TEXT_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ServerError {
     pub status: Option<u16>,
-    pub code: String,
     pub message: String,
 }
 
 impl ServerError {
+    #[cfg(test)]
     pub fn is_conflict(&self) -> bool {
         matches!(self.status, Some(409 | 422))
     }
@@ -50,7 +47,6 @@ impl ServerError {
     fn offline(message: impl Into<String>) -> Self {
         Self {
             status: None,
-            code: "offline".into(),
             message: message.into(),
         }
     }
@@ -162,7 +158,6 @@ impl ServerClient {
         let response = self.request(self.client.get(self.url(path)).timeout(timeout), false)?;
         response.json::<T>().map_err(|error| ServerError {
             status: None,
-            code: "decode".into(),
             message: format!("Invalid server response for {path}: {error}"),
         })
     }
@@ -175,7 +170,6 @@ impl ServerClient {
         let response = self.request(builder, true)?;
         response.json::<T>().map_err(|error| ServerError {
             status: None,
-            code: "decode".into(),
             message: format!("Invalid server response for {path}: {error}"),
         })
     }
@@ -189,10 +183,6 @@ impl ServerClient {
         timeout: Duration,
     ) -> Result<BootstrapResponse, ServerError> {
         self.get_json_with_timeout("/v1/bootstrap", timeout)
-    }
-
-    pub fn bootstrap_for_startup(&self) -> Result<BootstrapResponse, ServerError> {
-        self.bootstrap_with_timeout(STARTUP_BOOTSTRAP_TIMEOUT)
     }
 
     pub fn run_body(&self, run_id: u64) -> Result<Option<String>, ServerError> {
@@ -221,11 +211,6 @@ impl ServerClient {
         self.send_json(self.client.patch(self.url(&path)).json(&body), &path)
     }
 
-    pub fn delete_project(&self, id: u64) -> Result<CommandResponse, ServerError> {
-        let path = format!("/v1/projects/{id}");
-        self.send_json(self.client.delete(self.url(&path)), &path)
-    }
-
     pub fn create_topic(&self, project: u64, name: &str) -> Result<CommandResponse, ServerError> {
         self.send_json(
             self.client
@@ -242,16 +227,6 @@ impl ServerClient {
     ) -> Result<CommandResponse, ServerError> {
         let path = format!("/v1/topics/{id}");
         self.send_json(self.client.patch(self.url(&path)).json(&body), &path)
-    }
-
-    pub fn copy_topic(&self, id: u64, name: Option<&str>) -> Result<CommandResponse, ServerError> {
-        let path = format!("/v1/topics/{id}/copy");
-        self.send_json(
-            self.client
-                .post(self.url(&path))
-                .json(&serde_json::json!({ "name": name })),
-            &path,
-        )
     }
 
     pub fn delete_topic(&self, id: u64) -> Result<CommandResponse, ServerError> {
@@ -303,11 +278,6 @@ impl ServerClient {
 
     pub fn cancel_run(&self, run: u64) -> Result<CommandResponse, ServerError> {
         let path = format!("/v1/runs/{run}/cancel");
-        self.send_json(self.client.post(self.url(&path)), &path)
-    }
-
-    pub fn retry_task(&self, task: u64) -> Result<CommandResponse, ServerError> {
-        let path = format!("/v1/tasks/{task}/retry");
         self.send_json(self.client.post(self.url(&path)), &path)
     }
 
@@ -404,7 +374,6 @@ impl ServerClient {
         )?;
         serde_json::from_value(response.result).map_err(|error| ServerError {
             status: None,
-            code: "decode".into(),
             message: format!("Invalid discovery response: {error}"),
         })
     }
@@ -465,18 +434,14 @@ impl planning_core::history_reader::RemoteBodySource for ServerClient {
 
 /// Decode an unsuccessful HTTP response into a `ServerError`.
 ///
-/// The wire body is read by reference so the machine-readable `code` survives
-/// after the human-readable `error` message has been extracted.
+/// The wire body is read by reference so the human-readable `error` message
+/// is extracted before the status-specific text is composed.
 fn server_error_from_http(status: u16, text: &str) -> ServerError {
     let parsed = serde_json::from_str::<ErrorResponse>(text.trim()).ok();
     let parsed_message = parsed
         .as_ref()
         .map(|error| error.error.clone())
         .filter(|message| !message.trim().is_empty());
-    let parsed_code = parsed
-        .as_ref()
-        .map(|error| error.code.clone())
-        .unwrap_or_default();
     let message = match status {
         401 => "Central server authentication failed; check auth_token in remote-config.json."
             .to_owned(),
@@ -494,7 +459,6 @@ fn server_error_from_http(status: u16, text: &str) -> ServerError {
     };
     ServerError {
         status: Some(status),
-        code: parsed_code,
         message,
     }
 }
@@ -529,9 +493,8 @@ fn next_idempotency_key() -> String {
 #[derive(Clone, Debug)]
 pub enum ServerFollowUp {
     None,
-    ProjectCreated(u64),
-    TopicCreated(u64),
-    TopicCopied(u64),
+    ProjectCreated,
+    TopicCreated,
     RunStarted { task: u64, run: u64, joined: bool },
     GoalStarted { goal: u64, joined: bool },
 }
@@ -545,9 +508,6 @@ pub enum ServerCommand {
         id: u64,
         body: serde_json::Value,
     },
-    DeleteProject {
-        id: u64,
-    },
     CreateTopic {
         project: u64,
         name: String,
@@ -555,10 +515,6 @@ pub enum ServerCommand {
     PatchTopic {
         id: u64,
         body: serde_json::Value,
-    },
-    CopyTopic {
-        id: u64,
-        name: Option<String>,
     },
     DeleteTopic {
         id: u64,
@@ -594,9 +550,6 @@ pub enum ServerCommand {
     /// row, so their task id cannot address the server run.
     CancelRun {
         run: u64,
-    },
-    RetryTask {
-        task: u64,
     },
     RegenerateReport {
         task: u64,
@@ -688,42 +641,17 @@ fn run_command(
     match command {
         ServerCommand::CreateProject { name } => {
             let result = client.create_project(&name);
-            let id = result
-                .as_ref()
-                .ok()
-                .and_then(|response| response.result.get("project_id"))
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0);
-            (result, ServerFollowUp::ProjectCreated(id), None)
+            (result, ServerFollowUp::ProjectCreated, None)
         }
         ServerCommand::PatchProject { id, body } => {
             (client.patch_project(id, body), ServerFollowUp::None, None)
         }
-        ServerCommand::DeleteProject { id } => {
-            (client.delete_project(id), ServerFollowUp::None, None)
-        }
         ServerCommand::CreateTopic { project, name } => {
             let result = client.create_topic(project, &name);
-            let id = result
-                .as_ref()
-                .ok()
-                .and_then(|response| response.result.get("topic_id"))
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0);
-            (result, ServerFollowUp::TopicCreated(id), None)
+            (result, ServerFollowUp::TopicCreated, None)
         }
         ServerCommand::PatchTopic { id, body } => {
             (client.patch_topic(id, body), ServerFollowUp::None, None)
-        }
-        ServerCommand::CopyTopic { id, name } => {
-            let result = client.copy_topic(id, name.as_deref());
-            let id = result
-                .as_ref()
-                .ok()
-                .and_then(|response| response.result.get("topic_id"))
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0);
-            (result, ServerFollowUp::TopicCopied(id), None)
         }
         ServerCommand::DeleteTopic { id } => (client.delete_topic(id), ServerFollowUp::None, None),
         ServerCommand::Understand { topic, input } => (
@@ -743,7 +671,6 @@ fn run_command(
                         return (
                             Err(ServerError {
                                 status: Some(422),
-                                code: "missing_project".into(),
                                 message: "Choose a project before starting research.".into(),
                             }),
                             ServerFollowUp::None,
@@ -764,7 +691,6 @@ fn run_command(
                 return (
                     Err(ServerError {
                         status: None,
-                        code: "decode".into(),
                         message: "The server did not return a topic id.".into(),
                     }),
                     ServerFollowUp::None,
@@ -773,7 +699,7 @@ fn run_command(
             };
             (
                 client.understand(topic, Some(&input)),
-                ServerFollowUp::TopicCreated(topic),
+                ServerFollowUp::TopicCreated,
                 None,
             )
         }
@@ -795,11 +721,6 @@ fn run_command(
             (client.cancel_task(task), ServerFollowUp::None, None)
         }
         ServerCommand::CancelRun { run } => (client.cancel_run(run), ServerFollowUp::None, None),
-        ServerCommand::RetryTask { task } => {
-            let result = client.retry_task(task);
-            let follow_up = command_follow_up_run(task, &result);
-            (result, follow_up, None)
-        }
         ServerCommand::RegenerateReport {
             task,
             run_id,
@@ -923,11 +844,8 @@ impl Default for ServerConnectionStatus {
 
 #[derive(Clone, Debug)]
 pub enum ServerStreamEvent {
-    Connected {
-        server_rev: u64,
-    },
+    Connected,
     Reconnecting {
-        attempt: u32,
         delay_secs: u64,
         reason: String,
     },
@@ -984,7 +902,6 @@ fn event_loop(
                 &stop,
                 30,
                 &sender,
-                attempt,
                 "Central server URL must use https:// or http://.",
             ) {
                 return;
@@ -1011,9 +928,7 @@ fn event_loop(
         let disconnect_reason = match connect {
             Ok((mut socket, _response)) => {
                 attempt = 0;
-                let _ = sender.send(ServerStreamEvent::Connected {
-                    server_rev: rev.load(Ordering::Relaxed),
-                });
+                let _ = sender.send(ServerStreamEvent::Connected);
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         let _ = socket.close(None);
@@ -1049,7 +964,7 @@ fn event_loop(
             Err(reason) => reason,
         };
         let delay = backoff_secs(attempt);
-        if !sleep_backoff_countdown(&stop, delay, &sender, attempt, &disconnect_reason) {
+        if !sleep_backoff_countdown(&stop, delay, &sender, &disconnect_reason) {
             return;
         }
         attempt = attempt.saturating_add(1);
@@ -1066,14 +981,12 @@ fn sleep_backoff_countdown(
     stop: &AtomicBool,
     seconds: u64,
     sender: &mpsc::Sender<ServerStreamEvent>,
-    attempt: u32,
     reason: &str,
 ) -> bool {
     sleep_backoff_countdown_with_step(
         stop,
         seconds,
         sender,
-        attempt,
         reason,
         Duration::from_secs(1),
     )
@@ -1083,7 +996,6 @@ fn sleep_backoff_countdown_with_step(
     stop: &AtomicBool,
     seconds: u64,
     sender: &mpsc::Sender<ServerStreamEvent>,
-    attempt: u32,
     reason: &str,
     step: Duration,
 ) -> bool {
@@ -1092,7 +1004,6 @@ fn sleep_backoff_countdown_with_step(
             return false;
         }
         let _ = sender.send(ServerStreamEvent::Reconnecting {
-            attempt,
             delay_secs: remaining,
             reason: reason.to_owned(),
         });
@@ -1107,7 +1018,6 @@ fn sleep_backoff_countdown_with_step(
 
 pub struct ServerSession {
     pub client: ServerClient,
-    pub config: RemoteConfig,
     pub data_dir: PathBuf,
     pub workspace: u64,
     pub rev: Arc<AtomicU64>,
@@ -1119,10 +1029,6 @@ pub struct ServerSession {
 }
 
 impl ServerSession {
-    pub fn open(config: RemoteConfig) -> Result<(Self, Store), String> {
-        Self::open_with_bootstrap_timeout(config, STARTUP_BOOTSTRAP_TIMEOUT)
-    }
-
     pub fn open_with_bootstrap_timeout(
         config: RemoteConfig,
         bootstrap_timeout: Duration,
@@ -1183,7 +1089,6 @@ impl ServerSession {
         Ok((
             Self {
                 client,
-                config,
                 data_dir,
                 workspace,
                 rev,
@@ -1223,14 +1128,6 @@ impl ServerSession {
 
     pub fn set_rev(&self, rev: u64) {
         self.rev.fetch_max(rev, Ordering::Relaxed);
-    }
-
-    pub fn fetch_server_store(&self) -> Result<(u64, Store, ServerCapabilities), String> {
-        fetch_server_store(
-            &self.client,
-            &self.data_dir,
-            self.rev.load(Ordering::Relaxed),
-        )
     }
 }
 
@@ -1329,10 +1226,6 @@ impl crate::app::TaskApp {
     /// bootstrap succeeds). Used by startup/settings UI.
     pub(crate) fn server_configured(&self) -> bool {
         self.server_attach.is_some() || self.server_mode
-    }
-
-    pub(crate) fn server_connection_ready(&self) -> bool {
-        !self.server_research_mode() || self.server_status == ServerConnectionStatus::Connected
     }
 
     pub(crate) fn server_guard_research(&self) -> Result<(), String> {
@@ -1614,9 +1507,8 @@ impl crate::app::TaskApp {
                         self.apply_server_discovery(discovery);
                     }
                     match outcome.follow_up {
-                        ServerFollowUp::ProjectCreated(_)
-                        | ServerFollowUp::TopicCreated(_)
-                        | ServerFollowUp::TopicCopied(_)
+                        ServerFollowUp::ProjectCreated
+                        | ServerFollowUp::TopicCreated
                         | ServerFollowUp::None => {}
                         ServerFollowUp::RunStarted { task, run, joined } => {
                             if joined {
@@ -2011,7 +1903,6 @@ mod tests {
             &stop,
             3,
             &tx,
-            2,
             "Connection reset",
             Duration::from_millis(1),
         );
@@ -2092,13 +1983,12 @@ mod tests {
     }
 
     #[test]
-    fn server_error_keeps_machine_readable_code() {
+    fn server_error_keeps_status_and_message() {
         let error = server_error_from_http(
             409,
             r#"{"error":"Revision conflict","code":"rev_conflict"}"#,
         );
         assert_eq!(error.status, Some(409));
-        assert_eq!(error.code, "rev_conflict");
         assert_eq!(error.message, "Revision conflict");
         assert!(error.is_conflict());
     }
@@ -2130,7 +2020,6 @@ mod tests {
         let local_store = Store::empty().into_durably_saved();
         let session = ServerSession {
             client,
-            config,
             data_dir: data_dir.clone(),
             workspace: 7,
             rev: Arc::new(AtomicU64::new(3)),

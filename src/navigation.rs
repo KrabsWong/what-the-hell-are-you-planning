@@ -188,16 +188,12 @@ impl TaskApp {
 
     pub(crate) fn go_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.has_return_frames() {
-            match self.back_frame() {
-                Ok(crate::navigation_route::NavEffect::Back { restored }) => {
-                    self.apply_return_frame(restored.frame, w, cx);
-                    if let Some(notice) = restored.notice {
-                        self.toast = notice;
-                    }
-                    cx.notify();
+            if let Ok(crate::navigation_route::NavEffect::Back { restored }) = self.back_frame() {
+                self.apply_return_frame(restored.frame, w, cx);
+                if let Some(notice) = restored.notice {
+                    self.toast = notice;
                 }
-                Ok(_) => {}
-                Err(_) => {}
+                cx.notify();
             }
             return;
         }

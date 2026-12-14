@@ -3,7 +3,9 @@
 
 use crate::app::TaskApp;
 use crate::attachments::Attachment;
-use crate::material_verify::{VerifiedFile, VerifyFile};
+#[cfg(feature = "qa")]
+use crate::material_verify::VerifiedFile;
+use crate::material_verify::VerifyFile;
 use crate::scoped_material::{CleanupObligation, take_cleanup_obligation};
 use crate::scoped_material::{
     ImportedCopy, MaterialAddPlan, MaterialRemovePlan, MaterialUndo, apply_material_add,
@@ -103,6 +105,7 @@ pub(crate) enum PendingMaterialJob {
         imported: Vec<crate::scoped_material::ImportedCopy>,
         root: PathBuf,
     },
+    #[cfg(feature = "qa")]
     UndoRemove {
         job: u64,
         undo: MaterialUndo,
@@ -506,6 +509,7 @@ impl TaskApp {
         self.commit_prepared_material(prepared, cx)
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn apply_material_undo(
         &mut self,
         undo: MaterialUndo,
@@ -549,6 +553,7 @@ impl TaskApp {
         true
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn submit_material_undo_verify(
         &mut self,
         undo: MaterialUndo,
@@ -589,6 +594,7 @@ impl TaskApp {
         }
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn submit_material_cleanup(
         &mut self,
         copies: Vec<crate::scoped_material::ImportedCopy>,
@@ -829,6 +835,7 @@ impl TaskApp {
                                 .into();
                     }
                 }
+                #[cfg(feature = "qa")]
                 PendingMaterialJob::UndoRemove { job, undo } => {
                     if job != response.id {
                         self.pending_material_job =

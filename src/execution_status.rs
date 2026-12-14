@@ -1,12 +1,13 @@
 //! Live execution status shared by the sidebar and list.
-use crate::{
-    batch::{BatchState, TodoBatch},
-    domain::{Stage, Store},
-    goal_steps::StepState,
-    research::ResearchKind,
-};
+use crate::domain::Stage;
 
 pub use planning_core::execution_status::ExecutionStatus;
+
+#[cfg(test)]
+use crate::{
+    batch::{BatchState, TodoBatch},
+    domain::Store,
+};
 
 /// GPUI presentation for the shared, process-free execution status.
 pub trait ExecutionStatusUi {

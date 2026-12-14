@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::execution_status::ExecutionStatusUi;
 use gpui_kit::{AssetSource, Result, SharedString, assets};
 use std::borrow::Cow;

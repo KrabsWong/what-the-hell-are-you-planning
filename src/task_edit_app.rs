@@ -376,6 +376,7 @@ impl TaskApp {
         })
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn prepare_comment_save(
         &self,
         id: u64,

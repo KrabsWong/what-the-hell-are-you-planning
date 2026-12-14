@@ -10,6 +10,20 @@ use gpui_kit::{
     *,
 };
 
+/// Replan mode exists only in tests after the typed replan entry point was
+/// removed; the planning dialog never receives it in production.
+fn is_replan_mode(mode: crate::navigation_context::CreationMode) -> bool {
+    #[cfg(test)]
+    {
+        matches!(mode, crate::navigation_context::CreationMode::Replan { .. })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
 impl TaskApp {
     pub(crate) fn open_project_rename(
         &mut self,
@@ -189,6 +203,7 @@ impl TaskApp {
                     .map(|t| format!("Topic: {}", t.display_name()))
                     .or_else(|| Some("The selected topic is unavailable".into()))
             }
+            #[cfg(test)]
             crate::navigation_context::CreationMode::Replan { source_topic, .. } => {
                 let source = self.store.topics().iter().find(|t| t.id == source_topic);
                 source
@@ -201,6 +216,7 @@ impl TaskApp {
             crate::navigation_context::CreationMode::ExistingTopic { .. } => {
                 "Plan research in this topic"
             }
+            #[cfg(test)]
             crate::navigation_context::CreationMode::Replan { .. } => "Replan topic",
         };
         let entity = cx.entity().downgrade();
@@ -250,7 +266,7 @@ impl TaskApp {
                 .child(row().justify_between()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(selectable(title)))
                     .child(tool_icon("close-project-plan", assets::IconName::Close, "Close planning").on_click(cx.listener(|a, _, w, cx| a.request_cancel_planning(w, cx)))))
-                .when(matches!(mode, crate::navigation_context::CreationMode::Replan { .. }), |d| d.child(muted("Creates a separate topic marked Replanned. The original topic, goals and results are preserved. Review the request below, including any dates, and add your new requirements.", cx)))
+                .when(is_replan_mode(mode), |d| d.child(muted("Creates a separate topic marked Replanned. The original topic, goals and results are preserved. Review the request below, including any dates, and add your new requirements.", cx)))
                 .child(col().gap_2()
                     .child(div().font_weight(FontWeight::MEDIUM).child(selectable("What do you want to research?")))
                     .child(div().id("project-plan-brief").child(Textarea::new(&self.project_brief)).map(observed)))

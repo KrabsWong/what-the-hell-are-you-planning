@@ -13,9 +13,10 @@ use crate::draft_exit::{
     ComposerDraft, DecisionOutcome, DecisionSurface, DraftSurface, ExitDecision, ExitTarget,
     PendingExit, SaveOutcome, TaskEditValues,
 };
-use crate::navigation_context::{
-    CreationMode, NavigationTarget, Origin, RecentSurface, ScrollState,
-};
+use crate::navigation_context::{CreationMode, NavigationTarget, RecentSurface};
+#[cfg(feature = "qa")]
+use crate::navigation_context::{Origin, ScrollState};
+#[cfg(feature = "qa")]
 use crate::settings_views::SettingsTab;
 use gpui_kit::*;
 
@@ -105,6 +106,7 @@ impl NavigationState {
     }
 }
 
+#[cfg(feature = "qa")]
 fn settings_index(tab: SettingsTab) -> usize {
     match tab {
         SettingsTab::General => 0,
@@ -114,6 +116,7 @@ fn settings_index(tab: SettingsTab) -> usize {
     }
 }
 
+#[cfg(feature = "qa")]
 fn pixels_y(handle: &ScrollHandle) -> f32 {
     handle.offset().y.as_f32()
 }
@@ -131,6 +134,7 @@ impl TaskApp {
 
     /// Snapshot the current page for a later Back. Only user drill-down handlers
     /// call this.
+    #[cfg(feature = "qa")]
     pub(crate) fn capture_origin(&self) -> Origin {
         if let Some(task) = self.task_result_context()
             && let Some(run) = self.selected_run()
@@ -181,6 +185,7 @@ impl TaskApp {
         }
     }
 
+    #[cfg(feature = "qa")]
     fn report_origin(&self, task: u64, run: u64) -> Origin {
         Origin::ResearchResult {
             task,
@@ -226,7 +231,9 @@ impl TaskApp {
                     self.show_task_result(run, cx);
                 }
             }
+            #[cfg(test)]
             NavigationTarget::SettingsPage => self.navigate(Scope::Settings, w, cx),
+            #[cfg(test)]
             NavigationTarget::Recent { task, surface } => self.open_recent(task, surface, w, cx),
         }
     }
@@ -645,9 +652,6 @@ impl TaskApp {
                 w.focus(&self.focus, cx);
             }
             D::PlanningComposer => self.cancel_planning(w, cx),
-            D::PlanningAttempt => {
-                let _ = self.close_planning_attempt_overlay();
-            }
             D::ProjectRename => {
                 self.project_rename = None;
                 self.restore_dialog_opener(w, cx);
@@ -668,7 +672,6 @@ impl TaskApp {
                 self.new_project = None;
                 self.restore_dialog_opener(w, cx);
             }
-            D::GlobalSearch => self.close_global_search(w, cx),
         }
         cx.notify();
     }
@@ -940,8 +943,6 @@ impl TaskApp {
                 ExitTarget::Dismiss(D::PlanningComposer)
             } else if self.draft.is_some() {
                 ExitTarget::Dismiss(D::TaskEditor)
-            } else if self.planning_attempt_overlay().is_some() {
-                ExitTarget::Dismiss(D::PlanningAttempt)
             } else if self.project_rename.is_some() {
                 ExitTarget::Dismiss(D::ProjectRename)
             } else if self.topic_editor.is_some() {
@@ -1027,12 +1028,6 @@ impl TaskApp {
         self.research_brief
             .update(cx, |s, cx| s.set_value(draft.brief, w, cx));
     }
-}
-
-/// A pure helper used by the generated route in tests and by future callers.
-#[allow(dead_code)]
-pub(crate) fn destination_project(mode: CreationMode) -> u64 {
-    mode.project()
 }
 
 fn draft_values(draft: &crate::app::Draft, cx: &App) -> TaskEditValues {

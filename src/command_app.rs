@@ -280,6 +280,7 @@ impl TaskApp {
 
     /// Explicit resolution for a pending dispatch whose source is no longer
     /// valid. UI callers can expose this as a Discard action; it never queues work.
+    #[cfg(feature = "qa")]
     pub(crate) fn discard_pending_dispatch(&mut self, cx: &mut Context<Self>) -> bool {
         let discarded = self.pending_dispatch.take().is_some();
         if discarded {

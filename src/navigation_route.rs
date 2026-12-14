@@ -35,6 +35,7 @@ pub(crate) const MAX_RETURN_DEPTH: usize = 8;
 /// The data scope a route projects into for sidebar/collection rendering.
 /// Ordinary results are owned `ResearchResult` readers, and Market
 /// research/Paused are their own routes.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataScope {
     All,
@@ -106,6 +107,7 @@ impl ResearchListPage {
     pub(crate) fn scope(&self) -> &ResearchScope {
         &self.scope
     }
+    #[cfg(test)]
     pub(crate) fn all_status(&self) -> AllStatus {
         self.all_status
     }
@@ -215,6 +217,7 @@ impl Route {
 
     /// Projection used by sidebar/collection code during migration. It is
     /// derived, read-only and never stored beside the route.
+    #[cfg(test)]
     pub(crate) fn data_scope(&self, store: &Store) -> DataScope {
         match self {
             Self::ResearchList(page) => match page.scope() {
@@ -319,44 +322,34 @@ fn legacy_scope_for_task(store: &Store, task: TaskId) -> Scope {
 
 /// A modal/editor surface. Page identity is not stored here; the overlay stack
 /// is ordered bottom -> top and only the top is active.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditorTarget {
     Task(TaskId),
-    PlanningRequest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Overlay {
+    #[cfg(test)]
     Search,
-    PlanningComposer,
     TaskEditor {
         task: TaskId,
     },
+    #[cfg(test)]
     PlanningAttempt {
         run: RunId,
         from_settings: bool,
     },
+    #[cfg(test)]
     ResearchImpactReview {
         task: TaskId,
     },
+    #[cfg(test)]
     PreviousVersions {
         task: TaskId,
         run: Option<RunId>,
     },
-    ProjectRename {
-        project: ProjectId,
-    },
-    TopicEditor {
-        project: ProjectId,
-        topic: Option<TopicId>,
-    },
-    TopicMove {
-        topic: TopicId,
-    },
-    FolderDialog {
-        project: ProjectId,
-    },
-    NewProject,
+    #[cfg(test)]
     DraftDecision {
         editor: EditorTarget,
     },
@@ -364,17 +357,16 @@ pub(crate) enum Overlay {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
+    #[cfg(test)]
     Search,
-    PlanningComposer,
     TaskEditor,
+    #[cfg(test)]
     PlanningAttempt,
+    #[cfg(test)]
     ResearchImpactReview,
+    #[cfg(test)]
     PreviousVersions,
-    ProjectRename,
-    TopicEditor,
-    TopicMove,
-    FolderDialog,
-    NewProject,
+    #[cfg(test)]
     DraftDecision,
 }
 
@@ -383,63 +375,71 @@ pub(crate) enum OverlayClass {
     /// A task editor or planning composer (a dirty-capable editor).
     Editor,
     /// A view/config/small editor root. Cannot coexist with another root.
+    #[cfg(test)]
     Content,
     /// T21 save impact confirmation, a child of the task editor or decision.
+    #[cfg(test)]
     Impact,
     /// The T10 save/discard/stay decision.
+    #[cfg(test)]
     Decision,
+    /// The T08 global-search overlay.
+    #[cfg(test)]
     Search,
 }
 
 impl Overlay {
     pub(crate) fn kind(&self) -> OverlayKind {
         match self {
+            #[cfg(test)]
             Self::Search => OverlayKind::Search,
-            Self::PlanningComposer => OverlayKind::PlanningComposer,
             Self::TaskEditor { .. } => OverlayKind::TaskEditor,
+            #[cfg(test)]
             Self::PlanningAttempt { .. } => OverlayKind::PlanningAttempt,
+            #[cfg(test)]
             Self::ResearchImpactReview { .. } => OverlayKind::ResearchImpactReview,
+            #[cfg(test)]
             Self::PreviousVersions { .. } => OverlayKind::PreviousVersions,
-            Self::ProjectRename { .. } => OverlayKind::ProjectRename,
-            Self::TopicEditor { .. } => OverlayKind::TopicEditor,
-            Self::TopicMove { .. } => OverlayKind::TopicMove,
-            Self::FolderDialog { .. } => OverlayKind::FolderDialog,
-            Self::NewProject => OverlayKind::NewProject,
+            #[cfg(test)]
             Self::DraftDecision { .. } => OverlayKind::DraftDecision,
         }
     }
 
     pub(crate) fn class(&self) -> OverlayClass {
         match self {
+            #[cfg(test)]
             Self::Search => OverlayClass::Search,
-            Self::TaskEditor { .. } | Self::PlanningComposer => OverlayClass::Editor,
+            Self::TaskEditor { .. } => OverlayClass::Editor,
+            #[cfg(test)]
             Self::ResearchImpactReview { .. } => OverlayClass::Impact,
+            #[cfg(test)]
             Self::DraftDecision { .. } => OverlayClass::Decision,
+            #[cfg(test)]
             _ => OverlayClass::Content,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn task(&self) -> Option<TaskId> {
         match self {
-            Self::TaskEditor { task } | Self::ResearchImpactReview { task } => Some(*task),
+            Self::TaskEditor { task } => Some(*task),
+            #[cfg(test)]
+            Self::ResearchImpactReview { task } => Some(*task),
+            #[cfg(test)]
             Self::PreviousVersions { task, .. } => Some(*task),
+            #[cfg(test)]
             _ => None,
         }
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskSurface {
     Detail,
-    Result { run: Option<RunId> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecentSurface {
-    Task,
-    Result,
-}
-
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnterMode {
     /// Persistent navigator entries: clear returns and all overlays.
@@ -450,17 +450,13 @@ pub(crate) enum EnterMode {
     Replace,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Destination {
     Route(Route),
-    Overlay(Overlay),
     TaskOutcome {
         task: TaskId,
         surface: TaskSurface,
-    },
-    Recent {
-        task: TaskId,
-        surface: RecentSurface,
     },
 }
 
@@ -471,7 +467,6 @@ pub(crate) enum ScrollKey {
     TaskDetail,
     Settings,
     Result,
-    Dialog,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -486,6 +481,7 @@ impl ScrollBookmark {
     pub(crate) fn get(&self, key: ScrollKey) -> Option<(f32, f32)> {
         self.entries.get(&key).copied()
     }
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -537,12 +533,14 @@ impl ReturnStack {
     pub(crate) fn new() -> Self {
         Self::default()
     }
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn last(&self) -> Option<&ReturnFrame> {
         self.frames.last()
     }
@@ -564,6 +562,7 @@ impl ReturnStack {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingKind {
     /// A T21 impact review must be confirmed before the save may proceed.
@@ -572,6 +571,7 @@ pub(crate) enum PendingKind {
     Durability,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Confirmation {
     Confirmed,
@@ -581,8 +581,10 @@ pub(crate) enum Confirmation {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NavEffect {
+    #[cfg(test)]
     Entered { captured_return: bool },
     Back { restored: Restored },
+    #[cfg(test)]
     Closed { overlay: Overlay },
 }
 
@@ -592,6 +594,7 @@ pub(crate) struct Restored {
     pub notice: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ConfirmationStep {
     Advanced(NavEffect),
@@ -599,13 +602,14 @@ pub(crate) enum ConfirmationStep {
     Rejected(String),
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NavCommand {
     Enter { dest: Destination, mode: EnterMode },
-    Back,
     CloseTop,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackAvailability {
     Enabled,
@@ -635,7 +639,6 @@ pub(crate) struct NavState {
     route: Route,
     overlays: Vec<Overlay>,
     returns: ReturnStack,
-    recent_surfaces: BTreeMap<TaskId, RecentSurface>,
 }
 
 impl NavState {
@@ -647,7 +650,6 @@ impl NavState {
             route,
             overlays: Vec::new(),
             returns: ReturnStack::new(),
-            recent_surfaces: BTreeMap::new(),
         })
     }
 
@@ -707,6 +709,7 @@ impl NavState {
         *self = candidate;
         Ok(Some(removed))
     }
+    #[cfg(test)]
     pub(crate) fn top_overlay(&self) -> Option<Overlay> {
         self.overlays.last().copied()
     }
@@ -719,6 +722,7 @@ impl NavState {
     pub(crate) fn clear_returns(&mut self) {
         self.returns.clear();
     }
+    #[cfg(test)]
     pub(crate) fn data_scope(&self, store: &Store) -> DataScope {
         self.route.data_scope(store)
     }
@@ -728,6 +732,7 @@ impl NavState {
 
     /// The only destination mutator. A rejected command leaves `self`
     /// unchanged; tests assert equality against the pre-command snapshot.
+    #[cfg(test)]
     pub(crate) fn enter(
         &mut self,
         store: &Store,
@@ -744,6 +749,7 @@ impl NavState {
         })
     }
 
+    #[cfg(test)]
     fn apply_destination(
         &mut self,
         store: &Store,
@@ -764,19 +770,10 @@ impl NavState {
                 self.route = route;
                 Ok(captured)
             }
-            Destination::Recent { task, surface } => {
-                let route = route_for_recent(store, task, surface)?;
-                let captured = self.begin_destination(mode, scroll, None);
-                self.route = route;
-                Ok(captured)
-            }
-            Destination::Overlay(overlay) => {
-                self.push_overlay_internal(store, overlay)?;
-                Ok(false)
-            }
         }
     }
 
+    #[cfg(test)]
     fn begin_destination(
         &mut self,
         mode: EnterMode,
@@ -836,6 +833,7 @@ impl NavState {
     /// Atomically close any settings/period overlay and open one planning
     /// attempt over the current route. A stale or non-planning run is rejected
     /// without changing the current route, overlays or draft.
+    #[cfg(test)]
     pub(crate) fn with_planning_attempt(
         &self,
         store: &Store,
@@ -857,6 +855,7 @@ impl NavState {
         Ok(candidate)
     }
 
+    #[cfg(test)]
     pub(crate) fn close_top(&mut self, store: &Store) -> Result<NavEffect, NavReject> {
         let mut candidate = self.clone();
         let overlay = candidate.overlays.pop().ok_or(NavReject::NoDestination)?;
@@ -865,6 +864,7 @@ impl NavState {
         Ok(NavEffect::Closed { overlay })
     }
 
+    #[cfg(test)]
     pub(crate) fn back_availability(&self, store: &Store) -> BackAvailability {
         if !self.overlays.is_empty() {
             return BackAvailability::BlockedByOverlay;
@@ -924,6 +924,7 @@ impl NavState {
     /// Apply a save/discard/impact outcome. Only `Confirmed` advances the
     /// route/overlay state. `PendingImpact` opens the T21 child above the
     /// decision/editor; `PendingDurability` is explicitly not Saved.
+    #[cfg(test)]
     pub(crate) fn apply_confirmation(
         &mut self,
         confirmation: Confirmation,
@@ -982,6 +983,7 @@ impl NavState {
     /// Remove exactly the completed editor/decision/impact flow. Search and
     /// other unrelated overlays are preserved; no parent is popped. Returns the
     /// topmost removed overlay so a confirmed Close/Escape can report success.
+    #[cfg(test)]
     fn take_completed_flow(&mut self) -> Option<Overlay> {
         let target = self
             .overlays
@@ -994,7 +996,6 @@ impl NavState {
             .or_else(|| {
                 self.overlays.last().and_then(|overlay| match overlay {
                     Overlay::TaskEditor { task } => Some(EditorTarget::Task(*task)),
-                    Overlay::PlanningComposer => Some(EditorTarget::PlanningRequest),
                     _ => None,
                 })
             })?;
@@ -1007,7 +1008,6 @@ impl NavState {
                 OverlayClass::Decision | OverlayClass::Impact
             ) || match (target, overlay) {
                 (EditorTarget::Task(task), Overlay::TaskEditor { task: editor }) => task == editor,
-                (EditorTarget::PlanningRequest, Overlay::PlanningComposer) => true,
                 _ => false,
             };
             if is_flow {
@@ -1019,6 +1019,7 @@ impl NavState {
         removed
     }
 
+    #[cfg(test)]
     pub(crate) fn execute(
         &mut self,
         command: NavCommand,
@@ -1027,7 +1028,6 @@ impl NavState {
     ) -> Result<NavEffect, NavReject> {
         match command {
             NavCommand::Enter { dest, mode } => self.enter(store, dest, mode, scroll),
-            NavCommand::Back => self.back(store),
             NavCommand::CloseTop => self.close_top(store),
         }
     }
@@ -1059,52 +1059,18 @@ impl NavState {
     }
 }
 
+#[cfg(test)]
 fn route_for_task_surface(
     store: &Store,
     task: TaskId,
     surface: TaskSurface,
 ) -> Result<Route, NavReject> {
-    let definition = store
+    store
         .task(task)
         .ok_or_else(|| NavReject::missing("task", task))?;
     match surface {
         TaskSurface::Detail => Ok(Route::research_task(task)),
-        TaskSurface::Result { run } => {
-            let owner = result_owner_for_task(store, task)?;
-            let route = Route::research_result(owner, run);
-            validate_route(&route, store)?;
-            let _ = definition;
-            Ok(route)
-        }
     }
-}
-
-fn route_for_recent(
-    store: &Store,
-    task: TaskId,
-    surface: RecentSurface,
-) -> Result<Route, NavReject> {
-    match surface {
-        RecentSurface::Task => route_for_task_surface(store, task, TaskSurface::Detail),
-        RecentSurface::Result => {
-            let run = store.research_result(task).map(|run| run.id).or_else(|| {
-                store
-                    .runs()
-                    .iter()
-                    .rev()
-                    .find(|run| run.task_id == task && run.project_plan.is_none())
-                    .map(|run| run.id)
-            });
-            route_for_task_surface(store, task, TaskSurface::Result { run })
-        }
-    }
-}
-
-fn result_owner_for_task(store: &Store, task: TaskId) -> Result<ResultOwner, NavReject> {
-    store
-        .task(task)
-        .ok_or_else(|| NavReject::missing("task", task))?;
-    Ok(ResultOwner::Task(task))
 }
 
 fn validate_route(route: &Route, store: &Store) -> Result<(), NavReject> {
@@ -1201,28 +1167,46 @@ fn validate_result_run(owner: ResultOwner, run: RunId, store: &Store) -> Result<
     }
 }
 
-fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavReject> {
+fn validate_overlay_stack(_base: &Route, overlays: &[Overlay]) -> Result<(), NavReject> {
     if overlays.len() > MAX_OVERLAY_DEPTH {
         return Err(NavReject::InvalidStack);
     }
+    #[cfg(test)]
     let mut search = 0usize;
     let mut roots = 0usize;
+    #[cfg(test)]
     let mut decisions = 0usize;
+    #[cfg(test)]
     let mut impacts = 0usize;
+    #[cfg(test)]
     let mut decision: Option<EditorTarget> = None;
+    #[cfg(test)]
     let mut root_task: Option<TaskId> = None;
+    #[cfg(test)]
     let mut root_kind: Option<OverlayKind> = None;
     let mut first_root_index = None;
 
     for (index, overlay) in overlays.iter().enumerate() {
         match overlay.class() {
+            #[cfg(test)]
             OverlayClass::Search => search += 1,
-            OverlayClass::Editor | OverlayClass::Content => {
+            OverlayClass::Editor => {
+                roots += 1;
+                first_root_index.get_or_insert(index);
+                #[cfg(test)]
+                {
+                    root_kind = Some(overlay.kind());
+                    root_task = overlay.task();
+                }
+            }
+            #[cfg(test)]
+            OverlayClass::Content => {
                 roots += 1;
                 first_root_index.get_or_insert(index);
                 root_kind = Some(overlay.kind());
                 root_task = overlay.task();
             }
+            #[cfg(test)]
             OverlayClass::Decision => {
                 decisions += 1;
                 decision = match overlay {
@@ -1230,10 +1214,15 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
                     _ => unreachable!(),
                 };
             }
+            #[cfg(test)]
             OverlayClass::Impact => impacts += 1,
         }
     }
-    if search > 1 || roots > 1 || decisions > 1 || impacts > 1 {
+    if roots > 1 {
+        return Err(NavReject::InvalidStack);
+    }
+    #[cfg(test)]
+    if search > 1 || decisions > 1 || impacts > 1 {
         return Err(NavReject::InvalidStack);
     }
     if let Some(index) = first_root_index {
@@ -1245,15 +1234,11 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
     }
 
     // Decision targets must match the underlying editor.
+    #[cfg(test)]
     if let Some(target) = decision {
         match target {
             EditorTarget::Task(task) => {
                 if root_kind != Some(OverlayKind::TaskEditor) || root_task != Some(task) {
-                    return Err(NavReject::InvalidStack);
-                }
-            }
-            EditorTarget::PlanningRequest => {
-                if root_kind != Some(OverlayKind::PlanningComposer) {
                     return Err(NavReject::InvalidStack);
                 }
             }
@@ -1262,6 +1247,7 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
 
     // T21 impact review is a save child of the task editor (optionally through
     // the decision that initiated Save), never a standalone modal.
+    #[cfg(test)]
     if impacts > 0 {
         if root_kind != Some(OverlayKind::TaskEditor) {
             return Err(NavReject::InvalidStack);
@@ -1273,16 +1259,19 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
         if impact_task != root_task {
             return Err(NavReject::InvalidStack);
         }
+        #[cfg(test)]
         if let Some(target) = decision
             && !matches!(target, EditorTarget::Task(_))
         {
             return Err(NavReject::InvalidStack);
         }
+        #[cfg(test)]
         if let Some(target) = decision
             && root_task != target.task()
         {
             return Err(NavReject::InvalidStack);
         }
+        #[cfg(test)]
         if let Some(target) = decision
             && impact_task != target.task()
         {
@@ -1291,6 +1280,7 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
     }
 
     // Decision and impact ordering: decision, if present, is below impact.
+    #[cfg(test)]
     if decisions > 0 && impacts > 0 {
         let decision_index = overlays
             .iter()
@@ -1308,16 +1298,11 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
     // Content roots are view/config surfaces and cannot carry a decision or
     // impact child. Previous versions is view-only and cannot coexist with an
     // editor/content root beyond Search.
+    #[cfg(test)]
     if let Some(kind) = root_kind {
         let view_only = matches!(
             kind,
-            OverlayKind::PlanningAttempt
-                | OverlayKind::PreviousVersions
-                | OverlayKind::ProjectRename
-                | OverlayKind::TopicEditor
-                | OverlayKind::TopicMove
-                | OverlayKind::FolderDialog
-                | OverlayKind::NewProject
+            OverlayKind::PlanningAttempt | OverlayKind::PreviousVersions
         );
         if view_only && (decisions > 0 || impacts > 0) {
             return Err(NavReject::InvalidStack);
@@ -1325,25 +1310,29 @@ fn validate_overlay_stack(base: &Route, overlays: &[Overlay]) -> Result<(), NavR
     }
 
     // Base compatibility for roots that name an owner.
+    #[cfg(test)]
     for overlay in overlays {
-        validate_overlay_base(base, *overlay)?;
+        validate_overlay_base(_base, *overlay)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 impl EditorTarget {
     fn task(self) -> Option<TaskId> {
         match self {
             Self::Task(task) => Some(task),
-            _ => None,
         }
     }
 }
 
+#[cfg(test)]
 fn validate_overlay_base(base: &Route, overlay: Overlay) -> Result<(), NavReject> {
     match overlay {
         Overlay::TaskEditor { .. } => Ok(()),
+        #[cfg(test)]
         Overlay::PlanningAttempt { .. } => Ok(()),
+        #[cfg(test)]
         Overlay::PreviousVersions { task, .. } => match base {
             Route::ResearchTask(page) if page.task() == task => Ok(()),
             Route::ResearchResult(page) => match page.owner() {
@@ -1353,26 +1342,30 @@ fn validate_overlay_base(base: &Route, overlay: Overlay) -> Result<(), NavReject
             },
             _ => Err(NavReject::InvalidStack),
         },
+        #[cfg(test)]
         Overlay::ResearchImpactReview { .. } => Ok(()),
+        #[cfg(test)]
         Overlay::DraftDecision { .. } => Ok(()),
-        Overlay::Search
-        | Overlay::PlanningComposer
-        | Overlay::ProjectRename { .. }
-        | Overlay::TopicEditor { .. }
-        | Overlay::TopicMove { .. }
-        | Overlay::FolderDialog { .. }
-        | Overlay::NewProject => Ok(()),
+        #[cfg(test)]
+        Overlay::Search => Ok(()),
     }
 }
 
 fn validate_overlay_owners(overlays: &[Overlay], store: &Store) -> Result<(), NavReject> {
     for overlay in overlays {
         match overlay {
-            Overlay::TaskEditor { task } | Overlay::ResearchImpactReview { task } => {
+            Overlay::TaskEditor { task } => {
                 if store.task(*task).is_none() {
                     return Err(NavReject::missing("task", *task));
                 }
             }
+            #[cfg(test)]
+            Overlay::ResearchImpactReview { task } => {
+                if store.task(*task).is_none() {
+                    return Err(NavReject::missing("task", *task));
+                }
+            }
+            #[cfg(test)]
             Overlay::PlanningAttempt { run, .. } => {
                 store
                     .runs()
@@ -1380,6 +1373,7 @@ fn validate_overlay_owners(overlays: &[Overlay], store: &Store) -> Result<(), Na
                     .find(|value| value.id == *run)
                     .ok_or_else(|| NavReject::missing("run", *run))?;
             }
+            #[cfg(test)]
             Overlay::PreviousVersions { task, run } => {
                 if store.task(*task).is_none() {
                     return Err(NavReject::missing("task", *task));
@@ -1397,35 +1391,16 @@ fn validate_overlay_owners(overlays: &[Overlay], store: &Store) -> Result<(), Na
                     }
                 }
             }
-            Overlay::ProjectRename { project } | Overlay::FolderDialog { project } => {
-                if !store.projects().iter().any(|value| value.id == *project) {
-                    return Err(NavReject::missing("project", *project));
-                }
-            }
-            Overlay::TopicEditor { project, topic } => {
-                if !store.projects().iter().any(|value| value.id == *project) {
-                    return Err(NavReject::missing("project", *project));
-                }
-                if let Some(topic) = topic
-                    && !store.topics().iter().any(|value| value.id == *topic)
-                {
-                    return Err(NavReject::missing("topic", *topic));
-                }
-            }
-            Overlay::TopicMove { topic } => {
-                if !store.topics().iter().any(|value| value.id == *topic) {
-                    return Err(NavReject::missing("topic", *topic));
-                }
-            }
+            #[cfg(test)]
             Overlay::DraftDecision { editor } => match editor {
                 EditorTarget::Task(task) => {
                     if store.task(*task).is_none() {
                         return Err(NavReject::missing("task", *task));
                     }
                 }
-                EditorTarget::PlanningRequest => {}
             },
-            Overlay::Search | Overlay::PlanningComposer | Overlay::NewProject => {}
+            #[cfg(test)]
+            Overlay::Search => {}
         }
     }
     Ok(())
@@ -2498,7 +2473,7 @@ mod tests {
         let ordinary_task = task(&mut store, "Ordinary");
         let ordinary_run = run(&mut store, ordinary_task, "Succeeded", "report");
 
-        let mut state = NavState::new(&store, list_route()).unwrap();
+        let state = NavState::new(&store, list_route()).unwrap();
         let before = state.clone();
 
         for rejected in [999_999, ordinary_run] {

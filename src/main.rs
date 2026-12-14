@@ -35,7 +35,6 @@ mod domain_command { pub use planning_core::domain_command::*; }
 mod draft_exit;
 mod ego { pub use agent_runtime::ego::*; }
 mod ego_mcp;
-mod execution_eligibility { pub use planning_core::execution_eligibility::*; }
 #[cfg(feature = "qa")]
 mod execution_eligibility_qa;
 mod execution_status;
@@ -55,7 +54,6 @@ mod material_app;
 #[cfg(feature = "qa")]
 mod material_qa;
 mod material_verify { pub use planning_core::material_verify::*; }
-mod model_profiles { pub use planning_core::model_profiles::*; }
 #[cfg(target_os = "macos")]
 mod native_glass;
 mod navigation;
@@ -69,12 +67,10 @@ mod navigation_route;
 mod notification;
 mod opencode { pub use agent_runtime::opencode::*; }
 mod persistence { pub use planning_core::persistence::*; }
-mod persistence_journal { pub use planning_core::persistence_journal::*; }
 mod persistence_live { pub use planning_core::persistence_live::*; }
 mod persistence_metrics { pub use planning_core::persistence_metrics::*; }
 mod persistence_worker { pub use planning_core::persistence_worker::*; }
 mod project_app;
-mod project_planning { pub use planning_core::project_planning::*; }
 #[cfg(feature = "qa")]
 mod project_qa;
 mod project_views;
@@ -83,14 +79,11 @@ mod publishing_qa;
 #[cfg(feature = "qa")]
 mod qa;
 mod recovery;
-mod remote_api { pub use planning_core::remote_api::*; }
 mod remote_config { pub use planning_core::remote_config::*; }
 mod remote_storage { pub use planning_core::remote_storage::*; }
 mod server_client;
 #[cfg(feature = "qa")]
 mod render_qa;
-mod report_git { pub use agent_runtime::report_git::*; }
-mod report_html { pub use agent_runtime::report_html::*; }
 mod report_publish;
 mod request_planning { pub use planning_core::request_planning::*; }
 mod research { pub use planning_core::research::*; }
@@ -124,6 +117,7 @@ mod settings_views;
 mod shell_surfaces;
 #[cfg(feature = "qa")]
 mod simplify_qa;
+#[cfg(feature = "qa")]
 mod sqlite_storage { pub use planning_core::sqlite_storage::*; }
 mod sqlite_v4 { pub use planning_core::sqlite_v4::*; }
 mod startup;

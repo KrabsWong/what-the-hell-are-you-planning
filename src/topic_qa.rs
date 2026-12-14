@@ -1,5 +1,4 @@
 //! Isolated Topic navigation, editing and persistence acceptance.
-use crate::execution_status::ExecutionStatusUi;
 use crate::{
     app::{Scope, TaskApp},
     domain::Store,

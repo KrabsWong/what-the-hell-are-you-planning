@@ -10,15 +10,19 @@
 //! through `OriginStack::apply_intent`, and later asks the stack for a validated
 //! route. Background completion paths must never call these methods.
 
-use crate::app::{AllStatus, Scope};
+use crate::app::Scope;
+#[cfg(any(test, feature = "qa"))]
+use crate::app::AllStatus;
 use crate::domain::Store;
 
 /// Maximum number of chained drill-downs remembered for Back.
+#[cfg(test)]
 pub(crate) const MAX_ORIGIN_DEPTH: usize = 8;
 
 /// Scroll offsets captured at the moment of a drill-down. Values are plain
 /// floats so this module stays independent of the rendering layer; the caller
 /// converts them to and from `Pixels`.
+#[cfg(any(test, feature = "qa"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ScrollState {
     pub x: f32,
@@ -28,6 +32,7 @@ pub(crate) struct ScrollState {
 /// A snapshot of the state a user should return to. Origins contain only
 /// navigation state (route, filters, scroll, selection); they never contain
 /// domain data or pending commands, and restoring one never re-executes work.
+#[cfg(any(test, feature = "qa"))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Origin {
     ResearchList {
@@ -76,7 +81,9 @@ pub(crate) enum NavigationTarget {
     ResearchTask(u64),
     /// A task click that opens its completed result when one exists.
     ResearchTaskResult(u64),
+    #[cfg(test)]
     SettingsPage,
+    #[cfg(test)]
     Recent {
         task: u64,
         surface: RecentSurface,
@@ -86,12 +93,14 @@ pub(crate) enum NavigationTarget {
 /// How a navigation request came to exist. Only drill-down requests (including
 /// a global-search selection and "Generate plan") record an origin; structural
 /// requests start the destination section fresh.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NavigationKind {
     Structural,
     DrillDown,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NavigationIntent {
     /// Sidebar item, breadcrumb link, footer command, or a result's explicit
@@ -114,6 +123,7 @@ pub(crate) enum NavigationIntent {
     GeneratePlan { origin: Origin },
 }
 
+#[cfg(test)]
 impl NavigationIntent {
     pub(crate) fn structural(target: NavigationTarget) -> Self {
         Self::Structural(target)
@@ -151,13 +161,10 @@ pub(crate) enum DismissibleSurface {
     TopicMove,
     FolderDialog,
     NewProject,
-    /// T23 owns this dialog's exact opener restoration.
-    PlanningAttempt,
-    /// T08 owns the overlay and its focus capture.
-    GlobalSearch,
 }
 
 /// Result of asking the stack for a Back destination.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BackResolution {
     /// `None` means "use the structural breadcrumb parent".
@@ -166,6 +173,7 @@ pub(crate) struct BackResolution {
     pub notice: Option<String>,
 }
 
+#[cfg(test)]
 impl BackResolution {
     fn structural() -> Self {
         Self {
@@ -191,11 +199,13 @@ impl BackResolution {
 
 /// Bounded, deduplicated origin history. A structural navigation clears it; a
 /// drill-down pushes onto it; Back pops and validates exactly one entry.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OriginStack {
     entries: Vec<Origin>,
 }
 
+#[cfg(test)]
 impl OriginStack {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -249,10 +259,12 @@ fn project_exists(store: &Store, id: u64) -> bool {
     store.projects().iter().any(|project| project.id == id)
 }
 
+#[cfg(test)]
 fn topic_exists(store: &Store, id: u64) -> bool {
     store.topics().iter().any(|topic| topic.id == id)
 }
 
+#[cfg(test)]
 fn research_all(notice: &str) -> BackResolution {
     BackResolution::fallback(
         Origin::ResearchList {
@@ -269,6 +281,7 @@ fn research_all(notice: &str) -> BackResolution {
 /// be repaired without guessing (for example a removed results filter). When an
 /// owner is gone, return the nearest still-valid parent with a short notice so
 /// the caller never lands on a blank page.
+#[cfg(test)]
 pub(crate) fn validate_origin(origin: Origin, store: &Store) -> BackResolution {
     match origin {
         Origin::ResearchList {
@@ -321,12 +334,11 @@ pub(crate) fn validate_origin(origin: Origin, store: &Store) -> BackResolution {
 }
 
 /// The research-creation flows the UI can start.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CreationIntent {
     /// Footer/⌘N/Market-research "New research". Always starts a new topic.
     Global,
-    /// A project toolbar "New research".
-    Project { project: u64 },
     /// A topic's "New research" (appends a goal through a new plan).
     TopicNewGoal { topic: u64 },
     /// A topic's "Replan" (creates a separate replanned topic).
@@ -338,30 +350,38 @@ pub(crate) enum CreationIntent {
 pub(crate) enum CreationMode {
     NewTopic { project: u64 },
     ExistingTopic { project: u64, topic: u64 },
+    #[cfg(test)]
     Replan { project: u64, source_topic: u64 },
 }
 
 impl CreationMode {
     pub(crate) fn project(self) -> u64 {
         match self {
-            Self::NewTopic { project }
-            | Self::ExistingTopic { project, .. }
-            | Self::Replan { project, .. } => project,
+            Self::NewTopic { project } | Self::ExistingTopic { project, .. } => project,
+            #[cfg(test)]
+            Self::Replan { project, .. } => project,
         }
     }
 
     /// Replanning is bound to the original project; every other mode can change
     /// its destination before the user saves or generates.
     pub(crate) fn can_change_project(self) -> bool {
-        !matches!(self, Self::Replan { .. })
+        #[cfg(test)]
+        if matches!(self, Self::Replan { .. }) {
+            return false;
+        }
+        true
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CreationDestinationError {
+    #[cfg(test)]
     NoProjects,
     ProjectMissing(u64),
+    #[cfg(test)]
     TopicMissing(u64),
+    #[cfg(test)]
     TopicProjectMissing(u64),
     ReplanProjectFixed,
 }
@@ -369,15 +389,18 @@ pub(crate) enum CreationDestinationError {
 impl CreationDestinationError {
     pub(crate) fn message(&self) -> String {
         match self {
+            #[cfg(test)]
             Self::NoProjects => {
                 "Create a project before starting research. The request text is kept.".into()
             }
             Self::ProjectMissing(id) => {
                 format!("Project {id} is no longer available. Choose another destination.")
             }
+            #[cfg(test)]
             Self::TopicMissing(id) => {
                 format!("Topic {id} is no longer available. Choose another destination.")
             }
+            #[cfg(test)]
             Self::TopicProjectMissing(id) => format!(
                 "The project for topic {id} is no longer available. Choose another destination."
             ),
@@ -388,6 +411,7 @@ impl CreationDestinationError {
     }
 }
 
+#[cfg(test)]
 fn first_visible_project(store: &Store) -> Option<u64> {
     store.visible_projects().map(|project| project.id).next()
 }
@@ -396,6 +420,7 @@ fn first_visible_project(store: &Store) -> Option<u64> {
 /// the selected task's project, the current project scope, the current topic's
 /// project, the persisted last active project, then the first visible project.
 /// No step is allowed to silently substitute a different project.
+#[cfg(test)]
 pub(crate) fn resolve_creation_destination(
     store: &Store,
     intent: CreationIntent,
@@ -403,13 +428,6 @@ pub(crate) fn resolve_creation_destination(
     context_task: Option<u64>,
 ) -> Result<CreationMode, CreationDestinationError> {
     match intent {
-        CreationIntent::Project { project } => {
-            if project_exists(store, project) {
-                Ok(CreationMode::NewTopic { project })
-            } else {
-                Err(CreationDestinationError::ProjectMissing(project))
-            }
-        }
         CreationIntent::TopicNewGoal { topic } => {
             let Some(value) = store.topics().iter().find(|value| value.id == topic) else {
                 return Err(CreationDestinationError::TopicMissing(topic));

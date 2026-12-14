@@ -1,8 +1,9 @@
 //! Publication UI glue. Snapshot and sync logic lives in `agent-runtime`.
 pub use agent_runtime::report_publish::*;
-pub use planning_core::report_publish::{Publication, PublishingConfig};
+pub use planning_core::report_publish::PublishingConfig;
 
 use crate::app::TaskApp;
+#[cfg(test)]
 use crate::domain::Store;
 use crate::views::*;
 use gpui_kit::{
@@ -220,41 +221,6 @@ impl TaskApp {
                 }
             };
         self.start_publication(&id, cx);
-    }
-
-    /// Shared by the Topic page and the report result dialog so a
-    /// manual publish always gives visible feedback and respects state.
-    pub(crate) fn perform_publication_action(
-        &mut self,
-        topic: u64,
-        action: PublicationAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            PublicationAction::Publish(_) => {
-                if self.publishing_job.is_some() {
-                    self.toast = "A report is already being published.".into();
-                    let _ = window;
-                } else {
-                    self.toast = "Publishing report…".into();
-                    self.request_topic_publication(topic, cx);
-                }
-            }
-            PublicationAction::Retry(id) => {
-                if self.publishing_job.is_some() {
-                    self.toast = "A report is already being published.".into();
-                } else {
-                    self.toast = "Publishing report…".into();
-                    self.start_publication(&id, cx);
-                }
-            }
-            PublicationAction::Verify(id) => {
-                self.toast = "Checking the published report…".into();
-                self.start_publication_mode(&id, true, cx);
-            }
-            PublicationAction::Open(url) => cx.open_url(&url),
-        }
     }
 
     fn hydrate_publication_run_body(

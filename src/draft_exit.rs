@@ -25,6 +25,7 @@ pub(crate) enum DraftSurface {
 }
 
 /// How an exit attempt must treat a surface.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DraftClass {
     /// Leaving offers Save / Discard / Stay.
@@ -41,6 +42,7 @@ pub(crate) enum DecisionSurface {
     PlanningRequest,
 }
 
+#[cfg(test)]
 pub(crate) fn draft_class(surface: DraftSurface) -> DraftClass {
     match surface {
         DraftSurface::TaskEdit { .. } | DraftSurface::PlanningRequest => DraftClass::Decision,
@@ -139,6 +141,7 @@ pub(crate) enum SaveOutcome {
     /// keep the decision and complete the original exit after acknowledgement.
     Pending(String),
     Rejected(String),
+    #[cfg(test)]
     Unavailable(String),
 }
 
@@ -161,9 +164,9 @@ pub(crate) fn resolve_decision(
         ExitDecision::Save => match save {
             SaveOutcome::Saved => DecisionOutcome::Proceed(pending.target.clone()),
             SaveOutcome::Pending(message) => DecisionOutcome::Pending { message },
-            SaveOutcome::Rejected(error) | SaveOutcome::Unavailable(error) => {
-                DecisionOutcome::Stay { error: Some(error) }
-            }
+            SaveOutcome::Rejected(error) => DecisionOutcome::Stay { error: Some(error) },
+            #[cfg(test)]
+            SaveOutcome::Unavailable(error) => DecisionOutcome::Stay { error: Some(error) },
         },
     }
 }
@@ -193,7 +196,7 @@ pub(crate) fn stay_action_label() -> &'static str {
 
 /// The single message used when a decision surface blocks a navigation the
 /// caller cannot present a dialog for (for example the global-search overlay).
-/// T08 must use this text instead of its own predicate-specific copies.
+#[cfg(test)]
 pub(crate) fn blocking_message(surface: DecisionSurface) -> &'static str {
     match surface {
         DecisionSurface::TaskEdit { .. } => {

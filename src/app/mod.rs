@@ -149,6 +149,7 @@ pub(crate) enum UndoRecord {
     Domain(crate::scoped_domain::DomainUndo),
 }
 
+#[cfg(test)]
 fn undo_entry_references_reserved(entry: &UndoRecord, reserved: &[String]) -> bool {
     if reserved.is_empty() {
         return false;
@@ -196,18 +197,22 @@ impl UndoStack {
         self.push(UndoRecord::Settings(undo));
     }
 
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn pop(&mut self) -> Option<UndoRecord> {
         self.entries.pop()
     }
 
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn peek(&self) -> Option<&UndoRecord> {
         self.entries.last()
     }
 
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -268,6 +273,7 @@ pub struct TaskApp {
     pub(crate) workspace_menu_open: bool,
     #[cfg(target_os = "macos")]
     pub(crate) native_glass: Option<std::rc::Rc<crate::native_glass::NativeGlass>>,
+    #[cfg(feature = "qa")]
     pub results_split: Entity<gpui_kit::base::ResizableState>,
     pub search: Entity<InputState>,
     /// Global search overlay (footer Search / ⌘K), separate from the list-local
@@ -464,8 +470,6 @@ pub struct TaskApp {
     pub(crate) floating_toasts: Vec<crate::views::FloatingToast>,
     pub(crate) next_floating_toast_id: u64,
     pub(crate) last_floating_toast_text: String,
-    pub(crate) live_deferred_after_run: std::collections::VecDeque<(u64, u64)>,
-    pub(crate) live_deferred_recovery: bool,
     /// Graceful quit/close: the worker and lock stay alive until every accepted
     /// mutation is durable. The window is not closed on failure.
     pub(crate) quit_requested: bool,
@@ -683,7 +687,7 @@ impl TaskApp {
         }
         Ok(())
     }
-    #[cfg(any(test, feature = "qa"))]
+    #[cfg(feature = "qa")]
     pub fn new_mock(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_store(Store::mock(), window, cx)
     }
@@ -875,8 +879,6 @@ impl TaskApp {
             floating_toasts: Vec::new(),
             next_floating_toast_id: 1,
             last_floating_toast_text: String::new(),
-            live_deferred_after_run: std::collections::VecDeque::new(),
-            live_deferred_recovery: false,
             quit_requested: false,
             quit_sender: None,
             quit_stopping: None,
@@ -951,6 +953,7 @@ impl TaskApp {
             workspace_menu_open: false,
             #[cfg(target_os = "macos")]
             native_glass: None,
+            #[cfg(feature = "qa")]
             results_split: cx.new(|_| gpui_kit::base::ResizableState::default()),
             search,
             global_search,
@@ -1564,6 +1567,7 @@ impl TaskApp {
         !self.nav.returns().is_empty()
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn return_frames(&self) -> &crate::navigation_route::ReturnStack {
         self.nav.returns()
     }
@@ -1615,6 +1619,7 @@ impl TaskApp {
     /// Record a run selection that is not a result page (planning/report
     /// payload pending the S4 overlay migration). A result page still owns its
     /// selection in the typed route.
+    #[cfg(feature = "qa")]
     pub(crate) fn note_selected_run(&mut self, run: Option<u64>) {
         match self.nav.route() {
             crate::navigation_route::Route::ResearchResult(_) => self.set_selected_run(run),
@@ -1679,6 +1684,7 @@ impl TaskApp {
     }
 
     /// Update only the selected run while keeping the current result owner.
+    #[cfg(feature = "qa")]
     pub(crate) fn set_selected_run(&mut self, run: Option<u64>) {
         use crate::navigation_route::Route;
         let Route::ResearchResult(page) = self.nav.route() else {
@@ -1729,40 +1735,9 @@ impl TaskApp {
             .is_ok()
     }
 
-    pub(crate) fn planning_attempt_overlay(&self) -> Option<u64> {
-        match self
-            .nav
-            .overlay(crate::navigation_route::OverlayKind::PlanningAttempt)
-        {
-            Some(crate::navigation_route::Overlay::PlanningAttempt { run, .. }) => Some(run),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn push_planning_attempt_overlay(&mut self, run: u64) -> bool {
-        self.pending_result_navigation = None;
-        match self
-            .nav
-            .with_planning_attempt(&self.store, run, false)
-        {
-            Ok(nav) => {
-                self.nav = nav;
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    pub(crate) fn close_planning_attempt_overlay(&mut self) -> bool {
-        self.nav
-            .remove_overlay(
-                &self.store,
-                crate::navigation_route::OverlayKind::PlanningAttempt,
-            )
-            .is_ok()
-    }
     /// Production code uses `open_task`; tests that used to assign `selected`
     /// directly now open or close the typed task page through the same mutator.
+    #[cfg(feature = "qa")]
     pub(crate) fn fixture_select_task(&mut self, task: Option<u64>) {
         match task {
             Some(task) => {
@@ -2180,6 +2155,7 @@ impl TaskApp {
     }
     /// Scoped undo only needs the edited goal to be idle. Unrelated active or
     /// queued runs must not block a safe task-edit inverse.
+    #[cfg(feature = "qa")]
     fn scoped_undo_busy_reason_for_task(&self, task: u64) -> Option<String> {
         let goal = self.store.owning_research_goal(task).unwrap_or(task);
         let pending = self.todo_batch.as_ref().is_some_and(|batch| {
@@ -2215,6 +2191,7 @@ impl TaskApp {
     /// Reason the next Undo entry cannot run now. Legacy snapshots keep the
     /// global submitted-work protection; scoped task edits only wait for work
     /// that belongs to the same goal.
+    #[cfg(feature = "qa")]
     fn undo_references_reserved_material(&self, entry: &UndoRecord) -> bool {
         if self.material_cleanup_reserved.is_empty() {
             return false;
@@ -2231,6 +2208,7 @@ impl TaskApp {
             .any(|path| self.material_cleanup_reserved.contains(path))
     }
 
+    #[cfg(feature = "qa")]
     pub fn undo_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let global_blocked = !self.active_runs.is_empty()
             || !self.queued_runs.is_empty()
@@ -2472,6 +2450,7 @@ impl TaskApp {
             self.check_interrupted_sessions(cx);
         }
     }
+    #[cfg(feature = "qa")]
     pub(crate) fn attach_loaded_storage(
         &mut self,
         storage: Storage,

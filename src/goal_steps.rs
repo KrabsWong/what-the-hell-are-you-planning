@@ -1,5 +1,7 @@
 //! Goal-local execution state and actions shared by task surfaces.
-pub use planning_core::goal_steps::{run_failure_detail, StepState};
+pub use planning_core::goal_steps::StepState;
+#[cfg(test)]
+pub use planning_core::goal_steps::run_failure_detail;
 
 use crate::app::TaskApp;
 use crate::domain::Stage;

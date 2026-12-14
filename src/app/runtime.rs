@@ -906,6 +906,7 @@ impl TaskApp {
         }
     }
 
+    #[cfg(feature = "qa")]
     pub(crate) fn runtime_pump_active(&self) -> bool {
         self.pumping
     }

@@ -1,7 +1,7 @@
 use crate::{
     app::{PlanningAttachmentImport, PlanningAttachmentTarget, TaskApp},
     domain::Stage,
-    navigation_context::{CreationIntent, CreationMode},
+    navigation_context::CreationMode,
 };
 use gpui_kit::*;
 use std::sync::mpsc;
@@ -386,6 +386,7 @@ impl TaskApp {
                 self.planning_topic = Some(topic);
                 self.planning_replan_source = None;
             }
+            #[cfg(test)]
             CreationMode::Replan { source_topic, .. } => {
                 self.planning_topic = None;
                 self.planning_replan_source = Some(source_topic);
@@ -448,38 +449,6 @@ impl TaskApp {
                 w.focus(&self.modal_focus, cx);
                 cx.notify();
                 false
-            }
-        }
-    }
-
-    pub(crate) fn open_topic_replan(&mut self, topic: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.store.can_replan_topic(topic) {
-            self.error = "Complete all goals in this topic before replanning.".into();
-            cx.notify();
-            return;
-        }
-        let Some(source) = self.store.topics().iter().find(|t| t.id == topic) else {
-            return;
-        };
-        let _ = source;
-        let input = self.store.topic_replan_input(topic);
-        match crate::navigation_context::resolve_creation_destination(
-            &self.store,
-            CreationIntent::TopicReplan { topic },
-            &self.scope(),
-            self.selected(),
-        ) {
-            Ok(mode) => {
-                self.task_detail_modal = None;
-                self.begin_planning(mode, w, cx);
-                self.project_brief
-                    .update(cx, |s, cx| s.set_value(input.clone(), w, cx));
-                self.navigation.planning_baseline = input;
-                cx.notify();
-            }
-            Err(error) => {
-                self.error = error.message();
-                cx.notify();
             }
         }
     }

@@ -1,6 +1,9 @@
 //! Notification delivery glue. Shared records live in `planning-core`.
 pub use agent_runtime::notification::*;
-pub use planning_core::notification::{NotificationConfig, NotificationJob};
+pub use planning_core::notification::NotificationConfig;
+#[cfg(test)]
+pub use planning_core::notification::NotificationJob;
+#[cfg(test)]
 pub use planning_core::report_publish::Publication;
 
 use crate::app::TaskApp;

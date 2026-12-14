@@ -520,29 +520,6 @@ fn split_toast_lines(text: &str) -> (&str, Option<&str>) {
     (text.trim(), None)
 }
 
-pub(crate) fn notice_panel(
-    tone: NoticeTone,
-    title: impl Into<SharedString>,
-    body: impl Into<SharedString>,
-    cx: &App,
-) -> Div {
-    let colors = palette(cx);
-    let color = tone.color(&colors);
-    col()
-        .p_3()
-        .gap_1()
-        .rounded(px(GROUP_RADIUS))
-        .border_1()
-        .border_color(rgb(color))
-        .bg(rgb(tone.surface(&colors)))
-        .text_color(rgb(color))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(selectable(title)),
-        )
-        .child(div().child(selectable(body)))
-}
 pub(crate) fn stage_color(stage: Stage, cx: &App) -> u32 {
     let colors = palette(cx);
     match stage {

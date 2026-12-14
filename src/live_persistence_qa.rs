@@ -1103,13 +1103,6 @@ fn finish_pending(
     pump_until(cx, handle, app, label, |a| !a.live_has_pending_receipts())
 }
 
-fn body_bytes_audit(path: &Path) -> Result<(usize, String), String> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| error.to_string())?;
-    sql_hash(&conn, "SELECT run_id,body FROM run_bodies ORDER BY run_id")
-}
-
 fn assert_history_seeded(path: &Path) -> Result<(), String> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1130,25 +1123,6 @@ fn assert_history_seeded(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn sql_hash(conn: &rusqlite::Connection, sql: &str) -> Result<(usize, String), String> {
-    use sha2::{Digest, Sha256};
-    let mut statement = conn.prepare(sql).map_err(|error| error.to_string())?;
-    let column_count = statement.column_count();
-    let mut rows = statement.query([]).map_err(|error| error.to_string())?;
-    let mut hash = Sha256::new();
-    let mut count = 0usize;
-    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        count += 1;
-        for index in 0..column_count {
-            let value: rusqlite::types::Value =
-                row.get(index).map_err(|error| error.to_string())?;
-            hash.update(format!("{value:?}\x1f"));
-        }
-        hash.update(b"\n");
-    }
-    Ok((count, format!("{:x}", hash.finalize())))
 }
 
 fn seed_live_workspace_with_history(root: &Path) -> Result<(PathBuf, u64), String> {

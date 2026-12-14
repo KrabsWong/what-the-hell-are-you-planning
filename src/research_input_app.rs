@@ -37,6 +37,7 @@ pub(crate) struct PreviousVersionEntry {
 impl TaskApp {
     /// True while a Save is waiting for the impact review. T10 treats this as
     /// pending user input, never as a saved state.
+    #[cfg(feature = "qa")]
     pub(crate) fn research_save_is_pending(&self) -> bool {
         self.research_save_impact.is_some()
     }
@@ -338,6 +339,7 @@ impl TaskApp {
 
     /// Post a comment through the scoped comment mutation. A confirmation-
     /// required impact opens the same reviewed modal used by task saves.
+    #[cfg(feature = "qa")]
     pub(crate) fn request_task_comment(
         &mut self,
         id: u64,

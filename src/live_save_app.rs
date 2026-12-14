@@ -49,6 +49,7 @@ impl LiveCompletion {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LiveCompletion {
     None,
+    #[cfg(test)]
     Status(String),
     ArchiveDeleted,
     ResearchUnderstanding {
@@ -77,6 +78,7 @@ pub(crate) enum LiveCompletion {
         /// Exact reviewed material change this receipt belongs to.
         identity: crate::material_app::MaterialSaveIdentity,
     },
+    #[cfg(feature = "qa")]
     MaterialUndo {
         cleanup: Vec<crate::scoped_material::ImportedCopy>,
     },
@@ -232,6 +234,7 @@ impl LiveCompletion {
         match self {
             Self::None => 0,
             Self::ArchiveDeleted => base,
+            #[cfg(test)]
             Self::Status(message) => base.saturating_add(message.capacity()),
             Self::ResearchUnderstanding { signature, .. } => {
                 base.saturating_add(signature.capacity())
@@ -251,6 +254,7 @@ impl LiveCompletion {
                 .saturating_add(expected.description.capacity()),
             Self::Comment { .. } => base,
             Self::Material { message, .. } => base.saturating_add(message.capacity()),
+            #[cfg(feature = "qa")]
             Self::MaterialUndo { cleanup } => base.saturating_add(
                 cleanup
                     .capacity()
@@ -1612,6 +1616,7 @@ impl TaskApp {
                 self.toast = "Archived research permanently deleted".into();
                 self.error.clear();
             }
+            #[cfg(test)]
             LiveCompletion::Status(message) => {
                 self.toast = message;
                 self.error.clear();
@@ -1690,6 +1695,7 @@ impl TaskApp {
                 self.deferred_ui
                     .push(DeferredUiAction::CloseMaterialImpact { identity });
             }
+            #[cfg(feature = "qa")]
             LiveCompletion::MaterialUndo { cleanup } => {
                 crate::appearance::apply(self.store.appearance(), None, cx);
                 self.toast = "Last change undone".into();

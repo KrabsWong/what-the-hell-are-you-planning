@@ -7,7 +7,7 @@ use crate::domain::{Stage, Store};
 use crate::persistence::Storage;
 use crate::research::ResearchKind;
 use gpui_kit::{test::TestWindowExt, *};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 pub fn run() {
     let root = std::env::current_dir()
@@ -507,17 +507,4 @@ fn typed_intent_checks(root: &Path) {
     );
     assert!(pending);
     assert!(cx.update(|cx| app.update(cx, |a, cx| a.discard_pending_dispatch(cx))));
-}
-
-fn screenshot(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, directory: &Path, name: &str) {
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(40));
-        cx.run_until_parked();
-        cx.update_window(handle, |_, w, cx| w.render_frame(cx))
-            .unwrap();
-    }
-    cx.capture_screenshot(handle)
-        .unwrap()
-        .save(directory.join(name))
-        .unwrap();
 }

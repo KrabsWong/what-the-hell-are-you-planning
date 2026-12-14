@@ -1211,13 +1211,6 @@ fn dialog_open(app: &TaskApp, surface: &str) -> bool {
     }
 }
 
-fn focus_inside(w: &mut Window, scope: &'static str) -> bool {
-    w.within(scope)
-        .elements()
-        .iter()
-        .any(|element| element.focused() == Some(true))
-}
-
 fn focus_inside_dialog(w: &mut Window, surface: &str) -> bool {
     let ids: &[&str] = match surface {
         "project-rename" => &[

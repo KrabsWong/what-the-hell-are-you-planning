@@ -422,6 +422,7 @@ impl TaskApp {
         ).map(observed))
         .into_any_element()
     }
+    #[cfg(feature = "qa")]
     pub fn ordered_visible_tasks(&self) -> Vec<Task> {
         self.order_visible_tasks(&self.visible_tasks())
     }
